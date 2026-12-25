@@ -1,8 +1,9 @@
-"""Enter the existing PandaKB LEFT USB UF2 bootloader; never proxy through a receiver."""
+"""Enter a directly connected PandaKB board's UF2 bootloader; never proxy resets."""
 from pathlib import Path
 import argparse
 import ctypes
 import os
+import re
 import sys
 import time
 
@@ -63,22 +64,32 @@ def reboot(hid, selected):
     finally:
         handle.close()
 
+def posix_mounts():
+    if sys.platform == 'darwin':
+        return list(Path('/Volumes').iterdir())
+    try:
+        lines = Path('/proc/mounts').read_text(encoding='utf-8').splitlines()
+    except OSError:
+        return []
+    return [Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), fields[1]))
+            for line in lines if len(fields := line.split()) >= 2]
+
+
 def boot_drives():
-    if os.name != 'nt':
-        return {}
-    kernel = ctypes.windll.kernel32
-    mask = kernel.GetLogicalDrives()
+    if sys.platform == 'win32':
+        kernel = ctypes.windll.kernel32
+        mask = kernel.GetLogicalDrives()
+        roots = [f'{chr(65+n)}:\\' for n in range(26) if mask & (1 << n)]
+        roots = [root for root in roots
+                 if kernel.GetDriveTypeW(ctypes.c_wchar_p(root)) in (2, 3)]
+    else:
+        roots = posix_mounts()
     found = {}
-    for n in range(26):
-        if not mask & (1 << n):
-            continue
-        root = f'{chr(65+n)}:\\'
-        if kernel.GetDriveTypeW(ctypes.c_wchar_p(root)) not in (2, 3):
-            continue
+    for root in roots:
         try:
             info = (Path(root) / 'INFO_UF2.TXT').read_text(errors='replace')[:4096]
             if 'nrf52840' in info.lower() or 'nicenano' in info.lower() or 'nice!nano' in info.lower():
-                found[root] = info
+                found[str(root)] = info
         except OSError:
             pass
     return found
@@ -88,7 +99,7 @@ def main(argv=None):
     parser.add_argument('--list', action='store_true', help='list USB interfaces without resetting')
     parser.add_argument('--dry-run', action='store_true', help='select target without sending any HID command')
     parser.add_argument('--role',choices=['auto','left','right','receiver'],default='auto')
-    parser.add_argument('--serial', help='select one LEFT board by its exact USB serial number')
+    parser.add_argument('--serial', help='select one board by its exact USB serial number')
     args = parser.parse_args(argv)
     sys.path.insert(0, str(HERE / 'lib'))
     import hid
@@ -124,7 +135,7 @@ def main(argv=None):
             return 0
         time.sleep(0.25)
     print('Command sent, but a new UF2 drive was not confirmed within 12 seconds. '
-          'Check Explorer for NICENANO. If absent, double-press Reset.')
+          'Check mounted volumes for NICENANO. If absent, double-press Reset.')
     return 2
 
 if __name__ == '__main__':

@@ -37,6 +37,11 @@ impl RemotePalette {
     }
 }
 pub fn packet(req:&[u8;32],reply:&mut[u8;32])->bool{
+ if req[0]==2&&req[1]==0xac{
+  reply.fill(0);
+  reply[..12].copy_from_slice(&[2,0xac,b'P',b'C',b'O',b'L',1,2,1,8,72,1]);
+  return true;
+ }
  if req[0]!=2||!(0xa4..=0xab).contains(&req[1]){return false;}
  *reply=*req;
  if req[1]==0xa4{crate::panda_ui::RGB.store(8,Relaxed);return true;}

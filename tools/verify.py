@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Run software acceptance without opening HID interfaces or flashing devices."""
+from pathlib import Path
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def main():
+    commands = [
+        [sys.executable, 'tools/test_build_provenance.py'],
+        [sys.executable, 'tools/test_package_candidates.py'],
+        [sys.executable, 'rp2040/test_build.py'],
+        [sys.executable, 'tools/test_dfu.py'],
+        ['cargo', '+1.99.1', 'run', '--locked', '--manifest-path', 'firmware/tests/Cargo.toml', '--bin', 'verify'],
+        ['cargo', '+1.99.1', 'test', '--locked', '--manifest-path', 'firmware/tests/Cargo.toml', '--test', 'router'],
+        ['node', '--test', *[str(p.relative_to(ROOT)) for p in sorted((ROOT / 'tools/colors/tests').glob('*.test.mjs'))]],
+    ]
+    for command in commands:
+        print('Running: ' + ' '.join(command), flush=True)
+        subprocess.run(command, cwd=ROOT, check=True)
+    print('Software checks passed. Hardware and browser/HID acceptance are separate.')
+
+
+if __name__ == '__main__':
+    main()

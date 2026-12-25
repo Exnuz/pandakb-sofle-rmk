@@ -1,0 +1,586 @@
+[
+  {
+    "package": "bt-hci-0.10.1",
+    "files": [
+      {
+        "file": "licenses/upstream/bt-hci-0.10.1/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/embassy-rs/bt-hci/72e72f2515ef0372d6eea431ce49b258fbfa96a5/LICENSE-MIT",
+        "sha256": "83d04e56c5beb631d65d6bd7b78c9350083084acc19753a3e6e1b68806a607f5"
+      },
+      {
+        "file": "licenses/upstream/bt-hci-0.10.1/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/embassy-rs/bt-hci/72e72f2515ef0372d6eea431ce49b258fbfa96a5/LICENSE-APACHE",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "bt-hci-transport-0.1.0",
+    "files": [
+      {
+        "file": "licenses/upstream/bt-hci-transport-0.1.0/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/embassy-rs/bt-hci/b7a6d5afb43c60ce36d070f7900babcd9436ddf7/LICENSE-MIT",
+        "sha256": "83d04e56c5beb631d65d6bd7b78c9350083084acc19753a3e6e1b68806a607f5"
+      },
+      {
+        "file": "licenses/upstream/bt-hci-transport-0.1.0/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/embassy-rs/bt-hci/b7a6d5afb43c60ce36d070f7900babcd9436ddf7/LICENSE-APACHE",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "btuuid-0.1.1",
+    "files": [],
+    "reason": ""
+  },
+  {
+    "package": "const-gen-derive-1.1.7",
+    "files": [],
+    "reason": ""
+  },
+  {
+    "package": "cortex-m-0.7.9",
+    "files": [
+      {
+        "file": "licenses/upstream/cortex-m-0.7.9/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/rust-embedded/cortex-m/9bbff92076e866014565628148144167deecfa24/LICENSE-MIT",
+        "sha256": "7f87ba0b3fab78d92c7d0517da93ac88110ebc02927dc8f802e2c1cb9632fe0a"
+      },
+      {
+        "file": "licenses/upstream/cortex-m-0.7.9/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/rust-embedded/cortex-m/9bbff92076e866014565628148144167deecfa24/LICENSE-APACHE",
+        "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "cortex-m-macros-0.7.8",
+    "files": [
+      {
+        "file": "licenses/upstream/cortex-m-macros-0.7.8/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/rust-embedded/cortex-m/8028a09ff23314a020e19984e13aa61d8f0d4210/LICENSE-MIT",
+        "sha256": "7f87ba0b3fab78d92c7d0517da93ac88110ebc02927dc8f802e2c1cb9632fe0a"
+      },
+      {
+        "file": "licenses/upstream/cortex-m-macros-0.7.8/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/rust-embedded/cortex-m/8028a09ff23314a020e19984e13aa61d8f0d4210/LICENSE-APACHE",
+        "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "cortex-m-rt-0.7.6",
+    "files": [
+      {
+        "file": "licenses/upstream/cortex-m-rt-0.7.6/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/rust-embedded/cortex-m/b1f693155ae45ec888d73c5f91bb5c6476ec61d1/LICENSE-MIT",
+        "sha256": "7f87ba0b3fab78d92c7d0517da93ac88110ebc02927dc8f802e2c1cb9632fe0a"
+      },
+      {
+        "file": "licenses/upstream/cortex-m-rt-0.7.6/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/rust-embedded/cortex-m/b1f693155ae45ec888d73c5f91bb5c6476ec61d1/LICENSE-APACHE",
+        "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "cortex-m-rt-macros-0.7.6",
+    "files": [
+      {
+        "file": "licenses/upstream/cortex-m-rt-macros-0.7.6/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/rust-embedded/cortex-m/b1f693155ae45ec888d73c5f91bb5c6476ec61d1/LICENSE-MIT",
+        "sha256": "7f87ba0b3fab78d92c7d0517da93ac88110ebc02927dc8f802e2c1cb9632fe0a"
+      },
+      {
+        "file": "licenses/upstream/cortex-m-rt-macros-0.7.6/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/rust-embedded/cortex-m/b1f693155ae45ec888d73c5f91bb5c6476ec61d1/LICENSE-APACHE",
+        "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "defmt-0.3.100",
+    "files": [
+      {
+        "file": "licenses/upstream/defmt-0.3.100/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/knurling-rs/defmt/f6decae6e09d1216aff052aa0733a6b5e632a100/LICENSE-MIT",
+        "sha256": "2710a622a896bba67356913d4d0492cab5465f61b2ecce6d880aeb483834fb50"
+      },
+      {
+        "file": "licenses/upstream/defmt-0.3.100/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/knurling-rs/defmt/f6decae6e09d1216aff052aa0733a6b5e632a100/LICENSE-APACHE",
+        "sha256": "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "defmt-parser-1.0.0",
+    "files": [
+      {
+        "file": "licenses/upstream/defmt-parser-1.0.0/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/knurling-rs/defmt/4a8cdb44891ed57b8ff5a023b6bec7137c48708f/LICENSE-MIT",
+        "sha256": "2710a622a896bba67356913d4d0492cab5465f61b2ecce6d880aeb483834fb50"
+      },
+      {
+        "file": "licenses/upstream/defmt-parser-1.0.0/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/knurling-rs/defmt/4a8cdb44891ed57b8ff5a023b6bec7137c48708f/LICENSE-APACHE",
+        "sha256": "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "defmt-rtt-1.3.0",
+    "files": [
+      {
+        "file": "licenses/upstream/defmt-rtt-1.3.0/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/knurling-rs/defmt/9087a689a32aaae57c7ec2058d15d9c98c12bc81/LICENSE-MIT",
+        "sha256": "2710a622a896bba67356913d4d0492cab5465f61b2ecce6d880aeb483834fb50"
+      },
+      {
+        "file": "licenses/upstream/defmt-rtt-1.3.0/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/knurling-rs/defmt/9087a689a32aaae57c7ec2058d15d9c98c12bc81/LICENSE-APACHE",
+        "sha256": "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "embassy-embedded-hal-0.6.0",
+    "files": [
+      {
+        "file": "licenses/upstream/embassy-embedded-hal-0.6.0/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/50c6aac5b9b3b0af18f5a7d61725cc8e4d1f7acb/LICENSE-MIT",
+        "sha256": "83d04e56c5beb631d65d6bd7b78c9350083084acc19753a3e6e1b68806a607f5"
+      },
+      {
+        "file": "licenses/upstream/embassy-embedded-hal-0.6.0/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/50c6aac5b9b3b0af18f5a7d61725cc8e4d1f7acb/LICENSE-APACHE",
+        "sha256": "64853d2f346cf20ad5a133c441e792d4b99b45adb2ef3acfa2b890d713e4ed0b"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "embassy-executor-0.10.0",
+    "files": [
+      {
+        "file": "licenses/upstream/embassy-executor-0.10.0/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/ca966f8ff4ee81c14bccade56b7a52c1fc154e26/LICENSE-MIT",
+        "sha256": "83d04e56c5beb631d65d6bd7b78c9350083084acc19753a3e6e1b68806a607f5"
+      },
+      {
+        "file": "licenses/upstream/embassy-executor-0.10.0/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/ca966f8ff4ee81c14bccade56b7a52c1fc154e26/LICENSE-APACHE",
+        "sha256": "64853d2f346cf20ad5a133c441e792d4b99b45adb2ef3acfa2b890d713e4ed0b"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "embassy-executor-macros-0.8.0",
+    "files": [
+      {
+        "file": "licenses/upstream/embassy-executor-macros-0.8.0/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/ca966f8ff4ee81c14bccade56b7a52c1fc154e26/LICENSE-MIT",
+        "sha256": "83d04e56c5beb631d65d6bd7b78c9350083084acc19753a3e6e1b68806a607f5"
+      },
+      {
+        "file": "licenses/upstream/embassy-executor-macros-0.8.0/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/ca966f8ff4ee81c14bccade56b7a52c1fc154e26/LICENSE-APACHE",
+        "sha256": "64853d2f346cf20ad5a133c441e792d4b99b45adb2ef3acfa2b890d713e4ed0b"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "embassy-executor-timer-queue-0.1.0",
+    "files": [
+      {
+        "file": "licenses/upstream/embassy-executor-timer-queue-0.1.0/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/a416aac9c25c6aad226d8b7bdaefaab0015c5718/LICENSE-MIT",
+        "sha256": "83d04e56c5beb631d65d6bd7b78c9350083084acc19753a3e6e1b68806a607f5"
+      },
+      {
+        "file": "licenses/upstream/embassy-executor-timer-queue-0.1.0/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/a416aac9c25c6aad226d8b7bdaefaab0015c5718/LICENSE-APACHE",
+        "sha256": "64853d2f346cf20ad5a133c441e792d4b99b45adb2ef3acfa2b890d713e4ed0b"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "embassy-futures-0.1.2",
+    "files": [
+      {
+        "file": "licenses/upstream/embassy-futures-0.1.2/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/3e8d8fec15286eb25b8bba7d103c8fc279544551/LICENSE-MIT",
+        "sha256": "83d04e56c5beb631d65d6bd7b78c9350083084acc19753a3e6e1b68806a607f5"
+      },
+      {
+        "file": "licenses/upstream/embassy-futures-0.1.2/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/3e8d8fec15286eb25b8bba7d103c8fc279544551/LICENSE-APACHE",
+        "sha256": "64853d2f346cf20ad5a133c441e792d4b99b45adb2ef3acfa2b890d713e4ed0b"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "embassy-hal-internal-0.4.0",
+    "files": [
+      {
+        "file": "licenses/upstream/embassy-hal-internal-0.4.0/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/f242d794e3325bc9b3559e50d2ea7fc293e1d574/LICENSE-MIT",
+        "sha256": "83d04e56c5beb631d65d6bd7b78c9350083084acc19753a3e6e1b68806a607f5"
+      },
+      {
+        "file": "licenses/upstream/embassy-hal-internal-0.4.0/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/f242d794e3325bc9b3559e50d2ea7fc293e1d574/LICENSE-APACHE",
+        "sha256": "64853d2f346cf20ad5a133c441e792d4b99b45adb2ef3acfa2b890d713e4ed0b"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "embassy-hal-internal-0.5.0",
+    "files": [
+      {
+        "file": "licenses/upstream/embassy-hal-internal-0.5.0/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/84444a19eb57d978e3c09fcdc8e60cdd7278eb03/LICENSE-MIT",
+        "sha256": "83d04e56c5beb631d65d6bd7b78c9350083084acc19753a3e6e1b68806a607f5"
+      },
+      {
+        "file": "licenses/upstream/embassy-hal-internal-0.5.0/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/84444a19eb57d978e3c09fcdc8e60cdd7278eb03/LICENSE-APACHE",
+        "sha256": "64853d2f346cf20ad5a133c441e792d4b99b45adb2ef3acfa2b890d713e4ed0b"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "embassy-net-driver-0.2.0",
+    "files": [
+      {
+        "file": "licenses/upstream/embassy-net-driver-0.2.0/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/35ffdf2143991422c67f4b3517303a0b8f7a3bbe/LICENSE-MIT",
+        "sha256": "11b4abf818b9c23aca1e151b86abf4337d43f71a4b4225c399d887a36fe7429a"
+      },
+      {
+        "file": "licenses/upstream/embassy-net-driver-0.2.0/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/35ffdf2143991422c67f4b3517303a0b8f7a3bbe/LICENSE-APACHE",
+        "sha256": "5f91c03df5bebf0d22bf2f673c597d1cf93183de27b827167315787f15bee578"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "embassy-net-driver-channel-0.4.0",
+    "files": [
+      {
+        "file": "licenses/upstream/embassy-net-driver-channel-0.4.0/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/50c6aac5b9b3b0af18f5a7d61725cc8e4d1f7acb/LICENSE-MIT",
+        "sha256": "83d04e56c5beb631d65d6bd7b78c9350083084acc19753a3e6e1b68806a607f5"
+      },
+      {
+        "file": "licenses/upstream/embassy-net-driver-channel-0.4.0/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/50c6aac5b9b3b0af18f5a7d61725cc8e4d1f7acb/LICENSE-APACHE",
+        "sha256": "64853d2f346cf20ad5a133c441e792d4b99b45adb2ef3acfa2b890d713e4ed0b"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "embassy-nrf-0.11.0",
+    "files": [
+      {
+        "file": "licenses/upstream/embassy-nrf-0.11.0/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/3861d3088da30d40c777dc05d282352e68ec5511/LICENSE-MIT",
+        "sha256": "83d04e56c5beb631d65d6bd7b78c9350083084acc19753a3e6e1b68806a607f5"
+      },
+      {
+        "file": "licenses/upstream/embassy-nrf-0.11.0/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/3861d3088da30d40c777dc05d282352e68ec5511/LICENSE-APACHE",
+        "sha256": "64853d2f346cf20ad5a133c441e792d4b99b45adb2ef3acfa2b890d713e4ed0b"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "embassy-sync-0.8.0",
+    "files": [
+      {
+        "file": "licenses/upstream/embassy-sync-0.8.0/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/ca966f8ff4ee81c14bccade56b7a52c1fc154e26/LICENSE-MIT",
+        "sha256": "83d04e56c5beb631d65d6bd7b78c9350083084acc19753a3e6e1b68806a607f5"
+      },
+      {
+        "file": "licenses/upstream/embassy-sync-0.8.0/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/ca966f8ff4ee81c14bccade56b7a52c1fc154e26/LICENSE-APACHE",
+        "sha256": "64853d2f346cf20ad5a133c441e792d4b99b45adb2ef3acfa2b890d713e4ed0b"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "embassy-time-0.5.1",
+    "files": [
+      {
+        "file": "licenses/upstream/embassy-time-0.5.1/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/50c6aac5b9b3b0af18f5a7d61725cc8e4d1f7acb/LICENSE-MIT",
+        "sha256": "83d04e56c5beb631d65d6bd7b78c9350083084acc19753a3e6e1b68806a607f5"
+      },
+      {
+        "file": "licenses/upstream/embassy-time-0.5.1/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/50c6aac5b9b3b0af18f5a7d61725cc8e4d1f7acb/LICENSE-APACHE",
+        "sha256": "64853d2f346cf20ad5a133c441e792d4b99b45adb2ef3acfa2b890d713e4ed0b"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "embassy-time-driver-0.2.2",
+    "files": [
+      {
+        "file": "licenses/upstream/embassy-time-driver-0.2.2/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/50c6aac5b9b3b0af18f5a7d61725cc8e4d1f7acb/LICENSE-MIT",
+        "sha256": "83d04e56c5beb631d65d6bd7b78c9350083084acc19753a3e6e1b68806a607f5"
+      },
+      {
+        "file": "licenses/upstream/embassy-time-driver-0.2.2/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/50c6aac5b9b3b0af18f5a7d61725cc8e4d1f7acb/LICENSE-APACHE",
+        "sha256": "64853d2f346cf20ad5a133c441e792d4b99b45adb2ef3acfa2b890d713e4ed0b"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "embassy-time-queue-utils-0.3.2",
+    "files": [
+      {
+        "file": "licenses/upstream/embassy-time-queue-utils-0.3.2/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/58979cacefa1c1c7088cb8d2412c0d52f44f75f4/LICENSE-MIT",
+        "sha256": "83d04e56c5beb631d65d6bd7b78c9350083084acc19753a3e6e1b68806a607f5"
+      },
+      {
+        "file": "licenses/upstream/embassy-time-queue-utils-0.3.2/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/58979cacefa1c1c7088cb8d2412c0d52f44f75f4/LICENSE-APACHE",
+        "sha256": "64853d2f346cf20ad5a133c441e792d4b99b45adb2ef3acfa2b890d713e4ed0b"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "embassy-usb-0.6.0",
+    "files": [
+      {
+        "file": "licenses/upstream/embassy-usb-0.6.0/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/50c6aac5b9b3b0af18f5a7d61725cc8e4d1f7acb/LICENSE-MIT",
+        "sha256": "83d04e56c5beb631d65d6bd7b78c9350083084acc19753a3e6e1b68806a607f5"
+      },
+      {
+        "file": "licenses/upstream/embassy-usb-0.6.0/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/50c6aac5b9b3b0af18f5a7d61725cc8e4d1f7acb/LICENSE-APACHE",
+        "sha256": "64853d2f346cf20ad5a133c441e792d4b99b45adb2ef3acfa2b890d713e4ed0b"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "embassy-usb-driver-0.2.2",
+    "files": [
+      {
+        "file": "licenses/upstream/embassy-usb-driver-0.2.2/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/664d4ead36bb24a63955ca649bcec66c6e70bf6d/LICENSE-MIT",
+        "sha256": "83d04e56c5beb631d65d6bd7b78c9350083084acc19753a3e6e1b68806a607f5"
+      },
+      {
+        "file": "licenses/upstream/embassy-usb-driver-0.2.2/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/664d4ead36bb24a63955ca649bcec66c6e70bf6d/LICENSE-APACHE",
+        "sha256": "64853d2f346cf20ad5a133c441e792d4b99b45adb2ef3acfa2b890d713e4ed0b"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "embassy-usb-synopsys-otg-0.4.0",
+    "files": [
+      {
+        "file": "licenses/upstream/embassy-usb-synopsys-otg-0.4.0/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/664d4ead36bb24a63955ca649bcec66c6e70bf6d/LICENSE-MIT",
+        "sha256": "83d04e56c5beb631d65d6bd7b78c9350083084acc19753a3e6e1b68806a607f5"
+      },
+      {
+        "file": "licenses/upstream/embassy-usb-synopsys-otg-0.4.0/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/embassy-rs/embassy/664d4ead36bb24a63955ca649bcec66c6e70bf6d/LICENSE-APACHE",
+        "sha256": "64853d2f346cf20ad5a133c441e792d4b99b45adb2ef3acfa2b890d713e4ed0b"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "embedded-graphics-core-0.4.1",
+    "files": [
+      {
+        "file": "licenses/upstream/embedded-graphics-core-0.4.1/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/embedded-graphics/embedded-graphics/3b7458ff9e0e5201191366f442297ba49d1ff2c5/LICENSE-MIT",
+        "sha256": "4ed59ae6666cce57ee6865ed25e0acd4452bf95f5f4f081248b1a6e22eb609a4"
+      },
+      {
+        "file": "licenses/upstream/embedded-graphics-core-0.4.1/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/embedded-graphics/embedded-graphics/3b7458ff9e0e5201191366f442297ba49d1ff2c5/LICENSE-APACHE",
+        "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "nrf-pac-0.4.0",
+    "files": [
+      {
+        "file": "licenses/upstream/nrf-pac-0.4.0/LICENSE-TERMS.txt",
+        "url": "https://raw.githubusercontent.com/embassy-rs/nrf-pac/3cf1e6ffa16d4f1950217c32f1dad30cc8c3e3bb/svd/nrf52840.svd",
+        "sha256": "74a7d51f12f125cd6ef19eb340415f670f1affc656fd3b57b6ecf2fda4764ecf",
+        "extraction": "XML device/licenseText, whitespace trimmed at boundaries",
+        "source_sha256": "23b532bcae4f44db5834b1b44a689eee502aa9ece1c8684feb24da5af82c40f8"
+      }
+    ],
+    "reason": "Crate README delegates to underlying SVD. Exact nrf52840.svd at published crate VCS revision contains BSD-3-Clause licenseText; extracted verbatim."
+  },
+  {
+    "package": "p256-cortex-m4-0.1.0-alpha.6",
+    "files": [],
+    "reason": ""
+  },
+  {
+    "package": "p256-cortex-m4-sys-0.1.0",
+    "files": [
+      {
+        "file": "licenses/upstream/p256-cortex-m4-sys-0.1.0/P256-Cortex-M4/LICENSE.txt",
+        "url": "https://raw.githubusercontent.com/ycrypto/p256-cortex-m4-sys/82779255af57178ca736b6d5ec034f78f048c4cf/P256-Cortex-M4/LICENSE.txt",
+        "sha256": "6031b4c5f095c46cbeace9767c57ff1bfdde02ee1c352529233af2f43951163b",
+        "downloaded_bytes_sha256": "d523fe829a7e4a6eb5440aca2ef8b2db811403185a461dab810cc5ca820613ea",
+        "normalization": "CRLF to LF only; source archive follows repository text convention"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "panic-probe-1.0.0",
+    "files": [
+      {
+        "file": "licenses/upstream/panic-probe-1.0.0/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/knurling-rs/defmt/f6decae6e09d1216aff052aa0733a6b5e632a100/LICENSE-MIT",
+        "sha256": "2710a622a896bba67356913d4d0492cab5465f61b2ecce6d880aeb483834fb50"
+      },
+      {
+        "file": "licenses/upstream/panic-probe-1.0.0/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/knurling-rs/defmt/f6decae6e09d1216aff052aa0733a6b5e632a100/LICENSE-APACHE",
+        "sha256": "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "rmk-0.9.0",
+    "files": [],
+    "reason": "workspace licenses handled locally"
+  },
+  {
+    "package": "rmk-config-0.8.0",
+    "files": [],
+    "reason": "workspace licenses handled locally"
+  },
+  {
+    "package": "rmk-macro-0.8.0",
+    "files": [],
+    "reason": "workspace licenses handled locally"
+  },
+  {
+    "package": "rmk-types-0.4.0",
+    "files": [],
+    "reason": "workspace licenses handled locally"
+  },
+  {
+    "package": "trouble-host-0.8.0",
+    "files": [
+      {
+        "file": "licenses/upstream/trouble-host-0.8.0/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/embassy-rs/trouble/42e3e04de00db3951b126741e1f3602bfdf5df47/LICENSE-MIT",
+        "sha256": "83d04e56c5beb631d65d6bd7b78c9350083084acc19753a3e6e1b68806a607f5"
+      },
+      {
+        "file": "licenses/upstream/trouble-host-0.8.0/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/embassy-rs/trouble/42e3e04de00db3951b126741e1f3602bfdf5df47/LICENSE-APACHE",
+        "sha256": "64853d2f346cf20ad5a133c441e792d4b99b45adb2ef3acfa2b890d713e4ed0b"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "trouble-host-macros-0.6.0",
+    "files": [
+      {
+        "file": "licenses/upstream/trouble-host-macros-0.6.0/LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/embassy-rs/trouble/42e3e04de00db3951b126741e1f3602bfdf5df47/LICENSE-MIT",
+        "sha256": "83d04e56c5beb631d65d6bd7b78c9350083084acc19753a3e6e1b68806a607f5"
+      },
+      {
+        "file": "licenses/upstream/trouble-host-macros-0.6.0/LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/embassy-rs/trouble/42e3e04de00db3951b126741e1f3602bfdf5df47/LICENSE-APACHE",
+        "sha256": "64853d2f346cf20ad5a133c441e792d4b99b45adb2ef3acfa2b890d713e4ed0b"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "usbd-hid-descriptors-0.10.0",
+    "files": [
+      {
+        "file": "licenses/upstream/usbd-hid-descriptors-0.10.0/LICENSE",
+        "url": "https://raw.githubusercontent.com/twitchyliquid64/usbd-hid/e107c099ff2e988baa31720bd6d684d5469ee8c8/LICENSE",
+        "sha256": "4cec2a3c5484bbe8af8cc2cf73ef0b6c810e1a1f88f31ca84848705427450e40"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "usbd-hid-macros-0.10.1",
+    "files": [
+      {
+        "file": "licenses/upstream/usbd-hid-macros-0.10.1/LICENSE",
+        "url": "https://raw.githubusercontent.com/twitchyliquid64/usbd-hid/50a70265979b395d878ee361cddb76f78f033c20/LICENSE",
+        "sha256": "4cec2a3c5484bbe8af8cc2cf73ef0b6c810e1a1f88f31ca84848705427450e40"
+      }
+    ],
+    "reason": ""
+  },
+  {
+    "package": "void-1.0.2",
+    "files": [],
+    "reason": "no pinned upstream repository metadata"
+  },
+  {
+    "package": "yaml-rust2-0.11.1",
+    "files": [
+      {
+        "file": "licenses/upstream/yaml-rust2-0.11.1/Apache-LICENSE",
+        "url": "https://raw.githubusercontent.com/Ethiraric/yaml-rust2/8316be6808214d1eedb736442374ba3e49cd7c26/Apache-LICENSE",
+        "sha256": "278f0e5c23f023a2f1af8d528dd5c29dc3a5ea2dd63558aa8d4f077c09e037c7"
+      },
+      {
+        "file": "licenses/upstream/yaml-rust2-0.11.1/MIT-LICENSE",
+        "url": "https://raw.githubusercontent.com/Ethiraric/yaml-rust2/8316be6808214d1eedb736442374ba3e49cd7c26/MIT-LICENSE",
+        "sha256": "3dd30063cdb4a378736348c215cb84b78b0711ba7e39903162cae5ce71dc9757"
+      }
+    ],
+    "reason": ""
+  }
+]

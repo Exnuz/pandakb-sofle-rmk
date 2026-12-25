@@ -1,0 +1,37 @@
+diff --git a/lib/python/qmk/cli/generate/community_modules.py b/lib/python/qmk/cli/generate/community_modules.py
+index a5ab61f9..29d64566 100644
+--- a/lib/python/qmk/cli/generate/community_modules.py
++++ b/lib/python/qmk/cli/generate/community_modules.py
+@@ -147,9 +147,12 @@ def _generate_modules_rules(keyboard, filename):
+         lines.append('')
+         lines.append('OPT_DEFS += -DCOMMUNITY_MODULES_ENABLE=TRUE')
+         for module in modules:
+-            module_path = qmk.path.unix_style_path(find_module_path(module))
++            module_path = find_module_path(module)
+             if not module_path:
+                 raise FileNotFoundError(f"Module '{module}' not found.")
++            # Avoid embedding the absolute checkout path again below .build/obj_*.
++            # Native Windows GCC cannot open those doubled, overlong paths.
++            module_path = qmk.path.under_qmk_firmware(module_path) or qmk.path.unix_style_path(module_path)
+             lines.append('')
+             lines.append(f'COMMUNITY_MODULES += {module_path.name}')  # use module_path here instead of module as it may be a subdirectory
+             lines.append(f'OPT_DEFS += -DCOMMUNITY_MODULE_{module_path.name.upper()}_ENABLE=TRUE')
+diff --git a/util/build_id.py b/util/build_id.py
+index 77e56b59..d125fbe8 100644
+--- a/util/build_id.py
++++ b/util/build_id.py
+@@ -1,8 +1,13 @@
++import os
+ import random
+ 
+ 
+ def main():
+-    print("#define BUILD_ID ((uint32_t)0x{:08X})".format(random.randrange(0, 2 ** 24 - 1)))
++    value = os.environ.get("PANDA_BUILD_ID")
++    build_id = int(value, 0) if value else random.randrange(0, 2 ** 24 - 1)
++    if not 0 <= build_id < 2 ** 24:
++        raise ValueError("PANDA_BUILD_ID must be a 24-bit integer")
++    print("#define BUILD_ID ((uint32_t)0x{:08X})".format(build_id))
+ 
+ 
+ if __name__ == "__main__":

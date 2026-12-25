@@ -1,0 +1,13 @@
+PandaKB Sofle nRF52840 UI RC8.4 distribution terms
+
+The original application and retained RMK components are provided under their
+MIT/Apache licenses. The linked Nordic SoftDevice Controller and MPSL remain
+under the included Nordic-5-Clause license. This UF2 is for Nordic nRF52840
+integrated circuits. Preserve the supplied copyright notices, licenses and
+attributions when redistributing it. Nordic's restriction on reverse
+engineering applies to its binary components under the exact included terms.
+
+Read LICENSE, LICENSE-SCOPE.md, THIRD_PARTY_NOTICES.md,
+licenses/NORDIC-5-Clause.txt and THIRD-PARTY-LICENSES.zip. The whole UF2 must
+not be described as entirely MIT or entirely open-source. Hardware acceptance
+is separate from licensing and is recorded in the release manifest.
