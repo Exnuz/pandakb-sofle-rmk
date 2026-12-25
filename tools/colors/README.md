@@ -63,7 +63,7 @@ foreign-platform and unsupported-version drafts are rejected before replacement.
 Blocked/full browser storage leaves the working project intact and reports the
 failure; export a file instead. Browser data can be cleared or lost, and changing
 the server address/port uses a different storage origin. A local draft is not a
-portable backup.
+portable backup. Existing or unreadable drafts are never silently overwritten: Restore them first, or explicitly confirm replacement on the first edit. Cancelling preserves the saved draft and pauses autosave for that profile until Restore or reload; current edits remain available for Export. No-op edits leave history and verified Save unchanged.
 
 Switching profiles, replacing an edited project or leaving the page warns about
 changes without a confirmed downloaded backup or acknowledged keyboard Save. Cancellation
@@ -91,7 +91,7 @@ LEDs, while QMK's existing A8 command writes one flag. A one-primary-block
 edit uses 154 requests including full readback and activation. A complete
 replacement uses 305 requests on nRF or 857 on QMK. Fast preview of one RGB
 block uses 3 requests (write, matching read, activation); an unchanged preview
-activates once after identification, then uses no exchanges. Save uses 152 reads
+always uses one activation exchange so WHITE or another externally selected effect returns to Per-key. Save uses 152 reads
 followed by A6 only if every field matches. These are protocol-test
 counts, not measured hardware latency. Vial must stay closed because the
 shared legacy HID interface has no transaction identifiers.

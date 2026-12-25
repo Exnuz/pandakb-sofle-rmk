@@ -152,6 +152,14 @@ fn system_model(page: u8, eco: bool, now: u32, avg: u16) -> render::SystemModel 
             page: v.page,
             gear: system::GEAR.load(Relaxed),
         },
+        journal: if page == 29 {
+            [
+                rmk::panda_stats::WRITES.load(Relaxed),
+                rmk::panda_stats::ERRORS.load(Relaxed),
+            ]
+        } else {
+            [0; 2]
+        },
         version: system::VERSION,
         right_version: system::RIGHT_VERSION.load(Relaxed),
         receiver_version: system::RECEIVER_VERSION.load(Relaxed),
@@ -309,15 +317,22 @@ async fn rgb_task(mut spi: spim::Spim<'static>) {
                 previous_key = Some(key);
             }
         }
-        Timer::at(
-            started
-                + Duration::from_millis(if plan.brightness == 0 {
-                    100
-                } else if plan.eco {
-                    50
-                } else {
-                    25
-                }),
+        // Events refresh static frames immediately; bounded polling also covers
+        // external state writers and sleep/battery deadlines.
+        let interval = transition::rgb_interval_ms(
+            mode,
+            plan.brightness,
+            plan.animation,
+            plan.eco,
+            now.wrapping_sub(activity),
+            testing
+                || blend_step < 100
+                || (!connected && plan.brightness > 0)
+                || ripple.1.is_some(),
+        );
+        let _ = embassy_time::with_deadline(
+            started + Duration::from_millis(interval),
+            rmk::panda_lighting::RGB_WAKE.wait(),
         )
         .await;
     }
@@ -423,7 +438,12 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
                     initialized = false;
                 }
             }
-            let mut system = system_model(page, plan.eco, now, history.average());
+            let mut system = system_model(
+                page,
+                plan.eco,
+                Instant::now().as_millis() as u32,
+                history.average(),
+            );
             system.stats.link_ms = link_ms;
             let key = if splash {
                 UiKey::Boot(left)
@@ -433,7 +453,7 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
             if previous_key != Some(key) || !initialized {
                 let frame = if splash {
                     let mut f = render::Frame::new();
-                    f.center("RC9.5", 36, 1);
+                    f.center("RC9.7", 36, 1);
                     f.center(if left { "LEFT" } else { "RIGHT" }, 52, 1);
                     f.hardware()
                 } else {

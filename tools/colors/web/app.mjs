@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) Exnuz and contributors
 import { profiles, newProject, validateProject, Transport, Colors } from './protocol.mjs';
-import { Drafts } from './drafts.mjs';
+import { Drafts, DraftConflict } from './drafts.mjs';
 import { LEGACY_FORMAT, inspectLegacy, convertLegacy } from './legacy.mjs';
 const $ = id => document.getElementById(id);
 let project = newProject('qmk'), backup, client, busy = false, history = [], modified = false;
@@ -11,6 +11,7 @@ let pendingExportSnapshot = null;
 let lastDiagnostics;
 let openingDevice, connectionGeneration = 0;
 const drafts = new Drafts();
+const pausedDrafts = new Set();
 const selected = new Set();
 const message = text => { $('status').textContent = text; };
 const unprotected = () => JSON.stringify(project) !== protectedSnapshot;
@@ -22,10 +23,19 @@ function refreshDraft() {
   } catch (error) { draftAvailable = false; draftStatus = error.message; }
 }
 function autosaveDraft() {
+  if (pausedDrafts.has(project.platform)) { draftStatus = 'Existing draft preserved. Current edits are not autosaved; export the project or restore the saved draft.'; return; }
   try {
     const saved = drafts.save(project); draftAvailable = true;
     draftStatus = `Local draft saved (${new Date(saved.savedAt).toLocaleString()}). Export a file for a portable backup.`;
-  } catch (error) { draftStatus = error.message; }
+  } catch (error) {
+    if (error instanceof DraftConflict) {
+      if (globalThis.confirm('Replace the existing local draft with the current project? This discards the saved draft, including an unreadable or newer-version draft. Cancel preserves it and keeps current edits in the editor for Export.')) {
+        try { drafts.save(project, { replaceToken: error.token }); draftAvailable = true; draftStatus = 'Local draft explicitly replaced. Export a file for a portable backup.'; return; }
+        catch (retry) { draftStatus = retry.message; }
+      } else draftStatus = 'Existing draft preserved. Current edits are not autosaved; export the project or restore the saved draft.';
+      pausedDrafts.add(project.platform);
+    } else draftStatus = error.message;
+  }
 }
 const board = await fetch('./board-map.json').then(response => {
   if (!response.ok) throw new Error('Cannot load the board map');
@@ -103,7 +113,7 @@ function render() {
   $('export-status').textContent = unprotected() ? 'Changes have no confirmed downloaded backup or keyboard Save.' : 'No changes awaiting a confirmed backup or keyboard Save.';
   renderDiagnostics();
 }
-function edit(next) { history.push(structuredClone(project)); if (history.length > 30) history.shift(); project = next; projectRevision++; modified = true; appliedRevision = null; pendingExportSnapshot = null; autosaveDraft(); render(); message('Project modified locally. Preview or Apply to update the keyboard.'); }
+function edit(next) { if (JSON.stringify(next) === JSON.stringify(project)) return; history.push(structuredClone(project)); if (history.length > 30) history.shift(); project = next; projectRevision++; modified = true; appliedRevision = null; pendingExportSnapshot = null; autosaveDraft(); render(); message('Project modified locally. Preview or Apply to update the keyboard.'); }
 function download(value, name) {
   const url = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' }));
   const anchor = document.createElement('a'); anchor.href = url; anchor.download = name;
@@ -203,7 +213,7 @@ $('restore-draft').onclick = () => operation(async () => {
   const saved = drafts.load(project.platform);
   if (!saved) { refreshDraft(); return; }
   if (!confirmReplacement('Restore the saved local draft? Current changes have no confirmed downloaded backup or keyboard Save. Undo can restore the current project.')) return;
-  selected.clear(); edit(saved.project); message('Local draft restored. No keyboard settings were changed. Undo restores the previous project.');
+  drafts.adopt(saved.project); pausedDrafts.delete(project.platform); selected.clear(); edit(saved.project); message('Local draft restored. No keyboard settings were changed. Undo restores the previous project.');
 }, false);
 $('connect').onclick = () => operation(async () => {
   if (!navigator.hid) throw new Error('WebHID unavailable. Open this page in desktop Chrome or Edge on localhost.');

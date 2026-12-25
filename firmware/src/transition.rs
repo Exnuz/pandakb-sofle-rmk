@@ -70,12 +70,12 @@ fn rapid_layer_changes_wrap_and_abort_when_lights_go_off() {
 #[test]
 fn eco_cap_applies_even_during_an_active_fade() {
     let mut t = LayerBlend::new();
-    t.step(0,0,true,None);
-    t.step(1,1,true,Some(&[[48;3];36]));
+    t.step(0, 0, true, None);
+    t.step(1, 1, true, Some(&[[48; 3]; 36]));
     for progress in 0..100 {
-        let mut frame = [[9;3];36];
-        t.apply(&mut frame,progress,20);
-        assert_eq!(frame,[[9;3];36]);
+        let mut frame = [[9; 3]; 36];
+        t.apply(&mut frame, progress, 20);
+        assert_eq!(frame, [[9; 3]; 36]);
     }
 }
 
@@ -146,4 +146,35 @@ fn led_sleep_is_independent_and_preserves_power_limits() {
     assert_eq!(rgb_brightness(100, 100, 0, false, 1, 20_000, false), 0);
     assert_eq!(rgb_brightness(0, 98, 0, false, 1, 20_000, true), 98);
     assert_eq!(rgb_brightness(0, 98, 0, false, 0, 20_000, false), 0);
+}
+
+/// Static frames do not need a 40 Hz task. A 100 ms fallback bounds refresh
+/// latency even for state writers without a wake signal; animations keep cadence.
+pub fn rgb_interval_ms(
+    mode: u8,
+    brightness: u8,
+    animation: u8,
+    eco: bool,
+    idle: u32,
+    transient: bool,
+) -> u64 {
+    if transient || (brightness > 0 && animation != 2 && matches!(mode, 2 | 6 | 7)) || idle < 2000 {
+        if eco { 50 } else { 25 }
+    } else {
+        100
+    }
+}
+#[test]
+fn static_rgb_sleeps_but_active_effects_and_transitions_remain_smooth() {
+    for mode in [1, 3, 4, 5, 8, 9] {
+        assert_eq!(rgb_interval_ms(mode, 20, 0, false, 30000, false), 100);
+        assert_eq!(rgb_interval_ms(mode, 20, 0, false, 0, false), 25);
+        assert_eq!(rgb_interval_ms(mode, 20, 0, false, 30000, true), 25);
+    }
+    for mode in [2, 6, 7] {
+        assert_eq!(rgb_interval_ms(mode, 20, 0, false, 30000, false), 25);
+        assert_eq!(rgb_interval_ms(mode, 20, 0, true, 30000, false), 50);
+        assert_eq!(rgb_interval_ms(mode, 20, 2, false, 30000, false), 100);
+    }
+    assert_eq!(rgb_interval_ms(2, 0, 0, false, 30000, false), 100);
 }

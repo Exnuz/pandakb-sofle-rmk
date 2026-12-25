@@ -36,6 +36,7 @@ impl RemotePalette {
             }
             if changed {
                 REVISION.fetch_add(1, Relaxed);
+                crate::panda_lighting::wake();
             }
             self.next_part = 0;
         }
@@ -86,6 +87,7 @@ pub fn packet(req: &[u8; 32], reply: &mut [u8; 32]) -> bool {
     }
     if changed {
         REVISION.fetch_add(1, Relaxed);
+        crate::panda_lighting::wake();
     }
     true
 }

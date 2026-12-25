@@ -42,7 +42,7 @@ impl<'a> VialService<'a> {
             if reset {crate::boot::jump_to_bootloader();}return;
         }
         if report.output_data[..2] == [2, 0xa6] {
-            if !crate::panda_persist::save().await {
+            if !crate::panda_persist::save_rgb().await {
                 report.input_data[0] = 0xff;
             }
             return;
@@ -142,7 +142,7 @@ impl<'a> VialService<'a> {
                 crate::panda_lighting::packet(&report.output_data,&mut report.input_data);
             }
             ViaCommand::CustomSave => {
-                if !crate::panda_persist::save().await {
+                if !crate::panda_persist::save_rgb().await {
                     report.input_data[0] = 0xff;
                 }
             }

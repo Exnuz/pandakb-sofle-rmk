@@ -3,7 +3,20 @@
 pub const BASE_CAPABILITIES: u8 = 0x0f;
 pub const STATS_CAPABILITY: u8 = 0x10;
 pub const LIGHTING_CAPABILITY: u8 = 0x20;
-pub const CAPABILITIES: u8 = BASE_CAPABILITIES | STATS_CAPABILITY | LIGHTING_CAPABILITY;
+pub const WAKE_CAPABILITY: u8 = 0x80;
+pub const DELTA_CAPABILITY: u8 = 0x40;
+pub const CAPABILITIES: u8 =
+    BASE_CAPABILITIES | STATS_CAPABILITY | LIGHTING_CAPABILITY | DELTA_CAPABILITY | WAKE_CAPABILITY;
+pub fn allow_wake_tap(id: u8, held: u8, mods: u8, layer: u8, menu: u8) -> bool {
+    id < 30 && held == 0 && mods == 0 && layer == 0 && menu == 0
+}
+pub fn poll_period_ms(now: u32, activity: u32, busy: bool) -> u64 {
+    if busy || now.wrapping_sub(activity) < 5000 {
+        20
+    } else {
+        100
+    }
+}
 pub const PALETTE_BYTES: usize = 108;
 pub const PART_BYTES: usize = 27;
 pub const PARTS: u8 = 4;
@@ -29,6 +42,8 @@ pub struct PaletteTx {
     generation: u16,
     data: Option<[u8; PALETTE_BYTES]>,
     part: u8,
+    delta: bool,
+    changed: u8,
     acked: bool,
     sent_at: u32,
     retries: u8,
@@ -39,10 +54,15 @@ impl PaletteTx {
             generation: 0,
             data: None,
             part: PARTS,
+            delta: false,
+            changed: 15,
             acked: true,
             sent_at: 0,
             retries: 0,
         }
+    }
+    pub fn enable_delta(&mut self, enabled: bool) {
+        self.delta = enabled;
     }
     pub fn clear(&mut self) {
         self.data = None;
@@ -58,6 +78,9 @@ impl PaletteTx {
             self.update(data);
         }
     }
+    pub fn ready_to_display(&self) -> bool {
+        self.acked && self.data.is_some()
+    }
     pub fn confirmed(&self) -> bool {
         self.acked
     }
@@ -66,8 +89,24 @@ impl PaletteTx {
             return;
         }
         self.generation = self.generation.wrapping_add(1);
+        // A delta can only be based on a fully acknowledged generation.
+        self.changed = 15;
+        if self.delta && self.acked {
+            if let Some(old) = &self.data {
+                self.changed = 0;
+                for (i, (a, b)) in old
+                    .chunks_exact(PART_BYTES)
+                    .zip(data.chunks_exact(PART_BYTES))
+                    .enumerate()
+                {
+                    if a != b {
+                        self.changed |= 1 << i;
+                    }
+                }
+            }
+        }
         self.data = Some(data);
-        self.part = 0;
+        self.part = self.changed.trailing_zeros() as u8;
         self.acked = false;
         self.retries = 0;
     }
@@ -81,18 +120,31 @@ impl PaletteTx {
             if now.wrapping_sub(self.sent_at) < wait {
                 return None;
             }
+            if self.changed != 15 {
+                // A restart, lost part or lost ACK can invalidate the baseline.
+                self.changed = 15;
+                self.generation = self.generation.wrapping_add(1);
+            }
             self.part = 0;
             self.retries = self.retries.saturating_add(1);
         }
         let part = self.part;
         self.part += 1;
+        while self.part < PARTS && self.changed & (1 << self.part) == 0 {
+            self.part += 1;
+        }
         if self.part == PARTS {
             self.sent_at = now;
         }
         let mut chunk = [0; PART_BYTES];
         let offset = part as usize * PART_BYTES;
         chunk.copy_from_slice(&data[offset..offset + PART_BYTES]);
-        Some((self.generation, part, chunk))
+        let wire = if self.changed == 15 {
+            part
+        } else {
+            0x80 | self.changed << 2 | part
+        };
+        Some((self.generation, wire, chunk))
     }
     pub fn acknowledge(&mut self, generation: u16, hash: u32) -> bool {
         if generation != self.generation || self.data.is_none() {
@@ -107,6 +159,7 @@ impl PaletteTx {
             true
         } else {
             self.generation = self.generation.wrapping_add(1);
+            self.changed = 15;
             self.part = 0;
             self.acked = false;
             self.retries = 0;
@@ -120,6 +173,8 @@ impl PaletteTx {
 pub struct PaletteRx {
     generation: Option<u16>,
     mask: u8,
+    delta: bool,
+    expected: u8,
     data: [u8; PALETTE_BYTES],
     committed: bool,
 }
@@ -132,9 +187,14 @@ impl PaletteRx {
         Self {
             generation: None,
             mask: 0,
+            delta: false,
+            expected: 15,
             data: [0; PALETTE_BYTES],
             committed: false,
         }
+    }
+    pub fn enable_delta(&mut self, enabled: bool) {
+        self.delta = enabled;
     }
     pub fn receive(
         &mut self,
@@ -146,27 +206,46 @@ impl PaletteRx {
             apply: None,
             ack: None,
         };
-        if part >= PARTS {
+        let (part, expected) = if part < PARTS {
+            (part, 15)
+        } else if self.delta && part & 0xc0 == 0x80 {
+            let expected = (part >> 2) & 15;
+            let index = part & 3;
+            if expected == 15 || expected & (1 << index) == 0 {
+                return empty;
+            }
+            (index, expected)
+        } else {
             return empty;
-        }
+        };
         if let Some(current) = self.generation {
             if generation != current {
                 if generation.wrapping_sub(current) as i16 <= 0 {
                     return empty;
                 }
+                if expected != 15 && (!self.committed || generation != current.wrapping_add(1)) {
+                    return empty;
+                }
+                self.expected = expected;
                 self.mask = 0;
                 self.committed = false;
                 self.generation = Some(generation);
             }
         } else {
+            if expected != 15 {
+                return empty;
+            }
             self.generation = Some(generation);
+        }
+        if self.expected != expected {
+            return empty;
         }
         if !self.committed {
             let offset = part as usize * PART_BYTES;
             self.data[offset..offset + PART_BYTES].copy_from_slice(&data);
             self.mask |= 1 << part;
         }
-        if self.mask != 15 {
+        if self.mask != self.expected {
             return empty;
         }
         let apply = if self.committed {
@@ -237,4 +316,93 @@ pub fn merge_activity(
     } else {
         current
     }
+}
+
+/// Current physical holds plus one recent completed offline tap. Never queues text/history.
+pub struct ReconnectKeys {
+    held: u64,
+    online: bool,
+    candidate: Option<(u8, u32)>,
+    tap: Option<(u8, u32)>,
+    ambiguous: bool,
+    last: u32,
+}
+impl ReconnectKeys {
+    pub const fn new() -> Self {
+        Self {
+            held: 0,
+            online: false,
+            candidate: None,
+            tap: None,
+            ambiguous: false,
+            last: 0,
+        }
+    }
+    pub fn key(&mut self, row: u8, col: u8, pressed: bool, now: u32) {
+        if row >= 10 || col >= 6 {
+            return;
+        }
+        let id = row * 6 + col;
+        let bit = 1u64 << id;
+        let was = self.held & bit != 0;
+        let previous = self.held;
+        if pressed {
+            self.held |= bit;
+        } else {
+            self.held &= !bit;
+        }
+        if self.online || was == pressed {
+            return;
+        }
+        if previous == 0 && now.wrapping_sub(self.last) > 2000 {
+            self.ambiguous = false;
+            self.tap = None;
+            self.candidate = None;
+        }
+        self.last = now;
+        if pressed {
+            if previous != 0 || self.tap.is_some() || self.candidate.is_some() {
+                self.ambiguous = true;
+            }
+            self.candidate = Some((id, now));
+        } else if let Some((key, at)) = self.candidate {
+            if key == id {
+                if now.wrapping_sub(at) <= 500 && !self.ambiguous && self.held == 0 {
+                    self.tap = Some((id, now));
+                }
+                self.candidate = None;
+            }
+        }
+    }
+    pub fn offline(&mut self) {
+        if self.online {
+            self.candidate = None;
+            self.tap = None;
+            self.ambiguous = false;
+        }
+        self.online = false;
+    }
+    pub fn connect(&mut self, now: u32) -> (u64, Option<u8>) {
+        self.online = true;
+        self.candidate = None;
+        let tap = self
+            .tap
+            .take()
+            .filter(|(_, at)| now.wrapping_sub(*at) <= 2000 && self.held == 0 && !self.ambiguous)
+            .map(|(id, _)| id);
+        (self.held, tap)
+    }
+}
+/// Metadata can slow down only after a quiet burst; key forwarding is independent.
+pub fn metadata_period_ms(now: u32, activity: u32, menu: bool) -> u32 {
+    if menu || now.wrapping_sub(activity) < 5000 {
+        1000
+    } else {
+        5000
+    }
+}
+
+/// Hello must arrive promptly, before any newer online press, and negotiate the gate.
+pub fn wake_tap_allowed(at: u32, now: u32, revision: u32, current: u32, capable: bool) -> bool {
+    capable && now.wrapping_sub(at) <= 500 && revision == current
 }

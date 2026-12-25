@@ -1,4 +1,4 @@
-//! Standalone tests/preview of the actual RC9.5 renderer, without USB/BLE devices.
+//! Standalone tests/preview of the actual RC9.7 renderer, without USB/BLE devices.
 #![allow(dead_code)]
 pub mod types {
     pub use rmk_types::{ble, connection};
@@ -274,7 +274,7 @@ fn no_whole_screen_shift_in_any_power_policy() {
 fn all_menu_pages_and_idle_gesture_boundaries_have_safe_cache_keys() {
     let h = [40; 30];
     let mut m = model(&h);
-    for page in 1..=26 {
+    for page in 1..=29 {
         m.page = page;
         let s = SystemModel {
             title: system::menu_title(page),
@@ -608,7 +608,7 @@ fn export_actual_framebuffer_preview() {
         examples.push((label, s, 0, 0, page, 100));
     }
     let mut html = String::from(
-        "<!doctype html><meta charset='utf-8'><title>RC9.5 actual framebuffer preview</title><style>body{background:#121720;color:#e8f1fa;font:14px system-ui;margin:28px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}.card{background:#1d2633;border-radius:12px;padding:12px}.pair{display:flex;gap:22px;justify-content:center}svg{width:96px;height:384px;border:6px solid #060a10;image-rendering:pixelated}h2{font-size:14px}</style><h1>RC9.5 · actual Rust framebuffer</h1><p>Original approved panda layout. Fixed 0–180 WPM / 15 × 4-second bars. Logical 32×128 view; hardware rotation is tested separately. No hardware connected.</p><div class='grid'>",
+        "<!doctype html><meta charset='utf-8'><title>RC9.7 actual framebuffer preview</title><style>body{background:#121720;color:#e8f1fa;font:14px system-ui;margin:28px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}.card{background:#1d2633;border-radius:12px;padding:12px}.pair{display:flex;gap:22px;justify-content:center}svg{width:96px;height:384px;border:6px solid #060a10;image-rendering:pixelated}h2{font-size:14px}</style><h1>RC9.7 · actual Rust framebuffer</h1><p>Original approved panda layout. Fixed 0–180 WPM / 15 × 4-second bars. Logical 32×128 view; hardware rotation is tested separately. No hardware connected.</p><div class='grid'>",
     );
     for (label, s, mods, leds, page, tick) in examples {
         let mut m = model(&h);

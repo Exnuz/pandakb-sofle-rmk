@@ -1,5 +1,5 @@
 //! Actual no-heap split protocol state, exercised without a radio or clock.
-#![allow(dead_code)]
+#![allow(dead_code, unexpected_cfgs)]
 #[path = "../../rmk-ui-core/rmk/src/panda_maintenance.rs"]
 mod maintenance;
 #[path = "../../rmk-ui-core/rmk/src/panda_record.rs"]
@@ -213,7 +213,177 @@ fn moving_palette_waits_for_ack_then_offers_latest_without_starvation() {
         assert!(tx.matches(&palette(1)));
     }
     assert!(tx.acknowledge(chunks[0].0, sync::checksum(&palette(1))));
+    assert!(tx.ready_to_display());
     tx.offer(palette(19));
     assert!(tx.matches(&palette(19)));
     assert_eq!(parts(&mut tx, 30)[0].0, chunks[0].0.wrapping_add(1));
+}
+
+#[test]
+fn reconnect_holds_recent_tap_dedup_and_stale_expiry() {
+    let mut s = sync::ReconnectKeys::new();
+    s.key(1, 2, true, 100);
+    s.key(1, 2, true, 101);
+    s.key(2, 3, true, 200);
+    s.key(2, 3, false, 250);
+    assert_eq!(s.connect(300), ((1u64 << 8), None));
+    assert_eq!(s.connect(301), ((1u64 << 8), None));
+    s.key(1, 2, false, 302);
+    s.offline();
+    s.key(0, 0, false, 400);
+    assert_eq!(s.connect(401), (0, None));
+    s.offline();
+    s.key(3, 3, true, u32::MAX - 100);
+    s.key(3, 3, false, u32::MAX - 50);
+    assert_eq!(s.connect(20), (0, Some(21)));
+    s.offline();
+    s.key(0, 1, true, 100);
+    s.key(0, 1, false, 110);
+    assert_eq!(s.connect(2200), (0, None));
+    s.offline();
+    s.key(0, 1, true, 3000);
+    s.key(0, 1, false, 3600);
+    assert_eq!(s.connect(3601), (0, None));
+    s.offline();
+    s.key(0, 2, true, 4000);
+    s.key(0, 2, false, 4050);
+    s.key(0, 2, true, 4100);
+    assert_eq!(s.connect(4200), (4, None));
+}
+
+#[test]
+fn idle_metadata_period_preserves_active_burst_and_wrap() {
+    assert_eq!(sync::metadata_period_ms(100, 100, false), 1000);
+    assert_eq!(sync::metadata_period_ms(6000, 0, false), 5000);
+    assert_eq!(sync::metadata_period_ms(6000, 0, true), 1000);
+    assert_eq!(sync::metadata_period_ms(10, u32::MAX - 100, false), 1000);
+}
+
+#[test]
+fn reconnect_suppresses_chords_and_multiple_taps_but_preserves_wake_across_retry() {
+    let mut s = sync::ReconnectKeys::new();
+    s.key(0, 0, true, 100);
+    s.key(0, 0, false, 150);
+    s.offline();
+    assert_eq!(s.connect(300), (0, Some(0)));
+    s.offline();
+    s.key(0, 0, true, 400);
+    s.key(0, 1, true, 410);
+    s.key(0, 0, false, 420);
+    s.key(0, 1, false, 430);
+    assert_eq!(s.connect(450), (0, None));
+    s.offline();
+    s.key(0, 0, true, 500);
+    s.key(0, 0, false, 510);
+    s.key(0, 1, true, 520);
+    s.key(0, 1, false, 530);
+    assert_eq!(s.connect(550), (0, None));
+}
+
+#[test]
+fn wake_hello_is_bounded_negotiated_and_invalidated_by_new_input() {
+    assert!(sync::wake_tap_allowed(100, 300, 1, 1, true));
+    assert!(!sync::wake_tap_allowed(100, 601, 1, 1, true));
+    assert!(!sync::wake_tap_allowed(100, 300, 1, 2, true));
+    assert!(!sync::wake_tap_allowed(100, 300, 1, 1, false));
+    assert!(sync::wake_tap_allowed(u32::MAX - 100, 20, 1, 1, true));
+}
+
+#[test]
+fn wake_never_combines_with_modifiers_menu_layer_or_held_keys() {
+    assert!(sync::allow_wake_tap(29, 0, 0, 0, 0));
+    // The transport can accept a replay while a local Ctrl is still in the FIFO.
+    // Re-evaluate the gate at dispatch with the newly processed Ctrl.
+    let mut modifiers = 0;
+    let accepted = sync::allow_wake_tap(1, 0, modifiers, 0, 0);
+    modifiers |= 1;
+    assert!(accepted && !sync::allow_wake_tap(1, 1, modifiers, 0, 0));
+    for args in [
+        (30, 0, 0, 0, 0),
+        (0, 1, 0, 0, 0),
+        (0, 0, 1, 0, 0),
+        (0, 0, 0, 1, 0),
+        (0, 0, 0, 0, 5),
+    ] {
+        assert!(!sync::allow_wake_tap(
+            args.0, args.1, args.2, args.3, args.4
+        ));
+    }
+    assert_eq!(sync::poll_period_ms(7000, 0, false), 100);
+    assert_eq!(sync::poll_period_ms(7000, 0, true), 20);
+    assert_eq!(sync::poll_period_ms(5, u32::MAX - 100, false), 20);
+}
+
+fn baseline() -> (sync::PaletteTx, sync::PaletteRx) {
+    let mut tx = sync::PaletteTx::new();
+    let mut rx = sync::PaletteRx::new();
+    tx.enable_delta(true);
+    rx.enable_delta(true);
+    tx.update(palette(1));
+    for (g, p, d) in parts(&mut tx, 0) {
+        if let Some((g, c)) = rx.receive(g, p, d).ack {
+            assert!(tx.acknowledge(g, c));
+        }
+    }
+    assert!(tx.confirmed());
+    (tx, rx)
+}
+
+#[test]
+fn all_delta_masks_atomic_reorder_and_legacy_fallback() {
+    for mask in 1..16u8 {
+        let (mut tx, mut rx) = baseline();
+        let mut data = palette(1);
+        for i in 0..4 {
+            if mask & (1 << i) != 0 {
+                data[i * 27] ^= 123;
+            }
+        }
+        tx.offer(data);
+        let mut chunks = Vec::new();
+        while let Some(chunk) = tx.next(1) {
+            chunks.push(chunk);
+        }
+        assert_eq!(chunks.len(), mask.count_ones() as usize);
+        let mut legacy = sync::PaletteRx::new();
+        while let Some((g, p, d)) = chunks.pop() {
+            if mask != 15 {
+                assert!(legacy.receive(g, p, d).apply.is_none());
+            }
+            let r = rx.receive(g, p, d);
+            if chunks.is_empty() {
+                assert_eq!(r.apply, Some(data));
+                let (sequence, crc) = r.ack.unwrap();
+                assert!(tx.acknowledge(sequence, crc));
+                assert!(rx.receive(g, p, d).apply.is_none());
+            } else {
+                assert!(r.apply.is_none() && r.ack.is_none());
+            }
+        }
+        tx.enable_delta(false);
+        data[4] ^= 1;
+        tx.offer(data);
+        assert!(parts(&mut tx, 2).iter().all(|(_, p, _)| *p < 4));
+    }
+}
+
+#[test]
+fn lost_delta_recovers_by_full_generation() {
+    let (mut tx, mut rx) = baseline();
+    let mut data = palette(1);
+    data[27] ^= 2;
+    data[107] ^= 4;
+    tx.offer(data);
+    let (g, p, d) = tx.next(1).unwrap();
+    assert!(rx.receive(g, p, d).apply.is_none());
+    let _lost = tx.next(1).unwrap();
+    assert!(tx.next(300).is_none());
+    for (sequence, part, bytes) in parts(&mut tx, 301) {
+        assert_ne!(sequence, g);
+        assert!(part < 4);
+        let received = rx.receive(sequence, part, bytes);
+        if part == 3 {
+            assert_eq!(received.apply, Some(data));
+        }
+    }
 }

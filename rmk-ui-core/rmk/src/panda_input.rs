@@ -11,6 +11,81 @@ pub fn scale(unit: i8, gear: u8) -> i8 {
         _ => unit,
     }
 }
+/// Reference counts for independent modifier/button owners. Unmatched releases cannot underflow.
+#[derive(Default)]
+pub struct MaskCounter {
+    counts: [u16; 8],
+}
+impl MaskCounter {
+    pub fn update(&mut self, mask: u8, pressed: bool) -> u8 {
+        for bit in 0..8 {
+            if mask & (1 << bit) != 0 {
+                self.counts[bit] = if pressed {
+                    self.counts[bit].saturating_add(1)
+                } else {
+                    self.counts[bit].saturating_sub(1)
+                };
+            }
+        }
+        self.mask()
+    }
+    pub fn mask(&self) -> u8 {
+        self.counts
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (bit, count)| {
+                mask | if *count != 0 { 1 << bit } else { 0 }
+            })
+    }
+}
+/// Weak WM modifiers retain their upstream "new key clears weak modifiers" behavior,
+/// but releases belong to their original source, so an older release cannot clear a new WM.
+pub struct WeakModifiers {
+    owners: [u32; 64],
+    masks: [u8; 64],
+}
+impl Default for WeakModifiers {
+    fn default() -> Self {
+        Self {
+            owners: [0; 64],
+            masks: [0; 64],
+        }
+    }
+}
+impl WeakModifiers {
+    pub fn clear(&mut self) {
+        self.masks.fill(0);
+    }
+    pub fn suppress(&mut self, mask: u8) {
+        for value in &mut self.masks {
+            *value &= !mask;
+        }
+    }
+    pub fn update(&mut self, owner: u32, mask: u8, pressed: bool) -> u8 {
+        if pressed {
+            if let Some(slot) = self
+                .masks
+                .iter()
+                .enumerate()
+                .find_map(|(i, m)| (*m != 0 && self.owners[i] == owner).then_some(i))
+                .or_else(|| self.masks.iter().position(|m| *m == 0))
+            {
+                self.owners[slot] = owner;
+                self.masks[slot] |= mask;
+            }
+        } else {
+            for (i, key) in self.owners.iter().enumerate() {
+                if *key == owner {
+                    self.masks[i] &= !mask;
+                }
+            }
+        }
+        self.mask()
+    }
+    pub fn mask(&self) -> u8 {
+        self.masks.iter().fold(0, |mask, value| mask | *value)
+    }
+}
 #[derive(Default)]
 pub struct GuiGuard {
     locked: bool,
@@ -37,6 +112,39 @@ impl GuiGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn independent_modifier_owners_and_multi_bit_holds() {
+        let mut refs = MaskCounter::default();
+        assert_eq!(refs.update(2, true), 2); // physical Shift
+        assert_eq!(refs.update(3, true), 3); // held Ctrl+Shift (TD/LM/Modifier)
+        assert_eq!(refs.update(2, false), 3);
+        assert_eq!(refs.update(3, false), 0);
+        assert_eq!(refs.update(3, false), 0);
+        for bit in 0..8 {
+            let mask = 1 << bit;
+            assert_eq!(refs.update(mask, true), mask);
+            assert_eq!(refs.update(mask, true), mask);
+            assert_eq!(refs.update(mask, false), mask);
+            assert_eq!(refs.update(mask, false), 0);
+        }
+    }
+    #[test]
+    fn weak_old_release_cannot_cancel_new_wm_and_explicit_mods_are_independent() {
+        let mut explicit = MaskCounter::default();
+        let mut weak = WeakModifiers::default();
+        explicit.update(2, true);
+        assert_eq!(weak.update(10, 2, true) | explicit.mask(), 2);
+        weak.clear();
+        assert_eq!(weak.update(11, 2, true), 2);
+        assert_eq!(weak.update(10, 2, false), 2); // old WM was cleared by next press
+        assert_eq!(weak.update(11, 2, false) | explicit.mask(), 2);
+        assert_eq!(explicit.update(2, false), 0);
+        weak.update(10, 3, true);
+        weak.update(11, 2, true);
+        assert_eq!(weak.update(10, 3, false), 2);
+        weak.suppress(2);
+        assert_eq!(weak.mask(), 0);
+    }
     #[test]
     fn gui_release_and_rearm() {
         let mut g = GuiGuard::default();

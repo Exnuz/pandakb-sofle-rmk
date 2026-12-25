@@ -45,6 +45,7 @@ struct Flash {
     data: Vec<u8>,
     budget: usize,
     operations: usize,
+    reads: usize,
     erases: [usize; 4],
     fail_after_commit: bool,
 }
@@ -54,6 +55,7 @@ impl Flash {
             data: vec![255; 16384],
             budget: usize::MAX,
             operations: 0,
+            reads: 0,
             erases: [0; 4],
             fail_after_commit: false,
         }
@@ -72,6 +74,7 @@ impl ReadNorFlash for Flash {
     const READ_SIZE: usize = 1;
     async fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Fault> {
         let at = self.at(offset, bytes.len());
+        self.reads += 1;
         bytes.copy_from_slice(&self.data[at..at + bytes.len()]);
         Ok(())
     }
@@ -179,6 +182,48 @@ fn complete_minute_precedes_eviction_and_running_sum_matches_reference() {
         }
     }
     assert!(s.progress.best > 0);
+}
+#[test]
+fn stale_snapshot_and_missing_ticks_do_not_erase_records() {
+    for stale in [false, true] {
+        let mut s = State::new();
+        for i in 0..300 {
+            s.record(4, true, 1000 + i * 100);
+        }
+        if stale {
+            s.snapshot(30899);
+        }
+        assert_eq!(s.snapshot(30901).best, 0);
+        let snap = s.snapshot(95000);
+        assert_eq!((snap.best, snap.active_secs), (60, 34));
+        assert_eq!(s.snapshot(155000).best, 60);
+    }
+}
+#[test]
+fn journal_fast_path_and_uncertain_retry() {
+    let mut flash = Flash::new();
+    let mut cursor = None;
+    assert!(block_on(journal::append_cached(&mut flash, progress(1), &mut cursor)).unwrap());
+    flash.reads = 0;
+    assert!(block_on(journal::append_cached(&mut flash, progress(2), &mut cursor)).unwrap());
+    assert_eq!(flash.reads, 2);
+    flash.fail_after_commit = true;
+    assert!(block_on(journal::append_cached(&mut flash, progress(3), &mut cursor)).is_err());
+    assert!(cursor.is_none());
+    flash.reads = 0;
+    let mut wrote = true;
+    assert!(
+        block_on(journal::append_tracked(
+            &mut flash,
+            progress(3),
+            &mut cursor,
+            &mut wrote
+        ))
+        .unwrap()
+    );
+    assert!(!wrote);
+    assert_eq!(flash.reads, journal::SLOTS);
+    assert_eq!(cursor.unwrap().sequence, 3);
 }
 #[test]
 fn exactly_first_minute_is_counted() {
@@ -394,6 +439,13 @@ fn runtime_primary_restore_manual_save_reset_and_remote_mirror() {
             .progress,
         Progress::default()
     );
+    panda_stats::CHECKPOINT.reset();
+    panda_stats::record(4, 0, 500);
+    panda_stats::tick(55000);
+    assert!(!panda_stats::CHECKPOINT.signaled());
+    panda_stats::tick(55500);
+    assert!(panda_stats::CHECKPOINT.signaled());
+    assert!(panda_stats::ERRORS.load(core::sync::atomic::Ordering::Relaxed) > 0);
     panda_stats::set_primary(false);
     panda_stats::receive(
         Snapshot {

@@ -53,6 +53,19 @@ impl NorFlash for Memory {
     }
 }
 fn tail_records() {
+    for old in 0..80 {
+        for live in 0..80 {
+            let mut original = [0x80; 34];
+            let mut palette = [0x33; 34];
+            original[30] = 0xad + old;
+            palette[30] = 0xad + live;
+            panda_record::retain_system_settings(&mut palette, &original);
+            assert_eq!(palette[30], 0xad + live % 20 + old / 20 * 20);
+            assert_eq!(palette[26], 0xb3);
+            assert_eq!(&palette[31..], &original[31..]);
+            assert_eq!(palette[20], 0x33);
+        }
+    }
     let format = panda_record::LIGHTING;
     let legacy = panda_record::LEGACY_LIGHTING;
     let mut flash = Memory {

@@ -29,6 +29,9 @@ use crate::input_device::rotary_encoder::Direction;
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, MaxSize, Eq, PartialEq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct KeyboardEvent {
+    /// Local-only marker. The split wire format for normal Key events stays unchanged.
+    #[serde(skip)]
+    pub(crate) wake_tap: bool,
     pub pressed: bool,
     pub pos: KeyboardEventPos,
 }
@@ -38,6 +41,7 @@ impl KeyboardEvent {
         Self {
             pressed,
             pos: KeyboardEventPos::Key(KeyPos { row, col }),
+            wake_tap: false,
         }
     }
 
@@ -45,6 +49,7 @@ impl KeyboardEvent {
         Self {
             pressed,
             pos: KeyboardEventPos::RotaryEncoder(RotaryEncoderPos { id, direction }),
+            wake_tap: false,
         }
     }
 }

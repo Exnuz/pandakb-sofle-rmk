@@ -29,6 +29,7 @@ static SLEEP_INPUT: Signal<crate::RawMutex, bool> = Signal::new();
 /// when it's already awake.
 pub(crate) fn report_activity() {
     crate::panda_system::LAST_ACTIVITY.store(embassy_time::Instant::now().as_millis()as u32,Ordering::Relaxed);
+    crate::panda_lighting::wake();
     SLEEP_INPUT.signal(false);
 }
 
@@ -72,6 +73,7 @@ async fn manage_sleep_state(idle_timeout: Duration) -> ! {
             }
         }
         info!("Entering sleep mode");
+        crate::panda_stats::before_sleep();
         SLEEPING_STATE.store(true, Ordering::Release);
         publish_event(SleepStateEvent::new(true));
 

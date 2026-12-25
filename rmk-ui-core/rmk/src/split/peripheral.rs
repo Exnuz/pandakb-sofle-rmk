@@ -112,11 +112,17 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                 .ok();
         }
 
+        #[cfg(not(feature = "_ble"))]
         let mut key_sub = KeyboardEvent::subscriber();
+        #[cfg(feature = "_ble")]
+        let mut resync_pending = true;
+        #[cfg(feature = "_ble")]
+        let mut pending_wake: Option<(u8, u32, u32)> = None;
         let mut remote_palette = crate::panda_colors::RemotePalette::default();
         let mut palette_rx = super::panda_sync::PaletteRx::new();
         let mut stats_rx = crate::panda_stats_model::RemoteRx::new();
         let mut modern = false;
+        let mut pending_ack: Option<SplitMessage> = None;
         #[cfg(feature = "_ble")]
         let mut charging_state_sub = ChargingStateEvent::subscriber();
         let mut pointing_sub = PointingEvent::subscriber();
@@ -125,8 +131,24 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
 
         loop {
             let read_message_to_send = async {
+                let next_key = async {
+                    #[cfg(feature = "_ble")]
+                    {
+                        super::ble::peripheral::reconnect_next_key().await
+                    }
+                    #[cfg(not(feature = "_ble"))]
+                    {
+                        key_sub.next_message_pure().await
+                    }
+                };
                 crate::select_biased_with_feature! {
-                    e = key_sub.next_message_pure().fuse() => SplitMessage::Key(e),
+                    e = next_key.fuse() => SplitMessage::Key(e),
+                    ack = async {
+                        match pending_ack {
+                            Some(message) => message,
+                            None => core::future::pending().await,
+                        }
+                    }.fuse() => ack,
                     with_feature("_ble"): e = charging_state_sub.next_message_pure().fuse() => {
                         SplitMessage::BatteryStatus(BatteryStatus::Available {
                             charge_state: e.charging.into(),
@@ -138,315 +160,374 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                 }
             };
 
-            match select(self.split_driver.read(), read_message_to_send).await {
-                Either::First(m) => match m {
+            match select(read_message_to_send, self.split_driver.read()).await {
+                Either::Second(m) => match m {
                     // Process split messages from the central
-                    Ok(split_message) => match split_message {
-                        SplitMessage::PandaHello { capabilities, .. } => {
-                            modern = capabilities & super::panda_sync::BASE_CAPABILITIES
-                                == super::panda_sync::BASE_CAPABILITIES;
-                            if self
-                                .send(&SplitMessage::PandaHello {
-                                    version: crate::panda_system::VERSION,
-                                    capabilities: super::panda_sync::CAPABILITIES,
-                                })
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        SplitMessage::PandaSystemSettings {
-                            clock,
-                            activity,
-                            power,
-                            timeout,
-                            menu_timeout,
-                            contrast,
-                            flags,
-                            animation,
-                        } if modern => {
-                            use crate::panda_system as system;
-                            use core::sync::atomic::Ordering::Relaxed;
-                            let local = embassy_time::Instant::now().as_millis() as u32;
-                            system::PHASE_OFFSET.store(clock.wrapping_sub(local), Relaxed);
-                            let activity = super::panda_sync::merge_activity(
-                                local,
-                                system::LAST_ACTIVITY.load(Relaxed),
-                                clock,
-                                activity,
-                            );
-                            system::LAST_ACTIVITY.store(activity, Relaxed);
-                            system::POWER.store(power.min(2), Relaxed);
-                            system::TIMEOUT.store(timeout.min(3), Relaxed);
-                            system::MENU_TIMEOUT.store(menu_timeout.min(3), Relaxed);
-                            system::CONTRAST.store(contrast, Relaxed);
-                            system::DISPLAY.store(flags & 1 != 0, Relaxed);
-                            system::RGB_TIMEOUT.store((flags >> 4) & 3, Relaxed);
-                            system::DEBOUNCE.store(flags >> 6, Relaxed);
-                            system::TEST.store(flags & 2 != 0, Relaxed);
-                            system::ANIMATION.store(animation.min(2), Relaxed);
-                        }
-                        SplitMessage::PandaLightingSettings { zone, flags } if modern => {
-                            use crate::panda_lighting as light;
-                            use core::sync::atomic::Ordering::Relaxed;
-                            light::ZONE.store(zone.min(2), Relaxed);
-                            light::CAPS_INDICATOR.store(flags & 1 != 0, Relaxed);
-                            light::LOW_BATTERY.store(flags & 2 != 0, Relaxed);
-                        }
-                        SplitMessage::PandaStatsCore {
-                            epoch,
-                            total,
-                            session,
-                            active_secs,
-                            lifetime_secs,
-                            best,
-                            achievements,
-                            page,
-                        } if modern => {
-                            let core = crate::panda_stats::Snapshot {
-                                total,
-                                session,
-                                active_secs,
-                                lifetime_secs,
-                                best,
-                                achievements: achievements as u32,
-                                page,
-                                ..Default::default()
-                            };
-                            if let Some((snapshot, time)) = stats_rx.core(epoch, core) {
-                                crate::panda_stats::receive(snapshot, time);
-                            }
-                        }
-                        SplitMessage::PandaStatsLive {
-                            epoch,
-                            physical,
-                            session_physical,
-                            award,
-                            award_value,
-                            award_ms,
-                        } if modern => {
-                            let now = embassy_time::Instant::now().as_millis() as u32;
-                            if let Some((snapshot, time)) = stats_rx.live(
-                                epoch,
-                                physical,
-                                session_physical,
-                                award,
-                                award_value,
-                                award_ms,
-                                now,
-                            ) {
-                                crate::panda_stats::receive(snapshot, time);
-                            }
-                        }
-                        SplitMessage::PandaTestState {
-                            count,
-                            row,
-                            col,
-                            encoder,
-                        } if modern => {
-                            use crate::panda_system as system;
-                            use core::sync::atomic::Ordering::Relaxed;
-                            system::TEST_COUNT.store(count, Relaxed);
-                            system::TEST_ROW.store(row, Relaxed);
-                            system::TEST_COL.store(col, Relaxed);
-                            system::TEST_ENCODER.store(encoder, Relaxed);
-                        }
-                        SplitMessage::PandaPalettePart {
-                            generation,
-                            part,
-                            data,
-                        } if modern => {
-                            let received = palette_rx.receive(generation, part, data);
-                            if let Some(palette) = received.apply {
-                                use core::sync::atomic::Ordering::Relaxed;
-                                for (target, value) in
-                                    crate::panda_colors::REMOTE.iter().zip(palette)
-                                {
-                                    target.store(value, Relaxed);
+                    Ok(split_message) => {
+                        #[cfg(feature = "_ble")]
+                        if resync_pending {
+                            resync_pending = false;
+
+                            let (held, tap, revision) =
+                                super::ble::peripheral::reconnect_snapshot().await;
+                            pending_wake = tap.map(|id| {
+                                (
+                                    id,
+                                    embassy_time::Instant::now().as_millis() as u32,
+                                    revision,
+                                )
+                            });
+                            for id in 0..60u8 {
+                                if held & (1u64 << id) != 0 {
+                                    if self
+                                        .send(&SplitMessage::Key(KeyboardEvent::key(
+                                            id / 6,
+                                            id % 6,
+                                            true,
+                                        )))
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
                                 }
-                                crate::panda_colors::REVISION.fetch_add(1, Relaxed);
                             }
-                            if let Some((generation, checksum)) = received.ack {
+                        }
+                        match split_message {
+                            SplitMessage::PandaHello { capabilities, .. } => {
+                                palette_rx.enable_delta(
+                                    capabilities & super::panda_sync::DELTA_CAPABILITY != 0,
+                                );
+                                modern = capabilities & super::panda_sync::BASE_CAPABILITIES
+                                    == super::panda_sync::BASE_CAPABILITIES;
                                 if self
-                                    .send(&SplitMessage::PandaPaletteAck {
-                                        generation,
-                                        checksum,
+                                    .send(&SplitMessage::PandaHello {
+                                        version: crate::panda_system::VERSION,
+                                        capabilities: super::panda_sync::CAPABILITIES,
                                     })
                                     .await
                                     .is_err()
                                 {
                                     break;
                                 }
-                            }
-                        }
-                        SplitMessage::ConnectionStatus(status) => {
-                            trace!("Received central connection status: {:?}", status);
-                            update_status(|c| *c = status);
-                            // The central sends this only after subscribing to split notifications.
-                            #[cfg(feature = "_ble")]
-                            self.split_driver
-                                .write(&SplitMessage::BatteryStatus(
-                                    crate::input_device::battery::current_battery_status().into(),
-                                ))
-                                .await
-                                .ok();
-                        }
-                        #[cfg(all(feature = "_ble", feature = "storage"))]
-                        SplitMessage::ClearPeer => {
-                            // Clear the peer address
-                            FLASH_CHANNEL
-                                .send(crate::storage::FlashOperationMessage::PeerAddress(
-                                    PeerAddress::new(0, false, [0; 6]),
-                                ))
-                                .await;
-                        }
-                        SplitMessage::KeyboardIndicator(indicator) => {
-                            // Publish KeyboardIndicator event
-                            publish_event(LedIndicatorEvent::new(
-                                rmk_types::led_indicator::LedIndicator::from_bits(indicator),
-                            ));
-                        }
-                        SplitMessage::PandaUiSettings {
-                            mode,
-                            brightness,
-                            layer,
-                            mods,
-                            leds,
-                            wpm,
-                            hue,
-                            sat,
-                            speed,
-                        } => {
-                            use crate::panda_ui as ui;
-                            use core::sync::atomic::Ordering::Relaxed;
-                            ui::RGB.store(mode, Relaxed);
-                            ui::BRIGHT.store(brightness, Relaxed);
-                            ui::LAYER.store(layer, Relaxed);
-                            ui::MODS.store(mods, Relaxed);
-                            ui::LEDS.store(leds, Relaxed);
-                            ui::WPM.store(wpm, Relaxed);
-                            crate::panda_lighting::HUE.store(hue, Relaxed);
-                            crate::panda_lighting::SAT.store(sat, Relaxed);
-                            crate::panda_lighting::SPEED.store(speed, Relaxed);
-                        }
-                        SplitMessage::PandaKeyColors(offset, data) if !modern => {
-                            remote_palette.receive(offset, data)
-                        }
-                        SplitMessage::Layer(layer) => {
-                            crate::panda_ui::LAYER
-                                .store(layer, core::sync::atomic::Ordering::Relaxed);
-                            // Publish Layer event
-                            publish_event(LayerChangeEvent::new(layer));
-                        }
-                        #[cfg(feature = "display")]
-                        SplitMessage::Wpm(wpm) => publish_event(WpmUpdateEvent::new(wpm)),
-                        #[cfg(feature = "display")]
-                        SplitMessage::Modifier(bits) => {
-                            crate::panda_ui::MODS
-                                .store(bits, core::sync::atomic::Ordering::Relaxed);
-                            publish_event(ModifierEvent {
-                                modifier: rmk_types::modifier::ModifierCombination::from_bits(bits),
-                            });
-                        }
-                        SplitMessage::SleepState(sleeping) => {
-                            publish_event(SleepStateEvent::new(sleeping));
-                        }
-                        // --- dfu_split: firmware update handlers ---
-                        #[cfg(feature = "dfu_split")]
-                        SplitMessage::FirmwareHashQuery => {
-                            let hash = crate::dfu::read_embedded_firmware_hash();
-                            info!("dfu_split: hash query, responding with {:#x}", hash);
-                            self.split_driver
-                                .write(&SplitMessage::FirmwareHashResponse(hash))
-                                .await
-                                .ok();
-                        }
-                        #[cfg(feature = "dfu_split")]
-                        SplitMessage::FirmwareChunk { offset, len, data } => {
-                            if self.dfu_handler.is_none() {
-                                self.dfu_handler = crate::dfu::SplitDfuHandler::new();
-                                if self.dfu_handler.is_none() {
-                                    error!(
-                                        "dfu_split: FlashManager not initialized, skipping chunk"
-                                    );
-                                    continue;
-                                }
-                            }
-                            let handler = self.dfu_handler.as_mut().unwrap();
-                            let actual_len = len as usize;
-                            let chunk_data = &data.0[..actual_len];
-                            match handler.write_chunk(offset as u32, chunk_data) {
-                                Ok(()) => {
-                                    debug!(
-                                        "dfu_split: wrote {} bytes at offset {}",
-                                        actual_len, offset
-                                    );
-                                    let ack = SplitMessage::FirmwareChunkAck {
-                                        offset,
-                                        crc: crate::crc32::crc32(chunk_data),
-                                    };
-                                    self.split_driver.write(&ack).await.ok();
-                                }
-                                Err(()) => error!("dfu_split: write error at offset {}", offset),
-                            }
-                        }
-                        #[cfg(feature = "dfu_split")]
-                        SplitMessage::FirmwareUpdateComplete => {
-                            if let Some(ref mut handler) = self.dfu_handler {
-                                let dfu_crc = handler.compute_dfu_crc();
-                                info!("dfu_split: DFU partition CRC: {:#010x}", dfu_crc);
-                                let crc_msg = SplitMessage::FirmwareCrcReport(dfu_crc);
-                                self.split_driver.write(&crc_msg).await.ok();
-                                info!("dfu_split: CRC report sent");
-
-                                let deadline = embassy_time::Instant::now()
-                                    + embassy_time::Duration::from_secs(5);
-                                let ok = loop {
-                                    match select(
-                                        self.split_driver.read(),
-                                        embassy_time::Timer::at(deadline),
-                                    )
-                                    .await
-                                    {
-                                        Either::First(Ok(SplitMessage::FirmwareCrcOk)) => {
-                                            info!("dfu_split: central confirmed CRC, resetting");
-                                            break true;
-                                        }
-                                        Either::First(Ok(SplitMessage::FirmwareCrcFail)) => {
-                                            warn!(
-                                                "dfu_split: central rejected CRC, stopping update"
-                                            );
-                                            break false;
-                                        }
-                                        Either::First(Ok(_)) => {}
-                                        Either::First(Err(e)) => {
-                                            error!("read error: {:?}", e);
-                                            break false;
-                                        }
-                                        Either::Second(_) => {
-                                            error!("timeout");
-                                            break false;
+                                #[cfg(feature = "_ble")]
+                                if let Some((id, at, revision)) = pending_wake.take() {
+                                    if super::panda_sync::wake_tap_allowed(
+                                        at,
+                                        embassy_time::Instant::now().as_millis() as u32,
+                                        revision,
+                                        super::ble::peripheral::reconnect_revision(),
+                                        capabilities & super::panda_sync::WAKE_CAPABILITY != 0,
+                                    ) {
+                                        if self
+                                            .send(&SplitMessage::PandaWakeTap { id })
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
                                         }
                                     }
-                                };
-
-                                if ok {
-                                    self.split_driver
-                                        .write(&SplitMessage::FirmwareUpdateConfirm)
-                                        .await
-                                        .ok();
-                                    embassy_time::Timer::after_millis(50).await;
-                                    handler.mark_updated_and_reset().ok();
-                                } else {
-                                    self.dfu_handler = None;
                                 }
-                            } else {
-                                error!("dfu_split: no active DFU session");
                             }
+                            SplitMessage::PandaSystemSettings {
+                                clock,
+                                activity,
+                                power,
+                                timeout,
+                                menu_timeout,
+                                contrast,
+                                flags,
+                                animation,
+                            } if modern => {
+                                use crate::panda_system as system;
+                                use core::sync::atomic::Ordering::Relaxed;
+                                let local = embassy_time::Instant::now().as_millis() as u32;
+                                system::PHASE_OFFSET.store(clock.wrapping_sub(local), Relaxed);
+                                let activity = super::panda_sync::merge_activity(
+                                    local,
+                                    system::LAST_ACTIVITY.load(Relaxed),
+                                    clock,
+                                    activity,
+                                );
+                                system::LAST_ACTIVITY.store(activity, Relaxed);
+                                system::POWER.store(power.min(2), Relaxed);
+                                crate::panda_lighting::wake();
+                                system::TIMEOUT.store(timeout.min(3), Relaxed);
+                                system::MENU_TIMEOUT.store(menu_timeout.min(3), Relaxed);
+                                system::CONTRAST.store(contrast, Relaxed);
+                                system::DISPLAY.store(flags & 1 != 0, Relaxed);
+                                system::RGB_TIMEOUT.store((flags >> 4) & 3, Relaxed);
+                                system::DEBOUNCE.store(flags >> 6, Relaxed);
+                                system::TEST.store(flags & 2 != 0, Relaxed);
+                                system::ANIMATION.store(animation.min(2), Relaxed);
+                            }
+                            SplitMessage::PandaLightingSettings { zone, flags } if modern => {
+                                crate::panda_lighting::wake();
+                                use crate::panda_lighting as light;
+                                use core::sync::atomic::Ordering::Relaxed;
+                                light::ZONE.store(zone.min(2), Relaxed);
+                                light::CAPS_INDICATOR.store(flags & 1 != 0, Relaxed);
+                                light::LOW_BATTERY.store(flags & 2 != 0, Relaxed);
+                            }
+                            SplitMessage::PandaStatsCore {
+                                epoch,
+                                total,
+                                session,
+                                active_secs,
+                                lifetime_secs,
+                                best,
+                                achievements,
+                                page,
+                            } if modern => {
+                                let core = crate::panda_stats::Snapshot {
+                                    total,
+                                    session,
+                                    active_secs,
+                                    lifetime_secs,
+                                    best,
+                                    achievements: achievements as u32,
+                                    page,
+                                    ..Default::default()
+                                };
+                                if let Some((snapshot, time)) = stats_rx.core(epoch, core) {
+                                    crate::panda_stats::receive(snapshot, time);
+                                }
+                            }
+                            SplitMessage::PandaStatsLive {
+                                epoch,
+                                physical,
+                                session_physical,
+                                award,
+                                award_value,
+                                award_ms,
+                            } if modern => {
+                                let now = embassy_time::Instant::now().as_millis() as u32;
+                                if let Some((snapshot, time)) = stats_rx.live(
+                                    epoch,
+                                    physical,
+                                    session_physical,
+                                    award,
+                                    award_value,
+                                    award_ms,
+                                    now,
+                                ) {
+                                    crate::panda_stats::receive(snapshot, time);
+                                }
+                            }
+                            SplitMessage::PandaTestState {
+                                count,
+                                row,
+                                col,
+                                encoder,
+                            } if modern => {
+                                use crate::panda_system as system;
+                                use core::sync::atomic::Ordering::Relaxed;
+                                system::TEST_COUNT.store(count, Relaxed);
+                                system::TEST_ROW.store(row, Relaxed);
+                                system::TEST_COL.store(col, Relaxed);
+                                system::TEST_ENCODER.store(encoder, Relaxed);
+                            }
+                            SplitMessage::PandaPalettePart {
+                                generation,
+                                part,
+                                data,
+                            } if modern => {
+                                let received = palette_rx.receive(generation, part, data);
+                                if let Some(palette) = received.apply {
+                                    crate::panda_lighting::wake();
+                                    use core::sync::atomic::Ordering::Relaxed;
+                                    for (target, value) in
+                                        crate::panda_colors::REMOTE.iter().zip(palette)
+                                    {
+                                        target.store(value, Relaxed);
+                                    }
+                                    crate::panda_colors::REVISION.fetch_add(1, Relaxed);
+                                }
+                                if let Some((generation, checksum)) = received.ack {
+                                    // A single outstanding generation needs one ACK.
+                                    // Ready key events always win the next dispatch.
+                                    pending_ack = Some(SplitMessage::PandaPaletteAck {
+                                        generation,
+                                        checksum,
+                                    });
+                                }
+                            }
+                            SplitMessage::ConnectionStatus(status) => {
+                                trace!("Received central connection status: {:?}", status);
+                                update_status(|c| *c = status);
+                                // The central sends this only after subscribing to split notifications.
+                                #[cfg(feature = "_ble")]
+                                self.split_driver
+                                    .write(&SplitMessage::BatteryStatus(
+                                        crate::input_device::battery::current_battery_status()
+                                            .into(),
+                                    ))
+                                    .await
+                                    .ok();
+                            }
+                            #[cfg(all(feature = "_ble", feature = "storage"))]
+                            SplitMessage::ClearPeer => {
+                                // Clear the peer address
+                                FLASH_CHANNEL
+                                    .send(crate::storage::FlashOperationMessage::PeerAddress(
+                                        PeerAddress::new(0, false, [0; 6]),
+                                    ))
+                                    .await;
+                            }
+                            SplitMessage::KeyboardIndicator(indicator) => {
+                                // Publish KeyboardIndicator event
+                                publish_event(LedIndicatorEvent::new(
+                                    rmk_types::led_indicator::LedIndicator::from_bits(indicator),
+                                ));
+                            }
+                            SplitMessage::PandaUiSettings {
+                                mode,
+                                brightness,
+                                layer,
+                                mods,
+                                leds,
+                                wpm,
+                                hue,
+                                sat,
+                                speed,
+                            } => {
+                                use crate::panda_ui as ui;
+                                use core::sync::atomic::Ordering::Relaxed;
+                                crate::panda_lighting::wake();
+                                ui::RGB.store(mode, Relaxed);
+                                ui::BRIGHT.store(brightness, Relaxed);
+                                ui::LAYER.store(layer, Relaxed);
+                                ui::MODS.store(mods, Relaxed);
+                                ui::LEDS.store(leds, Relaxed);
+                                ui::WPM.store(wpm, Relaxed);
+                                crate::panda_lighting::HUE.store(hue, Relaxed);
+                                crate::panda_lighting::SAT.store(sat, Relaxed);
+                                crate::panda_lighting::SPEED.store(speed, Relaxed);
+                            }
+                            SplitMessage::PandaKeyColors(offset, data) if !modern => {
+                                remote_palette.receive(offset, data)
+                            }
+                            SplitMessage::Layer(layer) => {
+                                crate::panda_ui::LAYER
+                                    .store(layer, core::sync::atomic::Ordering::Relaxed);
+                                // Publish Layer event
+                                publish_event(LayerChangeEvent::new(layer));
+                            }
+                            #[cfg(feature = "display")]
+                            SplitMessage::Wpm(wpm) => publish_event(WpmUpdateEvent::new(wpm)),
+                            #[cfg(feature = "display")]
+                            SplitMessage::Modifier(bits) => {
+                                crate::panda_ui::MODS
+                                    .store(bits, core::sync::atomic::Ordering::Relaxed);
+                                publish_event(ModifierEvent {
+                                    modifier: rmk_types::modifier::ModifierCombination::from_bits(
+                                        bits,
+                                    ),
+                                });
+                            }
+                            SplitMessage::SleepState(sleeping) => {
+                                publish_event(SleepStateEvent::new(sleeping));
+                            }
+                            // --- dfu_split: firmware update handlers ---
+                            #[cfg(feature = "dfu_split")]
+                            SplitMessage::FirmwareHashQuery => {
+                                let hash = crate::dfu::read_embedded_firmware_hash();
+                                info!("dfu_split: hash query, responding with {:#x}", hash);
+                                self.split_driver
+                                    .write(&SplitMessage::FirmwareHashResponse(hash))
+                                    .await
+                                    .ok();
+                            }
+                            #[cfg(feature = "dfu_split")]
+                            SplitMessage::FirmwareChunk { offset, len, data } => {
+                                if self.dfu_handler.is_none() {
+                                    self.dfu_handler = crate::dfu::SplitDfuHandler::new();
+                                    if self.dfu_handler.is_none() {
+                                        error!(
+                                            "dfu_split: FlashManager not initialized, skipping chunk"
+                                        );
+                                        continue;
+                                    }
+                                }
+                                let handler = self.dfu_handler.as_mut().unwrap();
+                                let actual_len = len as usize;
+                                let chunk_data = &data.0[..actual_len];
+                                match handler.write_chunk(offset as u32, chunk_data) {
+                                    Ok(()) => {
+                                        debug!(
+                                            "dfu_split: wrote {} bytes at offset {}",
+                                            actual_len, offset
+                                        );
+                                        let ack = SplitMessage::FirmwareChunkAck {
+                                            offset,
+                                            crc: crate::crc32::crc32(chunk_data),
+                                        };
+                                        self.split_driver.write(&ack).await.ok();
+                                    }
+                                    Err(()) => {
+                                        error!("dfu_split: write error at offset {}", offset)
+                                    }
+                                }
+                            }
+                            #[cfg(feature = "dfu_split")]
+                            SplitMessage::FirmwareUpdateComplete => {
+                                if let Some(ref mut handler) = self.dfu_handler {
+                                    let dfu_crc = handler.compute_dfu_crc();
+                                    info!("dfu_split: DFU partition CRC: {:#010x}", dfu_crc);
+                                    let crc_msg = SplitMessage::FirmwareCrcReport(dfu_crc);
+                                    self.split_driver.write(&crc_msg).await.ok();
+                                    info!("dfu_split: CRC report sent");
+
+                                    let deadline = embassy_time::Instant::now()
+                                        + embassy_time::Duration::from_secs(5);
+                                    let ok = loop {
+                                        match select(
+                                            self.split_driver.read(),
+                                            embassy_time::Timer::at(deadline),
+                                        )
+                                        .await
+                                        {
+                                            Either::First(Ok(SplitMessage::FirmwareCrcOk)) => {
+                                                info!(
+                                                    "dfu_split: central confirmed CRC, resetting"
+                                                );
+                                                break true;
+                                            }
+                                            Either::First(Ok(SplitMessage::FirmwareCrcFail)) => {
+                                                warn!(
+                                                    "dfu_split: central rejected CRC, stopping update"
+                                                );
+                                                break false;
+                                            }
+                                            Either::First(Ok(_)) => {}
+                                            Either::First(Err(e)) => {
+                                                error!("read error: {:?}", e);
+                                                break false;
+                                            }
+                                            Either::Second(_) => {
+                                                error!("timeout");
+                                                break false;
+                                            }
+                                        }
+                                    };
+
+                                    if ok {
+                                        self.split_driver
+                                            .write(&SplitMessage::FirmwareUpdateConfirm)
+                                            .await
+                                            .ok();
+                                        embassy_time::Timer::after_millis(50).await;
+                                        handler.mark_updated_and_reset().ok();
+                                    } else {
+                                        self.dfu_handler = None;
+                                    }
+                                } else {
+                                    error!("dfu_split: no active DFU session");
+                                }
+                            }
+                            _ => (),
                         }
-                        _ => (),
-                    },
+                    }
                     Err(e) => {
                         error!("Split message read error: {:?}", e);
                         if let crate::split::driver::SplitDriverError::Disconnected = e {
@@ -454,15 +535,30 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                         }
                     }
                 },
-                Either::Second(e) => {
+                Either::First(e) => {
+                    #[cfg(feature = "_ble")]
+                    if matches!(e,SplitMessage::Key(key) if key.pressed) {
+                        pending_wake = None;
+                    }
                     debug!("Writing split message {:?} to central", e);
                     if matches!(e, SplitMessage::Key(_)) {
+                        crate::panda_lighting::wake();
                         crate::panda_system::LAST_ACTIVITY.store(
                             embassy_time::Instant::now().as_millis() as u32,
                             core::sync::atomic::Ordering::Relaxed,
                         );
                     }
-                    if self.send(&e).await.is_err() {
+                    if matches!(e, SplitMessage::PandaPaletteAck { .. }) {
+                        pending_ack = None;
+                        // No retry sleeps on the input path. An absent ACK
+                        // triggers the central's bounded full-frame retry.
+                        if matches!(
+                            self.split_driver.write(&e).await,
+                            Err(super::driver::SplitDriverError::Disconnected)
+                        ) {
+                            break;
+                        }
+                    } else if self.send(&e).await.is_err() {
                         break;
                     }
                 }

@@ -44,6 +44,7 @@ pub struct LedIndicatorEvent(pub LedIndicator);
 impl LedIndicatorEvent {
     pub fn new(indicator: LedIndicator) -> Self {
         crate::panda_ui::LEDS.store(indicator.into_bits(),core::sync::atomic::Ordering::Relaxed);
+        crate::panda_lighting::wake();
         Self(indicator)
     }
 }

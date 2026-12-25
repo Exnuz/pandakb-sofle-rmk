@@ -42,12 +42,24 @@ test('storage access and quota failures are explicit and preserve caller data', 
   const project = newProject('qmk'), before = structuredClone(project);
   const blocked = new Drafts(() => { throw new Error('SecurityError'); });
   assert.throws(() => blocked.load('qmk'), /unavailable/);
-  assert.throws(() => blocked.save(project), /full or blocked/);
-  const quota = new Drafts(() => ({ setItem() { throw new Error('QuotaExceededError'); } }));
+  assert.throws(() => blocked.save(project), /unavailable/);
+  const quota = new Drafts(() => ({ getItem() {return null;}, setItem() { throw new Error('QuotaExceededError'); } }));
   assert.throws(() => quota.save(project), /full or blocked/);
   assert.deepEqual(project, before);
   const storage = memory(), drafts = new Drafts(() => storage);
   const invalid = structuredClone(project); invalid.layers[0][0].rgb[1] = -1;
   assert.throws(() => drafts.save(invalid), /triplet/);
   assert.equal(storage.data.size, 0);
+});
+
+
+test('draft ownership detects another tab and explicit replacement is compare-and-swap', () => {
+  const storage=memory(), first=new Drafts(()=>storage), second=new Drafts(()=>storage);
+  const a=newProject('qmk'); first.save(a);
+  const b=structuredClone(a); b.layers[0][0].rgb=[1,2,3]; second.adopt(a); second.save(b);
+  let conflict; try {first.save(a);} catch(error) {conflict=error;}
+  assert.match(conflict.message,/another tab/);
+  const c=structuredClone(a); c.layers[0][1].rgb=[4,5,6]; second.save(c);
+  assert.throws(()=>first.save(a,{replaceToken:conflict.token}),/another tab/);
+  assert.deepEqual(second.load('qmk').project,c);
 });

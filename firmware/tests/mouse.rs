@@ -112,3 +112,23 @@ pub mod config {
 mod mouse;
 #[path = "../../rmk-ui-core/rmk/src/panda_input.rs"]
 mod panda_input;
+
+#[test]
+fn duplicate_mouse_buttons_keep_drag_until_last_release() {
+    use rmk_types::keycode::HidKeyCode::*;
+    let mut state = mouse::MouseState::new();
+    let config = config::MouseKeyConfig::default();
+    for key in [
+        MouseBtn1, MouseBtn2, MouseBtn3, MouseBtn4, MouseBtn5, MouseBtn6, MouseBtn7, MouseBtn8,
+    ] {
+        state.process(key, true, &config);
+        let bit = state.report.buttons;
+        state.process(key, true, &config);
+        state.process(key, false, &config);
+        assert_eq!(state.report.buttons, bit);
+        state.process(key, false, &config);
+        assert_eq!(state.report.buttons, 0);
+        state.process(key, false, &config);
+        assert_eq!(state.report.buttons, 0);
+    }
+}

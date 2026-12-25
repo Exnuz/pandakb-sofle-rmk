@@ -64,6 +64,10 @@ pub mod types {
     }
 }
 pub mod event {
+    pub struct ClearPeerEvent;
+    pub fn publish_event(_: ClearPeerEvent) {
+        crate::LOG.lock().unwrap().push("ClearPeer".into());
+    }
     use crate::input_device::rotary_encoder::Direction;
     #[derive(Clone, Copy)]
     pub struct KeyPos {
@@ -167,8 +171,9 @@ mod panda_system;
 use panda_system as system;
 mod panda_persist {
     pub static RESULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    pub static STATS_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
     pub async fn save_stats() -> bool {
-        RESULT.load(super::Relaxed)
+        STATS_OK.load(super::Relaxed)
     }
     pub async fn save() -> bool {
         assert_eq!(super::panda_system::menu_line(5, 6), "WAIT");

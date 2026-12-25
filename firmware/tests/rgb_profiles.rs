@@ -14,6 +14,20 @@ fn vial_brightness(value: u8) {
 }
 pub fn verify() {
     use panda_lighting as light;
+    // Runtime setters wake both RGB and split senders rather than waiting on
+    // their idle fallback timers. Repeated same-mode activation still wakes.
+    for _ in 0..2 {
+        light::RGB_WAKE.reset();
+        light::SPLIT_WAKE.reset();
+        light::set_mode(8);
+        assert!(light::RGB_WAKE.signaled());
+        assert!(light::SPLIT_WAKE.signaled());
+    }
+    light::RGB_WAKE.reset();
+    light::SPLIT_WAKE.reset();
+    light::adjust_brightness(true);
+    assert!(light::RGB_WAKE.signaled());
+    assert!(light::SPLIT_WAKE.signaled());
     // A Vial slider round-trip must preserve opaque local modes and hidden HSV.
     for mode in [1, 3, 8, 9] {
         light::restore_legacy(mode, 20, 91, 177, 142);

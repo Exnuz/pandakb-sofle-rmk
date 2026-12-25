@@ -12,7 +12,9 @@ embassy-futures = "0.1"
 embedded-io-async = "0.7"
 critical-section = { version = "1.2", features = ["std"] }
 [features]
-default=["storage"]
+default=["storage","split","_ble"]
+split=[]
+_ble=[]
 storage=[]
 [[bin]]
 name = "verify"
@@ -38,3 +40,7 @@ path = "debounce95.rs"
 [[test]]
 name="stats"
 path="stats.rs"
+
+[[test]]
+name="dance97"
+path="dance97.rs"

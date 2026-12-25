@@ -314,6 +314,7 @@ impl KeyMapInner<'_> {
 
     fn publish_layer(layer: u8) {
         crate::panda_ui::LAYER.store(layer, core::sync::atomic::Ordering::Relaxed);
+        crate::panda_lighting::wake();
         publish_event(LayerChangeEvent::new(layer));
     }
 
@@ -449,6 +450,7 @@ impl<'a> KeyMap<'a> {
 
         let keymap = Self::build(data, behavior, positional_config);
         crate::panda_ui::LAYER.store(keymap.active_layer(), core::sync::atomic::Ordering::Relaxed);
+        crate::panda_lighting::wake();
         keymap
     }
 

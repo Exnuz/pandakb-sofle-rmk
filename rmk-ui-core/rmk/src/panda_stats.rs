@@ -16,6 +16,13 @@ const EMPTY: Progress = Progress {
 };
 static STATE: Mutex<crate::RawMutex, RefCell<State>> = Mutex::new(RefCell::new(State::new()));
 static STORED: Mutex<crate::RawMutex, Cell<Progress>> = Mutex::new(Cell::new(EMPTY));
+#[cfg(feature = "storage")]
+static CURSOR: Mutex<crate::RawMutex, Cell<Option<crate::panda_stats_record::Located>>> =
+    Mutex::new(Cell::new(None));
+static LAST_CHANGE: AtomicU32 = AtomicU32::new(0);
+static IDLE_FLUSH: AtomicBool = AtomicBool::new(false);
+pub static WRITES: AtomicU32 = AtomicU32::new(0);
+pub static ERRORS: AtomicU32 = AtomicU32::new(0);
 static REMOTE: Mutex<crate::RawMutex, Cell<Option<(Snapshot, u32)>>> = Mutex::new(Cell::new(None));
 static PRIMARY: AtomicBool = AtomicBool::new(false);
 static LOADED: AtomicBool = AtomicBool::new(false);
@@ -36,26 +43,50 @@ pub fn set_primary(primary: bool) {
         STATE.lock(|state| state.borrow_mut().restore(progress));
     }
 }
-fn due(now: u32) {
+fn due(now: u32, idle: bool) {
     if !PRIMARY.load(Relaxed) {
         return;
     }
     let changed = !LOADED.load(Relaxed)
         || RESET_PENDING.load(Relaxed)
         || STATE.lock(|state| state.borrow().progress) != STORED.lock(|stored| stored.get());
-    if changed && now.wrapping_sub(LAST_ATTEMPT.load(Relaxed)) >= 60_000 {
+    let elapsed = now.wrapping_sub(LAST_ATTEMPT.load(Relaxed));
+    if changed && (elapsed >= 60_000 || idle) {
         LAST_ATTEMPT.store(now, Relaxed);
         SAVE_STATE.store(1, Relaxed);
         CHECKPOINT.signal(());
     }
 }
+pub fn before_sleep() {
+    if PRIMARY.load(Relaxed) {
+        let time = now();
+        STATE.lock(|state| state.borrow_mut().advance(time));
+        due(time, true);
+    }
+}
+fn changed(time: u32) {
+    LAST_CHANGE.store(time, Relaxed);
+    IDLE_FLUSH.store(true, Relaxed);
+}
+
+/// Called by the existing WPM task even with OLED off and RIGHT disconnected.
+pub fn tick(time: u32) {
+    if !PRIMARY.load(Relaxed) {
+        return;
+    }
+    STATE.lock(|state| state.borrow_mut().advance(time));
+    let age = time.wrapping_sub(LAST_CHANGE.load(Relaxed));
+    let idle = (55_000..=i32::MAX as u32).contains(&age) && IDLE_FLUSH.swap(false, Relaxed);
+    due(time, idle);
+}
 pub fn key(row: u8, col: u8, pressed: bool, time: u32) {
     STATE.lock(|state| state.borrow_mut().key(row, col, pressed, time));
-    due(time);
+    if pressed {
+        changed(time);
+    }
 }
 pub fn encoder(id: u8, clockwise: bool, pressed: bool, time: u32) {
     STATE.lock(|state| state.borrow_mut().encoder(id, clockwise, pressed, time));
-    due(time);
 }
 pub fn record(usage: u8, mods: u8, time: u32) {
     if PRIMARY.load(Relaxed) {
@@ -64,12 +95,12 @@ pub fn record(usage: u8, mods: u8, time: u32) {
                 .borrow_mut()
                 .record(usage, crate::panda_wpm::is_text(usage, mods), time)
         });
-        due(time);
+        changed(time);
     }
 }
 pub fn change_page(next: bool) {
     STATE.lock(|state| state.borrow_mut().change_page(next));
-    due(now());
+    changed(now());
 }
 pub fn unlocked() -> u8 {
     crate::panda_stats_model::unlocked(snapshot(now()).total)
@@ -80,7 +111,6 @@ pub fn revision() -> u32 {
 pub fn snapshot(time: u32) -> Snapshot {
     let local = STATE.lock(|state| state.borrow_mut().snapshot(time));
     if PRIMARY.load(Relaxed) {
-        due(time);
         return local;
     }
     let mut remote = REMOTE.lock(|remote| remote.get()).map_or_else(
@@ -131,15 +161,19 @@ pub fn reset() {
     RESET_EPOCH.fetch_add(1, Relaxed);
     RESET_PENDING.store(true, Relaxed);
     SAVE_STATE.store(1, Relaxed);
+    IDLE_FLUSH.store(false, Relaxed);
     LAST_ATTEMPT.store(time, Relaxed);
     CHECKPOINT.signal(());
 }
 #[cfg(feature = "storage")]
 pub async fn restore<F: embedded_storage_async::nor_flash::ReadNorFlash>(flash: &mut F) -> bool {
+    CURSOR.lock(|cursor| cursor.set(None));
     let Ok(latest) = crate::panda_stats_record::scan(flash).await else {
+        ERRORS.fetch_add(1, Relaxed);
         SAVE_STATE.store(3, Relaxed);
         return false;
     };
+    CURSOR.lock(|cursor| cursor.set(latest));
     let progress = latest.map_or(EMPTY, |record| record.progress);
     STORED.lock(|stored| stored.set(progress));
     LOADED.store(true, Relaxed);
@@ -166,8 +200,15 @@ pub async fn checkpoint<F: embedded_storage_async::nor_flash::NorFlash>(
         state.progress
     });
     LAST_ATTEMPT.store(time, Relaxed);
-    match crate::panda_stats_record::append(flash, progress).await {
+    let mut cursor = CURSOR.lock(|entry| entry.take());
+    let mut wrote = false;
+    match crate::panda_stats_record::append_tracked(flash, progress, &mut cursor, &mut wrote).await
+    {
         Ok(true) => {
+            if wrote {
+                WRITES.fetch_add(1, Relaxed);
+            }
+            CURSOR.lock(|entry| entry.set(cursor));
             STORED.lock(|stored| stored.set(progress));
             if RESET_EPOCH.load(Relaxed) == epoch {
                 RESET_PENDING.store(false, Relaxed);
@@ -179,6 +220,7 @@ pub async fn checkpoint<F: embedded_storage_async::nor_flash::NorFlash>(
             true
         }
         _ => {
+            ERRORS.fetch_add(1, Relaxed);
             SAVE_STATE.store(3, Relaxed);
             false
         }

@@ -149,6 +149,8 @@ impl DirectionState {
 pub(crate) struct MouseState {
     pub report: MouseReport,
     accel: u8,
+    accel_counts: crate::panda_input::MaskCounter,
+    button_counts: crate::panda_input::MaskCounter,
     movement: DirectionState,
     wheel: DirectionState,
 }
@@ -170,6 +172,8 @@ impl MouseState {
                 pan: 0,
             },
             accel: 0,
+            accel_counts: crate::panda_input::MaskCounter::default(),
+            button_counts: crate::panda_input::MaskCounter::default(),
             movement: DirectionState::default(),
             wheel: DirectionState::default(),
         }
@@ -195,19 +199,11 @@ impl MouseState {
                     self.wheel.update(direction, pressed, delay);
                 }
                 MouseCategory::Accel(bit) => {
-                    if pressed {
-                        self.accel |= bit;
-                    } else {
-                        self.accel &= !bit;
-                    }
+                    self.accel = self.accel_counts.update(bit, pressed);
                     return MouseAction::None;
                 }
                 MouseCategory::Button(index) => {
-                    if pressed {
-                        self.report.buttons |= 1 << index;
-                    } else {
-                        self.report.buttons &= !(1 << index);
-                    }
+                    self.report.buttons = self.button_counts.update(1 << index, pressed);
                     return MouseAction::SendReport;
                 }
             }
@@ -1121,6 +1117,28 @@ mod safety_tests {
             assert_eq!(s.report.wheel, 0);
             assert_eq!(s.report.pan, 0);
             assert!(s.next_deadline().is_none());
+        }
+    }
+}
+
+#[cfg(test)]
+mod ownership_regressions {
+    use super::*;
+    #[test]
+    fn duplicate_acceleration_survives_first_release() {
+        let mut state = MouseState::new();
+        let config = MouseKeyConfig::default();
+        for (key, bit) in [
+            (HidKeyCode::MouseAccel0, 1),
+            (HidKeyCode::MouseAccel1, 2),
+            (HidKeyCode::MouseAccel2, 4),
+        ] {
+            state.process(key, true, &config);
+            state.process(key, true, &config);
+            state.process(key, false, &config);
+            assert_eq!(state.accel, bit);
+            state.process(key, false, &config);
+            assert_eq!(state.accel, 0);
         }
     }
 }

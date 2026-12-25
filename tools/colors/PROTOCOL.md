@@ -28,7 +28,7 @@ The editor validates the full project before writes and sends changed RGB/blink
 blocks of up to 9 LEDs. QMK flag writes are single-LED; RMK flag writes are counted
 chunks of up to 27 LEDs. Full Apply reads back the complete live palette and then
 activates it. The optional local-development Preview reads back only the blocks
-it changed, then activates. Unchanged fields in that preview remain a cached
+it changed, then always activates, including unchanged previews after an external mode switch. Unchanged fields in that preview remain a cached
 baseline, not a new verification of every device entry.
 
 Save is a separate user action. In local RC8.5 it rereads the complete palette

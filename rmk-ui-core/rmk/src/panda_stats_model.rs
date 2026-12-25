@@ -205,11 +205,24 @@ impl State {
             }
         }
     }
+    // A caller can capture its timestamp before awaiting I/O. Use modular
+    // ordering so that a late snapshot never looks like 49 days of idle.
+    fn ordered(&self, now: u32) -> u32 {
+        if now.wrapping_sub(self.last_tick) > i32::MAX as u32 {
+            self.last_tick
+        } else {
+            now
+        }
+    }
     pub fn advance(&mut self, now: u32) {
+        let now = self.ordered(now);
         let elapsed = now.wrapping_sub(self.last_tick);
         if self.has_text {
             let age = self.last_tick.wrapping_sub(self.last_text);
             let active = elapsed.min(ACTIVE_MS.saturating_sub(age));
+            if age.saturating_add(elapsed) >= ACTIVE_MS {
+                self.has_text = false;
+            }
             let sum = self.active_remainder + active;
             let secs = sum / 1000;
             self.active_remainder = sum % 1000;
@@ -223,23 +236,25 @@ impl State {
         let sum = self.minute_remainder as u64 + elapsed as u64;
         let steps = sum / 1000;
         self.minute_remainder = (sum % 1000) as u32;
+        let completed = self.minute_elapsed / 1000;
         self.minute_elapsed = self.minute_elapsed.saturating_add(elapsed).min(60_000);
-        if steps >= 61 {
-            self.minute.fill(0);
-            self.minute_sum = 0;
-            self.minute_slot = ((self.minute_slot as u64 + steps) % 61) as u8;
-        } else {
-            for _ in 0..steps {
-                self.minute_slot = (self.minute_slot + 1) % 61;
-                let slot = self.minute_slot as usize;
-                self.minute_sum -= self.minute[slot] as u32;
-                self.minute[slot] = 0;
+        // Complete the earliest eligible window BEFORE expiring older buckets.
+        // No keys occurred during this gap, so later windows cannot be faster.
+        let mut candidate = 0;
+        for offset in 1..=steps.min(61) {
+            self.minute_slot = (self.minute_slot + 1) % 61;
+            let slot = self.minute_slot as usize;
+            self.minute_sum -= self.minute[slot] as u32;
+            self.minute[slot] = 0;
+            if completed + offset as u32 >= 60 {
+                candidate = candidate.max(self.minute_sum);
             }
         }
-        if steps != 0 && self.minute_elapsed >= 60_000 {
-            // 60 completed seconds; the 61st bucket is the unfinished current second.
-            let wpm = ((self.minute_sum - self.minute[self.minute_slot as usize] as u32) / 5)
-                .min(u16::MAX as u32) as u16;
+        if steps > 61 {
+            self.minute_slot = ((self.minute_slot as u64 + steps - 61) % 61) as u8;
+        }
+        if candidate != 0 {
+            let wpm = (candidate / 5).min(u16::MAX as u32) as u16;
             if wpm > self.progress.best {
                 self.progress.best = wpm;
                 self.revision = self.revision.wrapping_add(1);
@@ -264,6 +279,7 @@ impl State {
         self.achievements(now);
     }
     pub fn key(&mut self, row: u8, col: u8, pressed: bool, now: u32) {
+        let now = self.ordered(now);
         self.advance(now);
         if row >= 10 || col >= 6 {
             return;
@@ -289,6 +305,7 @@ impl State {
         }
     }
     pub fn encoder(&mut self, id: u8, clockwise: bool, pressed: bool, now: u32) {
+        let now = self.ordered(now);
         self.advance(now);
         if !pressed {
             return;
@@ -303,6 +320,7 @@ impl State {
         self.paw_known |= 1 << side;
     }
     pub fn record(&mut self, usage: u8, text: bool, now: u32) {
+        let now = self.ordered(now);
         self.advance(now);
         if usage == 44 || usage == 42 {
             self.action = if usage == 44 { 1 } else { 2 };
@@ -347,6 +365,7 @@ impl State {
         self.revision = self.revision.wrapping_add(1);
     }
     pub fn snapshot(&mut self, now: u32) -> Snapshot {
+        let now = self.ordered(now);
         self.advance(now);
         let held_paws =
             u8::from(self.held & ((1u64 << 30) - 1) != 0) | (u8::from(self.held >> 30 != 0) << 1);

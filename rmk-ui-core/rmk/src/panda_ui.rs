@@ -34,6 +34,7 @@ static TEST_SEEN: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 static ESC_AT: AtomicU32 = AtomicU32::new(0);
 pub fn touch() {
     let tick = now();
+    light::wake();
     LAST_INPUT.store(tick, Relaxed);
     sys::LAST_ACTIVITY.store(tick, Relaxed);
 }
@@ -106,7 +107,7 @@ fn back() {
         1 | 2 | 5 | 18 => 17,
         4 => 1,
         16 => 9,
-        19 | 21 => 5,
+        19 | 21 | 29 => 5,
         20 => 19,
         22 => 2,
         23 | 24 | 27 => 18,
@@ -172,6 +173,8 @@ fn contrast(next: bool) {
 pub async fn command(id: u8) {
     touch();
     match id {
+        5 => open(4),
+        7 => open(28),
         9 => light::set_mode(8),
         10 => light::set_mode(3),
         11 => light::set_mode(1),
@@ -292,12 +295,22 @@ pub async fn select() {
             0..=5 => open(choice + 6),
             6 => {
                 sys::SAVE_STATE.store(3, Relaxed);
-                let ok = crate::panda_persist::save().await;
-                sys::SAVE_STATE.store(if ok { 1 } else { 2 }, Relaxed);
+                let settings = crate::panda_persist::save().await;
+                let stats = crate::panda_persist::save_stats().await;
+                sys::SAVE_STATE.store(
+                    match (settings, stats) {
+                        (true, true) => 1,
+                        (false, false) => 2,
+                        (true, false) => 4,
+                        (false, true) => 5,
+                    },
+                    Relaxed,
+                );
                 touch();
             }
             7 => open(19),
             8 => open(21),
+            9 => open(29),
             _ => back(),
         },
         8 => {
@@ -410,8 +423,17 @@ pub async fn select() {
             4 => open(26),
             _ => back(),
         },
+        28 => {
+            if choice == 1 {
+                #[cfg(all(feature = "split", feature = "_ble"))]
+                crate::event::publish_event(crate::event::ClearPeerEvent);
+            }
+            open(0);
+        }
         27 => {
-            if choice < 4 { sys::DEBOUNCE.store(choice, Relaxed); }
+            if choice < 4 {
+                sys::DEBOUNCE.store(choice, Relaxed);
+            }
             back();
         }
         26 => {

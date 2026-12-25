@@ -263,9 +263,9 @@ export class Colors {
         }
         progress(layer + 1, 8);
       }
-      // Changed previews always activate. An unchanged preview activates once
-      // per identified session, then needs no HID exchanges until an edit.
-      if (blocks.length || !this.activated) await this.activate();
+      // Physical RGB controls and Vial can change the effect independently.
+      // Activation is one request even when the palette itself is unchanged.
+      await this.activate();
       this.snapshot = structuredClone(project);
       this.appliedSnapshot = structuredClone(project);
     });

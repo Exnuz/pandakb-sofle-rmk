@@ -175,6 +175,8 @@ pub(crate) enum SplitMessage {
         award_value: u32,
         award_ms: u16,
     },
+    /// A bounded reconnect-only tap; negotiated and gated by the central.
+    PandaWakeTap { id:u8 },
 }
 
 // -----------------------------------------------------------------------

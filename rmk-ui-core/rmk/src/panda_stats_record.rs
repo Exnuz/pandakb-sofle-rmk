@@ -91,8 +91,35 @@ pub async fn append<F: embedded_storage_async::nor_flash::NorFlash>(
 ) -> Result<bool, F::Error> {
     // Rescan even after a failed write: an error can be reported after a commit
     // reached flash, so retrying a cached sequence would create ambiguous ties.
-    let latest = scan(flash).await?;
+    let mut cursor = None;
+    append_cached(flash, progress, &mut cursor).await
+}
+
+/// A single storage worker owns the cursor. Remove it before any write, so
+/// interrupted or uncertain commits always force a fresh scan on retry.
+#[cfg(feature = "storage")]
+pub(crate) async fn append_cached<F: embedded_storage_async::nor_flash::NorFlash>(
+    flash: &mut F,
+    progress: Progress,
+    cursor: &mut Option<Located>,
+) -> Result<bool, F::Error> {
+    append_tracked(flash, progress, cursor, &mut false).await
+}
+
+#[cfg(feature = "storage")]
+pub(crate) async fn append_tracked<F: embedded_storage_async::nor_flash::NorFlash>(
+    flash: &mut F,
+    progress: Progress,
+    cursor: &mut Option<Located>,
+    wrote: &mut bool,
+) -> Result<bool, F::Error> {
+    *wrote = false;
+    let latest = match cursor.take() {
+        Some(last) => Some(last),
+        None => scan(flash).await?,
+    };
     if latest.is_some_and(|last| last.progress == progress) {
+        *cursor = latest;
         return Ok(true);
     }
     let mut slot = latest.map_or(0, |last| (last.slot + 1) % SLOTS);
@@ -122,5 +149,14 @@ pub async fn append<F: embedded_storage_async::nor_flash::NorFlash>(
         .await?;
     let mut verify = Buffer([255; RECORD]);
     flash.read(address, &mut verify.0).await?;
-    Ok(decode(&verify.0) == Some((sequence, progress)))
+    if decode(&verify.0) != Some((sequence, progress)) {
+        return Ok(false);
+    }
+    *wrote = true;
+    *cursor = Some(Located {
+        slot,
+        sequence,
+        progress,
+    });
+    Ok(true)
 }

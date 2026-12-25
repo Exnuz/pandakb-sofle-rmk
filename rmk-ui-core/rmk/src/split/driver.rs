@@ -5,7 +5,7 @@ use core::sync::atomic::Ordering::Relaxed;
 
 use embassy_futures::select::{Either, select};
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
-use embassy_time::{Duration, Instant, Ticker, Timer};
+use embassy_time::{Duration, Instant, Timer};
 use futures::FutureExt;
 use rmk_types::battery::BatteryStatus;
 #[cfg(feature = "rynk")]
@@ -21,7 +21,7 @@ use crate::event::{
 use crate::panda_colors::{PALETTE_BYTES, PALETTE_PART_BYTES, PALETTE_PARTS};
 
 struct PandaSync {
-    ticker: Ticker,
+    poll_at: Instant,
     refresh_at: Instant,
     settings: Option<([u8; 8], u16)>,
     pending_settings: Option<SplitMessage>,
@@ -55,7 +55,7 @@ struct PandaSync {
 impl PandaSync {
     fn new() -> Self {
         Self {
-            ticker: Ticker::every(Duration::from_millis(20)),
+            poll_at: Instant::now(),
             refresh_at: Instant::now(),
             settings: None,
             pending_settings: None,
@@ -88,6 +88,8 @@ impl PandaSync {
     }
 
     fn hello(&mut self, capabilities: u8) {
+        self.tx
+            .enable_delta(capabilities & super::panda_sync::DELTA_CAPABILITY != 0);
         self.stats_peer = capabilities & super::panda_sync::STATS_CAPABILITY != 0;
         self.lighting_peer = capabilities & super::panda_sync::LIGHTING_CAPABILITY != 0;
         if capabilities & super::panda_sync::BASE_CAPABILITIES
@@ -130,8 +132,9 @@ impl PandaSync {
             }
             let wait_for_palette = self.modern
                 && !self.palette_active
-                && !(self.tx.confirmed()
-                    && self.palette.as_ref().is_some_and(|p| self.tx.matches(p)))
+                // The first complete generation is safe to show even if a newer
+                // animation frame was coalesced while its ACK was in flight.
+                && !self.tx.ready_to_display()
                 && matches!(
                     self.pending_settings,
                     Some(SplitMessage::PandaUiSettings { mode: 8 | 9, .. })
@@ -162,8 +165,19 @@ impl PandaSync {
                 return stats;
             }
 
-            self.ticker.next().await;
+            let activity = crate::panda_system::LAST_ACTIVITY.load(Relaxed);
+            let delay = super::panda_sync::poll_period_ms(
+                Instant::now().as_millis() as u32,
+                activity,
+                !self.modern || !self.tx.confirmed() || self.blink || ui::PAGE.load(Relaxed) != 0,
+            );
+            if delay > 20 {
+                select(Timer::at(self.poll_at), lighting::SPLIT_WAKE.wait()).await;
+            } else {
+                Timer::at(self.poll_at.min(Instant::now() + Duration::from_millis(20))).await;
+            }
             let now = Instant::now();
+            self.poll_at = now + Duration::from_millis(delay);
             if self.hello_attempts < 3 && now >= self.hello_at {
                 self.hello_attempts += 1;
                 self.hello_at = now + Duration::from_secs(1);
@@ -270,11 +284,15 @@ impl PandaSync {
             } else {
                 self.palette = None;
                 self.palette_key = None;
+                self.blink = false;
                 self.tx.clear();
             }
             if self.modern {
                 if let Some(palette) = self.palette {
                     self.tx.offer(palette);
+                    if !self.tx.confirmed() {
+                        self.poll_at = self.poll_at.min(now + Duration::from_millis(20));
+                    }
                 }
             }
             if self.modern {
@@ -300,7 +318,12 @@ impl PandaSync {
                 let heartbeat = now >= self.system_refresh;
                 if heartbeat || wake || self.system != Some(values) {
                     self.system = Some(values);
-                    self.system_refresh = now + Duration::from_secs(1);
+                    self.system_refresh = now
+                        + Duration::from_millis(super::panda_sync::metadata_period_ms(
+                            now.as_millis() as u32,
+                            activity,
+                            crate::panda_ui::PAGE.load(Relaxed) != 0,
+                        ) as u64);
                     let [power, timeout, menu_timeout, contrast, flags, animation] = values;
                     self.pending_system = Some(SplitMessage::PandaSystemSettings {
                         clock: now.as_millis() as u32,
@@ -365,7 +388,12 @@ impl PandaSync {
                     ];
                     if self.stats_key != Some(key) || now >= self.stats_refresh {
                         self.stats_key = Some(key);
-                        self.stats_refresh = now + Duration::from_secs(1);
+                        self.stats_refresh = now
+                            + Duration::from_millis(super::panda_sync::metadata_period_ms(
+                                now.as_millis() as u32,
+                                crate::panda_system::LAST_ACTIVITY.load(Relaxed),
+                                crate::panda_ui::PAGE.load(Relaxed) != 0,
+                            ) as u64);
                         self.stats_epoch = self.stats_epoch.wrapping_add(1);
                         let epoch = self.stats_epoch;
                         self.pending_stats_core = Some(SplitMessage::PandaStatsCore {
@@ -664,6 +692,8 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
         self.check_firmware_update().await;
 
         let mut panda_sync = PandaSync::new();
+        let mut allow_wake = false;
+        let mut wake_seen = false;
         loop {
             #[cfg(feature = "dfu_split")]
             if crate::dfu::passthrough_pending(self.id) {
@@ -729,7 +759,38 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                         if self.id == 0 {
                             crate::panda_system::RIGHT_VERSION.store(version, Relaxed);
                         }
+                        allow_wake = capabilities & super::panda_sync::WAKE_CAPABILITY != 0;
                         panda_sync.hello(capabilities);
+                    }
+                    Ok(SplitMessage::PandaWakeTap { id }) => {
+                        // Never combine a replay with a held modifier, layer or menu.
+                        use crate::panda_ui as ui;
+                        let first = !wake_seen;
+                        wake_seen = true;
+                        if first
+                            && allow_wake
+                            && super::panda_sync::allow_wake_tap(
+                                id,
+                                crate::panda_stats::snapshot(Instant::now().as_millis() as u32)
+                                    .held_paws,
+                                ui::MODS.load(Relaxed),
+                                ui::LAYER.load(Relaxed),
+                                ui::PAGE.load(Relaxed),
+                            )
+                        {
+                            if id / 6 < self.matrix_config.rows && id % 6 < self.matrix_config.cols
+                            {
+                                let mut event = KeyboardEvent::key(
+                                    id / 6 + self.matrix_config.row_offset,
+                                    id % 6 + self.matrix_config.col_offset,
+                                    true,
+                                );
+                                // One marker in the normal FIFO. The keyboard rechecks
+                                // modifiers after processing every earlier local event.
+                                event.wake_tap = true;
+                                publish_event_async(event).await;
+                            }
+                        }
                     }
                     Ok(SplitMessage::PandaPaletteAck {
                         generation,
@@ -738,6 +799,9 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                         panda_sync.tx.acknowledge(generation, checksum);
                     }
                     Ok(split_message) => {
+                        if matches!(split_message, SplitMessage::Key(_)) {
+                            wake_seen = true;
+                        }
                         self.process_peripheral_message(
                             split_message,
                             #[cfg(all(feature = "_ble", feature = "host_lock"))]

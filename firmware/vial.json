@@ -477,7 +477,7 @@
     },
     {
       "name": "BT Clear",
-      "title": "BT Clear",
+      "title": "Confirm clearing current BT or receiver pairing on OLED",
       "shortName": "BT Clear"
     },
     {
@@ -487,7 +487,7 @@
     },
     {
       "name": "Clear Peer",
-      "title": "Clear Peer",
+      "title": "Confirm clearing the right half pairing on OLED",
       "shortName": "Clear Peer"
     },
     {

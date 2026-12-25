@@ -5,6 +5,18 @@ use rmk_types::action::LightAction;
 pub static HUE: AtomicU8 = AtomicU8::new(0);
 pub static SAT: AtomicU8 = AtomicU8::new(255);
 pub static SPEED: AtomicU8 = AtomicU8::new(128);
+pub static RGB_WAKE: embassy_sync::signal::Signal<
+    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+    (),
+> = embassy_sync::signal::Signal::new();
+pub static SPLIT_WAKE: embassy_sync::signal::Signal<
+    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+    (),
+> = embassy_sync::signal::Signal::new();
+pub fn wake() {
+    RGB_WAKE.signal(());
+    SPLIT_WAKE.signal(());
+}
 static LAST_ON: AtomicU8 = AtomicU8::new(3);
 static BEFORE_GUIDE: AtomicU8 = AtomicU8::new(255);
 static BEFORE_GUIDE_ON: AtomicU8 = AtomicU8::new(3);
@@ -114,6 +126,7 @@ pub fn profile(index: u8) -> bool {
         install_profile(PROFILES[index as usize].read());
     }
     PROFILE.store(index, Relaxed);
+    wake();
     true
 }
 /// Compact, versioned extension stored in the unused PC04 page tail.
@@ -137,9 +150,11 @@ pub fn snapshot_profiles(out: &mut [u8; PROFILE_STATE_BYTES]) {
     }
     // 0xAD..=0xFC holds exactly 5 profiles x 4 RGB timers x 4 debounce choices.
     // 0xA8..=0xAC remains the original RC8.8 representation.
-    out[30] = PROFILE_MARKER + selected + PROFILE_COUNT * (
-        crate::panda_system::RGB_TIMEOUT.load(Relaxed).min(3) +
-        4 * crate::panda_system::DEBOUNCE.load(Relaxed).min(3));
+    out[30] = PROFILE_MARKER
+        + selected
+        + PROFILE_COUNT
+            * (crate::panda_system::RGB_TIMEOUT.load(Relaxed).min(3)
+                + 4 * crate::panda_system::DEBOUNCE.load(Relaxed).min(3));
     use crate::panda_system as system;
     out[31] = system::POWER.load(Relaxed).min(2)
         | (system::TIMEOUT.load(Relaxed).min(3) << 2)
@@ -286,6 +301,7 @@ pub fn adjust_brightness(increase: bool) {
             .unwrap_or(0)
     };
     BRIGHT.store(next, Relaxed);
+    wake();
 }
 pub fn saturation_step(value: u8, increase: bool) -> u8 {
     if increase {
@@ -337,6 +353,7 @@ pub fn to_keycode(action: LightAction) -> Option<u16> {
 }
 /// Select a mode through any user-facing control, remembering an OFF transition.
 pub fn set_mode(mode: u8) {
+    wake();
     let mode = mode.min(MODE_COUNT - 1);
     let old = RGB.swap(mode, Relaxed);
     // OFF/ON and Vial's repeated GUIDE writes (e.g. brightness edits) are
@@ -382,6 +399,7 @@ pub fn step(next: bool) {
     });
 }
 pub fn action(a: LightAction) {
+    wake();
     use LightAction::*;
     match a {
         BacklightOn => {
@@ -465,6 +483,7 @@ pub fn packet(request: &[u8; 32], reply: &mut [u8; 32]) {
             }
         }
         (0x07, 0x41) => {
+            wake();
             let mode = u16::from_le_bytes([request[2], request[3]]);
             let mapped = match mode {
                 0 => 4,
@@ -623,6 +642,7 @@ static REACTIVE_IDS: [AtomicU8; 8] = [const { AtomicU8::new(255) }; 8];
 static REACTIVE_TIMES: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 pub static REACTIVE_REVISION: AtomicU32 = AtomicU32::new(0);
 pub fn key_pressed(row: u8, col: u8) {
+    wake();
     if let Some(&led) = KEY_LEDS.get(row as usize).and_then(|r| r.get(col as usize)) {
         if led < 72 {
             let i = REACTIVE_REVISION.fetch_add(1, Relaxed) as usize % 8;

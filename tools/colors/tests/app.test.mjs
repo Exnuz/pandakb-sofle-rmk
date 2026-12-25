@@ -277,7 +277,7 @@ test('download cancellation or blocked storage cannot silently clear the dirty g
 });
 
 test('all sixteen flag combinations are editable without altering full-precision colors', async t => {
-  const initial = newProject('qmk'); initial.layers[0][7] = { rgb: [1, 2, 254], blink: [10, 123, 245], flags: 0 };
+  const initial = newProject('qmk'); initial.layers[0][7] = { rgb: [1, 2, 254], blink: [10, 123, 245], flags: 15 };
   const { elements, storage } = await createApp(t, initial);
   await elements.get('connect').onclick(); elements.get('leds').children[0].children[0].onclick();
   for (let flags = 0; flags < 16; flags++) {
@@ -412,4 +412,40 @@ test('legacy import validates before confirmation, cancellation is inert and con
   assert.equal(elements.get('save').disabled, true); assert.equal(calls.applied.length, 1);
   assert.equal(elements.get('leds').children[0].children[0].style.backgroundColor, 'rgb(1,2,254)');
   assert.deepEqual(JSON.parse(storage.getItem(draftKey('qmk'))).project.layers[0][7], { rgb: [1, 2, 254], blink: [0, 0, 0], flags: 15 });
+});
+
+
+test('unrestored drafts survive real edits and no-op edits without repeated prompts', async t => {
+  const storage = new MemoryStorage();
+  const saved = newProject('qmk'); saved.layers[0][7].rgb = [201,202,203];
+  const raw = JSON.stringify({format:'pandakb-colors-draft', version:1, savedAt:new Date().toISOString(), project:saved});
+  storage.setItem(draftKey('qmk'), raw);
+  const {elements,dialogs,listeners} = await createApp(t, newProject('qmk'), undefined, {storage});
+  elements.get('leds').children[0].children[0].onclick();
+  elements.get('color').value='#202020'; elements.get('paint').onclick();
+  assert.equal(storage.getItem(draftKey('qmk')),raw); assert.equal(dialogs.messages.length,0);
+  dialogs.answer=false; elements.get('color').value='#112233'; elements.get('paint').onclick();
+  assert.equal(storage.getItem(draftKey('qmk')),raw); assert.equal(dialogs.messages.length,1);
+  elements.get('color').value='#445566'; elements.get('paint').onclick();
+  assert.equal(storage.getItem(draftKey('qmk')),raw); assert.equal(dialogs.messages.length,1);
+  assert.equal(elements.get('leds').children[0].children[0].style.backgroundColor,'rgb(68,85,102)');
+  let warned=false; listeners.get('beforeunload')({preventDefault(){warned=true;}}); assert.equal(warned,true);
+  dialogs.answer=true; await elements.get('restore-draft').onclick();
+  assert.equal(elements.get('leds').children[0].children[0].style.backgroundColor,'rgb(201,202,203)');
+  elements.get('leds').children[0].children[0].onclick();
+  elements.get('color').value='#010203'; elements.get('paint').onclick();
+  assert.deepEqual(JSON.parse(storage.getItem(draftKey('qmk'))).project.layers[0][7].rgb,[1,2,3]);
+});
+
+test('unreadable draft replacement requires consent and no-op paint preserves verified Save', async t => {
+  const storage=new MemoryStorage(); storage.setItem(draftKey('qmk'),'{unreadable');
+  const {elements,dialogs}=await createApp(t,newProject('qmk'),undefined,{storage});
+  await elements.get('connect').onclick(); await elements.get('apply').onclick();
+  elements.get('leds').children[0].children[0].onclick();
+  elements.get('color').value='#202020'; elements.get('paint').onclick();
+  assert.equal(elements.get('save').disabled,false); assert.equal(storage.getItem(draftKey('qmk')),'{unreadable');
+  assert.equal(dialogs.messages.length,0);
+  elements.get('color').value='#010203'; elements.get('paint').onclick();
+  assert.equal(dialogs.messages.length,1); assert.match(dialogs.messages[0],/unreadable or newer-version/);
+  assert.deepEqual(JSON.parse(storage.getItem(draftKey('qmk'))).project.layers[0][7].rgb,[1,2,3]);
 });

@@ -19,6 +19,16 @@ pub fn newer(a: u32, b: u32) -> bool {
 // left these 38 bytes erased; new records use a separately CRC-protected tail.
 pub const LIGHTING_TAIL_START: usize = 16 + PAYLOAD;
 pub const LIGHTING_TAIL_DATA: usize = 34;
+/// PC04 packs display/input preferences into the same tail as the RGB
+/// profiles. A host RGB save must not commit unrelated live preferences.
+pub fn retain_system_settings(rgb: &mut [u8; 34], saved: &[u8; 34]) {
+    // v2 marker combines the profile, LED timeout and switch debounce.
+    const V2: u8 = 0xad;
+    rgb[30] = V2 + (rgb[30] - V2) % 20 + (saved[30] - V2) / 20 * 20;
+    // The highest bit in the fifth profile brightness is mouse acceleration.
+    rgb[26] = (rgb[26] & 127) | (saved[26] & 128);
+    rgb[31..].copy_from_slice(&saved[31..]);
+}
 pub const LIGHTING_TAIL_BYTES: usize = PAGE - 4 - LIGHTING_TAIL_START;
 const _: () = core::assert!(LIGHTING_TAIL_BYTES == LIGHTING_TAIL_DATA + 4);
 pub const LEGACY_LIGHTING: Format = Format::new(*b"PC04", PAYLOAD);

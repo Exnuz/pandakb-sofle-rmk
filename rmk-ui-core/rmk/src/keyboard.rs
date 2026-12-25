@@ -1,7 +1,5 @@
 use core::fmt::Debug;
 
-#[cfg(feature = "_ble")]
-use embassy_futures::select::{Either, select};
 use embassy_futures::yield_now;
 #[cfg(feature = "_ble")]
 use embassy_sync::signal::Signal;
@@ -20,10 +18,9 @@ use usbd_hid::descriptor::{MediaKeyboardReport, SystemControlReport};
 use crate::ble::sleep::report_activity;
 use crate::channel::send_hid_report;
 use crate::core_traits::Runnable;
-#[cfg(all(feature = "split", feature = "_ble"))]
-use crate::event::ClearPeerEvent;
 use crate::event::{
-    ActionEvent, KeyboardEvent, KeyboardEventPos, ModifierEvent, SubscribableEvent, publish_event, publish_event_async,
+    ActionEvent, KeyboardEvent, KeyboardEventPos, ModifierEvent, SubscribableEvent, publish_event,
+    publish_event_async,
 };
 use crate::hid::{KeyboardReport, Report};
 use crate::keyboard::combo::Combo;
@@ -53,7 +50,8 @@ pub(crate) static LAST_KEY_TIMESTAMP: Signal<crate::RawMutex, u32> = Signal::new
 
 /// Led states for the keyboard hid report (its value is received by by the light service in a hid report)
 /// LedIndicator type would be nicer, but that does not have const expr constructor
-pub(crate) static LOCK_LED_STATES: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0u8);
+pub(crate) static LOCK_LED_STATES: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(0u8);
 
 /// Read the current host-driven lock LED state as a typed [`LedIndicator`].
 ///
@@ -126,7 +124,11 @@ impl CapsWordState {
     ///
     /// Note that this function does not check the CapsWord key itself.
     fn check(&mut self, key: HidKeyCode) {
-        if let CapsWordState::Activated { timer, shift_current } = self {
+        if let CapsWordState::Activated {
+            timer,
+            shift_current,
+        } = self
+        {
             if key.is_caps_word_continue_key() && timer.elapsed() < Self::TIMEOUT {
                 *timer = Instant::now();
                 *shift_current = key.is_caps_word_shifted_key();
@@ -142,7 +144,7 @@ impl Runnable for Keyboard<'_> {
     /// The report is sent using `send_report`.
     async fn run(&mut self) -> ! {
         loop {
-            // TODO: Now the unprocessed_events is only used in held_for_5s.
+            // Process explicitly queued events before new input.
             // Maybe it can be removed in the future?
             if !self.unprocessed_events.is_empty() {
                 // Process unprocessed events
@@ -155,25 +157,45 @@ impl Runnable for Keyboard<'_> {
             } else {
                 // Race input against the next pending report or one-shot expiry.
                 let deadline = [
-                    self.mouse.next_deadline(), self.osm_deadline, self.osl_deadline,
-                    #[cfg(all(feature="panda_usb",feature="_nrf_ble",feature="storage"))]
+                    self.mouse.next_deadline(),
+                    self.osm_deadline,
+                    self.osl_deadline,
+                    #[cfg(all(feature = "panda_usb", feature = "_nrf_ble", feature = "storage"))]
                     self.overrides.next_deadline().map(Instant::from_millis),
                 ]
-                    .into_iter()
-                    .flatten()
-                    .min();
+                .into_iter()
+                .flatten()
+                .min();
                 let event = if let Some(deadline) = deadline {
-                    match with_deadline(deadline, self.keyboard_event_subscriber.next_message_pure()).await {
+                    match with_deadline(
+                        deadline,
+                        self.keyboard_event_subscriber.next_message_pure(),
+                    )
+                    .await
+                    {
                         Ok(event) => event,
                         Err(_) => {
                             // Deadline expired: fire pending one-shot expiry and/or mouse repeat
                             self.fire_oneshot_timeout().await;
-                            if self.mouse.next_deadline().is_some_and(|d| d <= Instant::now()) {
+                            if self
+                                .mouse
+                                .next_deadline()
+                                .is_some_and(|d| d <= Instant::now())
+                            {
                                 self.fire_mouse_repeat().await;
                             }
-                            #[cfg(all(feature="panda_usb",feature="_nrf_ble",feature="storage"))]
-                            if self.overrides.next_deadline().is_some_and(|at| at <= Instant::now().as_millis()) {
-                                self.send_keyboard_report_with_resolved_modifiers(true).await;
+                            #[cfg(all(
+                                feature = "panda_usb",
+                                feature = "_nrf_ble",
+                                feature = "storage"
+                            ))]
+                            if self
+                                .overrides
+                                .next_deadline()
+                                .is_some_and(|at| at <= Instant::now().as_millis())
+                            {
+                                self.send_keyboard_report_with_resolved_modifiers(true)
+                                    .await;
                             }
                             continue;
                         }
@@ -249,6 +271,8 @@ pub struct Keyboard<'a> {
 
     /// The held modifiers for the keyboard hid report
     held_modifiers: ModifierCombination,
+    modifier_counts: crate::panda_input::MaskCounter,
+    weak_modifiers: crate::panda_input::WeakModifiers,
 
     /// The held keys for the keyboard hid report, except the modifiers
     held_keycodes: [HidKeyCode; 6],
@@ -257,7 +281,7 @@ pub struct Keyboard<'a> {
     /// This is still needed besides `held_keycodes` because multiple keys with same keycode can be registered.
     registered_keys: [Option<KeyboardEvent>; 6],
 
-    #[cfg(all(feature="panda_usb",feature="_nrf_ble",feature="storage"))]
+    #[cfg(all(feature = "panda_usb", feature = "_nrf_ble", feature = "storage"))]
     overrides: crate::panda_override::State,
 
     /// Mouse state (report, acceleration, repeat counters, repeat deadlines)
@@ -302,8 +326,10 @@ impl<'a> Keyboard<'a> {
             held_buffer: HeldBuffer::new(),
             registered_keys: [None; 6],
             held_modifiers: ModifierCombination::default(),
+            modifier_counts: crate::panda_input::MaskCounter::default(),
+            weak_modifiers: crate::panda_input::WeakModifiers::default(),
             held_keycodes: [HidKeyCode::No; 6],
-            #[cfg(all(feature="panda_usb",feature="_nrf_ble",feature="storage"))]
+            #[cfg(all(feature = "panda_usb", feature = "_nrf_ble", feature = "storage"))]
             overrides: crate::panda_override::State::default(),
             mouse: MouseState::new(),
             gui_guard: crate::panda_input::GuiGuard::default(),
@@ -355,7 +381,12 @@ impl<'a> Keyboard<'a> {
                     "[Combo] Waiting combo, timeout in: {:?}ms",
                     (key.timeout_time.saturating_duration_since(Instant::now())).as_millis()
                 );
-                match with_deadline(key.timeout_time, self.keyboard_event_subscriber.next_message_pure()).await {
+                match with_deadline(
+                    key.timeout_time,
+                    self.keyboard_event_subscriber.next_message_pure(),
+                )
+                .await
+                {
                     Ok(event) => {
                         // Process new key event
                         debug!("[Combo] Interrupted by a new key event: {:?}", event);
@@ -368,12 +399,22 @@ impl<'a> Keyboard<'a> {
                     }
                 }
             }
-            KeyState::Pressed(_) | KeyState::Released(_) | KeyState::EarlyFired(_) if key.action.is_morse() => {
+            KeyState::Pressed(_) | KeyState::Released(_) | KeyState::EarlyFired(_)
+                if key.action.is_morse() =>
+            {
                 // Wait for timeout or new key event
                 info!("Waiting morse key: {:?}", key.action);
-                match with_deadline(key.timeout_time, self.keyboard_event_subscriber.next_message_pure()).await {
+                match with_deadline(
+                    key.timeout_time,
+                    self.keyboard_event_subscriber.next_message_pure(),
+                )
+                .await
+                {
                     Ok(event) => {
-                        debug!("Buffered morse key interrupted by a new key event: {:?}", event);
+                        debug!(
+                            "Buffered morse key interrupted by a new key event: {:?}",
+                            event
+                        );
                         self.process_inner(event).await;
                     }
                     Err(_timeout) => {
@@ -387,17 +428,52 @@ impl<'a> Keyboard<'a> {
     }
 
     /// Process key changes at (row, col)
-    pub async fn process_inner(&mut self, event: KeyboardEvent) {
-        let activity_time=Instant::now().as_millis()as u32;
-        match event.pos{
-            KeyboardEventPos::Key(position)=>{
-                crate::panda_stats::key(position.row,position.col,event.pressed,activity_time);
-                if event.pressed{crate::panda_lighting::key_pressed(position.row,position.col);}
-            },
-            KeyboardEventPos::RotaryEncoder(position)=>{
+    pub async fn process_inner(&mut self, mut event: KeyboardEvent) {
+        #[cfg(feature = "split")]
+        if event.wake_tap {
+            use crate::panda_ui as ui;
+            use core::sync::atomic::Ordering::Relaxed;
+            if !self.held_buffer.is_empty()
+                || self.osm_state.value().is_some()
+                || self.osl_state.value().is_some()
+                || !self.unprocessed_events.is_empty()
+                || !crate::split::panda_sync::allow_wake_tap(
+                    0,
+                    crate::panda_stats::snapshot(Instant::now().as_millis() as u32).held_paws,
+                    self.held_modifiers.into_bits() | self.with_modifiers.into_bits(),
+                    ui::LAYER.load(Relaxed),
+                    ui::PAGE.load(Relaxed),
+                )
+            {
+                return;
+            }
+            event.wake_tap = false;
+            self.dispatch_input(event).await;
+            event.pressed = false;
+        }
+        self.dispatch_input(event).await;
+    }
+
+    async fn dispatch_input(&mut self, event: KeyboardEvent) {
+        let activity_time = Instant::now().as_millis() as u32;
+        match event.pos {
+            KeyboardEventPos::Key(position) => {
+                crate::panda_stats::key(position.row, position.col, event.pressed, activity_time);
+                if event.pressed {
+                    crate::panda_lighting::key_pressed(position.row, position.col);
+                }
+            }
+            KeyboardEventPos::RotaryEncoder(position) => {
                 use crate::input_device::rotary_encoder::Direction;
-                if position.direction!=Direction::None{crate::panda_stats::encoder(position.id,position.direction==Direction::Clockwise,event.pressed,activity_time);}
-            },
+                if position.direction != Direction::None {
+                    crate::panda_stats::encoder(
+                        position.id,
+                        position.direction == Direction::Clockwise,
+                        event.pressed,
+                        activity_time,
+                    );
+                }
+            }
         }
         #[cfg(feature = "host_lock")]
         self.keymap.update_matrix_state(&event);
@@ -405,17 +481,28 @@ impl<'a> Keyboard<'a> {
             // Menu and self-test input must wake the radio as well as the OLED.
             #[cfg(feature = "_ble")]
             report_activity();
-            if self.gui_guard.changed(crate::panda_input::WIN_LOCK.load(core::sync::atomic::Ordering::Relaxed)) {self.send_keyboard_report_with_resolved_modifiers(true).await;}
+            if self
+                .gui_guard
+                .changed(crate::panda_input::WIN_LOCK.load(core::sync::atomic::Ordering::Relaxed))
+            {
+                self.send_keyboard_report_with_resolved_modifiers(true)
+                    .await;
+            }
             return;
         }
         self.process_regular(event).await;
-        if self.gui_guard.changed(crate::panda_input::WIN_LOCK.load(core::sync::atomic::Ordering::Relaxed)) {self.send_keyboard_report_with_resolved_modifiers(true).await;}
+        if self
+            .gui_guard
+            .changed(crate::panda_input::WIN_LOCK.load(core::sync::atomic::Ordering::Relaxed))
+        {
+            self.send_keyboard_report_with_resolved_modifiers(true)
+                .await;
+        }
     }
     async fn process_regular(&mut self, event: KeyboardEvent) {
         // Check for mode transitions (e.g., entering/exiting passkey entry)
         #[cfg(feature = "passkey_entry")]
         self.passkey_entry_state.check_mode_transition();
-
 
         // Report activity for sleep management
         #[cfg(feature = "_ble")]
@@ -428,11 +515,15 @@ impl<'a> Keyboard<'a> {
         let key_action = &self.keymap.get_action_with_layer_cache(event);
 
         if self.combo_on {
-            if let (Some(key_action), is_combo) = self.process_combo(key_action, event, event_time).await {
-                self.process_key_action(&key_action, event, is_combo, event_time).await
+            if let (Some(key_action), is_combo) =
+                self.process_combo(key_action, event, event_time).await
+            {
+                self.process_key_action(&key_action, event, is_combo, event_time)
+                    .await
             }
         } else {
-            self.process_key_action(key_action, event, false, event_time).await
+            self.process_key_action(key_action, event, false, event_time)
+                .await
         }
     }
 
@@ -454,8 +545,9 @@ impl<'a> Keyboard<'a> {
             .retain(|k| !matches!(k.state, KeyState::EarlyFired(_)) || k.event.pos == event.pos);
 
         // Fire held keys if needed
-        let (keyboard_state_updated, updated_decision_for_cur_key) =
-            self.fire_held_keys(decision_for_current_key, decisions).await;
+        let (keyboard_state_updated, updated_decision_for_cur_key) = self
+            .fire_held_keys(decision_for_current_key, decisions)
+            .await;
 
         // Process current key action after all held keys are resolved
         match updated_decision_for_cur_key {
@@ -467,7 +559,8 @@ impl<'a> Keyboard<'a> {
                 } else {
                     key_action
                 };
-                self.process_key_action_inner(key_action, event, event_time).await
+                self.process_key_action_inner(key_action, event, event_time)
+                    .await
             }
             KeyBehaviorDecision::Buffer => {
                 debug!("Current key is buffered");
@@ -485,7 +578,10 @@ impl<'a> Keyboard<'a> {
                 ));
             }
             KeyBehaviorDecision::Ignore => {
-                debug!("Current key is ignored or not buffered, process normally: {:?}", event);
+                debug!(
+                    "Current key is ignored or not buffered, process normally: {:?}",
+                    event
+                );
                 // Process current key normally
                 let key_action = if keyboard_state_updated && !is_combo {
                     // The key_action needs to be updated due to the morse key might be triggered
@@ -493,7 +589,8 @@ impl<'a> Keyboard<'a> {
                 } else {
                     key_action
                 };
-                self.process_key_action_inner(key_action, event, event_time).await
+                self.process_key_action_inner(key_action, event, event_time)
+                    .await
             }
             KeyBehaviorDecision::FlowTap => {
                 let key_action = if keyboard_state_updated && !is_combo {
@@ -502,7 +599,8 @@ impl<'a> Keyboard<'a> {
                     key_action
                 };
                 if !key_action.is_morse() || !Self::is_flow_tap_enabled(self.keymap, key_action) {
-                    self.process_key_action_inner(key_action, event, event_time).await;
+                    self.process_key_action_inner(key_action, event, event_time)
+                        .await;
                     return;
                 }
 
@@ -559,17 +657,29 @@ impl<'a> Keyboard<'a> {
                                     _ => unreachable!(),
                                 };
                                 debug!("Pattern after unilateral tap or flow tap: {:?}", pattern);
-                                let action = Self::action_from_pattern(self.keymap, &held_key.action, pattern);
+                                let action = Self::action_from_pattern(
+                                    self.keymap,
+                                    &held_key.action,
+                                    pattern,
+                                );
                                 self.process_key_action_normal(action, held_key.event).await;
-                                held_key.state = KeyState::ProcessedButReleaseNotReportedYet(action);
+                                held_key.state =
+                                    KeyState::ProcessedButReleaseNotReportedYet(action);
                                 // Push back after triggered tap
                                 self.held_buffer.push_without_sort(held_key);
                             }
                             KeyState::Released(pattern) => {
                                 // In this state pattern is not surely finished,
                                 // however an other key is pressed so terminate the sequence, try to resolve as is
-                                debug!("Pattern after released, unilateral tap or flow tap: {:?}", pattern);
-                                let action = Self::action_from_pattern(self.keymap, &held_key.action, pattern);
+                                debug!(
+                                    "Pattern after released, unilateral tap or flow tap: {:?}",
+                                    pattern
+                                );
+                                let action = Self::action_from_pattern(
+                                    self.keymap,
+                                    &held_key.action,
+                                    pattern,
+                                );
                                 held_key.event.pressed = true;
                                 self.process_key_action_tap(action, held_key.event).await;
                                 // The tap is fully fired, don't push it back to buffer again
@@ -585,7 +695,9 @@ impl<'a> Keyboard<'a> {
 
                         if action.is_morse() {
                             // Permissive hold of held key is triggered
-                            debug!("Cleaning buffered morse key due to permissive hold or hold on other key press");
+                            debug!(
+                                "Cleaning buffered morse key due to permissive hold or hold on other key press"
+                            );
                             match held_key.state {
                                 KeyState::Pressed(_) | KeyState::Holding(_) => {
                                     // In this state pattern is not surely finished,
@@ -598,15 +710,21 @@ impl<'a> Keyboard<'a> {
                                     };
                                     keyboard_state_updated = true;
                                     debug!("pattern after permissive hold: {:?}", pattern);
-                                    let action = Self::action_from_pattern(self.keymap, &action, pattern);
+                                    let action =
+                                        Self::action_from_pattern(self.keymap, &action, pattern);
                                     self.process_key_action_normal(action, held_key.event).await;
-                                    held_key.state = KeyState::ProcessedButReleaseNotReportedYet(action);
+                                    held_key.state =
+                                        KeyState::ProcessedButReleaseNotReportedYet(action);
                                     // Push back after triggered hold
                                     self.held_buffer.push_without_sort(held_key);
                                 }
                                 KeyState::Released(pattern) => {
-                                    debug!("pattern after released, permissive hold: {:?}", pattern);
-                                    let action = Self::action_from_pattern(self.keymap, &action, pattern);
+                                    debug!(
+                                        "pattern after released, permissive hold: {:?}",
+                                        pattern
+                                    );
+                                    let action =
+                                        Self::action_from_pattern(self.keymap, &action, pattern);
                                     held_key.event.pressed = true;
                                     self.process_key_action_tap(action, held_key.event).await;
                                     // The tap is fully fired, don't push it back to buffer again
@@ -628,7 +746,10 @@ impl<'a> Keyboard<'a> {
                         if key_action != held_key.action {
                             keyboard_state_updated = true;
                         }
-                        debug!("Processing current key before releasing: {:?}", held_key.event);
+                        debug!(
+                            "Processing current key before releasing: {:?}",
+                            held_key.event
+                        );
                         if !key_action.is_morse() {
                             match key_action {
                                 KeyAction::Single(action) => {
@@ -638,8 +759,11 @@ impl<'a> Keyboard<'a> {
                                     self.process_key_action_tap(action, held_key.event).await;
                                 }
                                 KeyAction::No => {
-                                    self.process_key_action_tap(key_action.to_action(), held_key.event)
-                                        .await;
+                                    self.process_key_action_tap(
+                                        key_action.to_action(),
+                                        held_key.event,
+                                    )
+                                    .await;
                                 }
                                 _ => unreachable!(),
                             }
@@ -657,18 +781,25 @@ impl<'a> Keyboard<'a> {
 
                                     debug!("pattern by decided tap release: {:?}", pattern);
 
-                                    let final_action =
-                                        Self::try_predict_final_action(self.keymap, &key_action, pattern);
-                                    let defer_for_quick_tap = matches!(held_key.state, KeyState::Pressed(_))
-                                        && !pattern.is_empty()
-                                        && pattern.is_all_taps()
-                                        && Self::quick_tap_window(self.keymap, &key_action).is_some();
+                                    let final_action = Self::try_predict_final_action(
+                                        self.keymap,
+                                        &key_action,
+                                        pattern,
+                                    );
+                                    let defer_for_quick_tap =
+                                        matches!(held_key.state, KeyState::Pressed(_))
+                                            && !pattern.is_empty()
+                                            && pattern.is_all_taps()
+                                            && Self::quick_tap_window(self.keymap, &key_action)
+                                                .is_some();
                                     if let Some(action) = final_action
                                         && !defer_for_quick_tap
                                     {
                                         debug!("tap prediction {:?} -> {:?}", pattern, action);
-                                        self.process_key_action_normal(action, held_key.event).await;
-                                        held_key.state = KeyState::ProcessedButReleaseNotReportedYet(action);
+                                        self.process_key_action_normal(action, held_key.event)
+                                            .await;
+                                        held_key.state =
+                                            KeyState::ProcessedButReleaseNotReportedYet(action);
                                         resolved = true;
                                     }
                                 }
@@ -689,9 +820,12 @@ impl<'a> Keyboard<'a> {
                 }
                 HeldKeyDecision::Normal => {
                     // Check if the normal keys in the buffer should be triggered.
-                    let trigger_normal = matches!(decision_for_current_key, KeyBehaviorDecision::CleanBuffer);
+                    let trigger_normal =
+                        matches!(decision_for_current_key, KeyBehaviorDecision::CleanBuffer);
 
-                    if trigger_normal && let Some(held_key) = self.held_buffer.remove_if(|k| k.event.pos == pos) {
+                    if trigger_normal
+                        && let Some(held_key) = self.held_buffer.remove_if(|k| k.event.pos == pos)
+                    {
                         debug!("Cleaning buffered normal key");
                         let action = if keyboard_state_updated {
                             self.keymap.get_action_with_layer_cache(held_key.event)
@@ -701,7 +835,10 @@ impl<'a> Keyboard<'a> {
 
                         // Note: Morse like actions are not expected here.
                         assert!(!action.is_morse());
-                        debug!("Tap Key {:?} now press down, action: {:?}", held_key.event, action);
+                        debug!(
+                            "Tap Key {:?} now press down, action: {:?}",
+                            held_key.event, action
+                        );
                         self.process_key_action_inner(&action, held_key.event, held_key.press_time)
                             .await;
                     }
@@ -800,26 +937,35 @@ impl<'a> Keyboard<'a> {
                                     "Trigger morse key due to hold on other key press: {:?}",
                                     held_key.action
                                 );
-                                let _ = decisions.push((held_key.event.pos, HeldKeyDecision::HoldOnOtherKeyPress));
+                                let _ = decisions.push((
+                                    held_key.event.pos,
+                                    HeldKeyDecision::HoldOnOtherKeyPress,
+                                ));
                                 decision_for_current_key = KeyBehaviorDecision::CleanBuffer;
                             }
                             MorseMode::Normal => {
                                 // Normal mode: resolve a same-hand HRM as tap on press when
                                 // unilateral_tap is enabled, so the roll fires in the correct
                                 // order (HRM tap first, then the new key).
-                                let unilateral_tap = Self::is_unilateral_tap_enabled(self.keymap, &held_key.action);
+                                let unilateral_tap =
+                                    Self::is_unilateral_tap_enabled(self.keymap, &held_key.action);
                                 if unilateral_tap
                                     && matches!(held_key.state, KeyState::Pressed(_))
                                     && let KeyboardEventPos::Key(pos1) = held_key.event.pos
                                     && let KeyboardEventPos::Key(pos2) = event.pos
                                 {
-                                    let hand1 = self.keymap.hand_at(pos1.row as usize, pos1.col as usize);
-                                    let hand2 = self.keymap.hand_at(pos2.row as usize, pos2.col as usize);
+                                    let hand1 =
+                                        self.keymap.hand_at(pos1.row as usize, pos1.col as usize);
+                                    let hand2 =
+                                        self.keymap.hand_at(pos2.row as usize, pos2.col as usize);
                                     if hand1.is_same_side(hand2) {
                                         debug!(
                                             "Unilateral tap on press (Normal mode): resolving HRM as tap for correct roll order"
                                         );
-                                        let _ = decisions.push((held_key.event.pos, HeldKeyDecision::UnilateralTap));
+                                        let _ = decisions.push((
+                                            held_key.event.pos,
+                                            HeldKeyDecision::UnilateralTap,
+                                        ));
                                         decision_for_current_key = KeyBehaviorDecision::CleanBuffer;
                                         continue;
                                     }
@@ -827,7 +973,8 @@ impl<'a> Keyboard<'a> {
                             }
                         }
                     } else {
-                        let unilateral_tap = Self::is_unilateral_tap_enabled(self.keymap, &held_key.action);
+                        let unilateral_tap =
+                            Self::is_unilateral_tap_enabled(self.keymap, &held_key.action);
 
                         // 1. Check unilateral tap of held key
                         // Note: `decision for current key == Release` means that current held key is pressed AFTER the current releasing key,
@@ -843,17 +990,20 @@ impl<'a> Keyboard<'a> {
 
                             if hand1.is_same_side(hand2) {
                                 debug!("Unilateral tap triggered, resolve morse key as tapping");
-                                let _ = decisions.push((held_key.event.pos, HeldKeyDecision::UnilateralTap));
+                                let _ = decisions
+                                    .push((held_key.event.pos, HeldKeyDecision::UnilateralTap));
                                 continue;
                             }
                         }
 
                         // The current key is being released, check only the held key in permissive hold mode
-                        if decision_for_current_key != KeyBehaviorDecision::Release && mode == MorseMode::PermissiveHold
+                        if decision_for_current_key != KeyBehaviorDecision::Release
+                            && mode == MorseMode::PermissiveHold
                         {
                             debug!("Permissive hold!");
                             // Check first current releasing key is in the buffer, AND after the current key
-                            let _ = decisions.push((held_key.event.pos, HeldKeyDecision::PermissiveHold));
+                            let _ = decisions
+                                .push((held_key.event.pos, HeldKeyDecision::PermissiveHold));
                             decision_for_current_key = KeyBehaviorDecision::CleanBuffer;
                         }
                     }
@@ -874,6 +1024,7 @@ impl<'a> Keyboard<'a> {
 
         // Clear with_modifier if a new key is pressed
         if self.with_modifiers.into_bits() != 0 && event.pressed {
+            self.weak_modifiers.clear();
             self.with_modifiers = ModifierCombination::new();
         }
 
@@ -891,7 +1042,8 @@ impl<'a> Keyboard<'a> {
                 _ => unreachable!(),
             }
         } else {
-            self.process_key_action_morse(&key_action, event, event_time).await;
+            self.process_key_action_morse(&key_action, event, event_time)
+                .await;
         }
         self.try_finish_forks(original_key_action, event);
     }
@@ -925,12 +1077,15 @@ impl<'a> Keyboard<'a> {
         let mut decision_state = StateBits {
             // "explicit modifiers" includes the effect of one-shot modifiers, held modifiers keys only
             modifiers: self.resolve_explicit_modifiers(event.pressed),
-            leds: LedIndicator::from_bits(LOCK_LED_STATES.load(core::sync::atomic::Ordering::Relaxed)),
+            leds: LedIndicator::from_bits(
+                LOCK_LED_STATES.load(core::sync::atomic::Ordering::Relaxed),
+            ),
             mouse: MouseButtons::from_bits(self.mouse.report.buttons),
         };
 
         let fork_states = &self.fork_states;
         let with_modifiers = &mut self.with_modifiers;
+        let weak_modifiers = &mut self.weak_modifiers;
         let fork_keep_mask = &mut self.fork_keep_mask;
         let (replacement, chain_starter, combined_suppress) = self.keymap.with_forks(|forks| {
             let mut triggered_forks = [false; FORK_MAX_NUM]; // used to avoid loops
@@ -940,7 +1095,10 @@ impl<'a> Keyboard<'a> {
 
             'bind: loop {
                 for (i, fork) in forks.iter().enumerate() {
-                    if !triggered_forks[i] && fork_states[i].is_none() && fork.trigger == replacement {
+                    if !triggered_forks[i]
+                        && fork_states[i].is_none()
+                        && fork.trigger == replacement
+                    {
                         let decision = (fork.match_any & decision_state) != StateBits::default()
                             && (fork.match_none & decision_state) == StateBits::default();
 
@@ -958,7 +1116,8 @@ impl<'a> Keyboard<'a> {
                         // (even if they held for a long time, a new keypress arrived
                         // since then, which breaks the key repeat, so losing their
                         // effect likely will not cause problem...)
-                        *with_modifiers &= !suppress;
+                        weak_modifiers.suppress(suppress.into_bits());
+                        *with_modifiers = ModifierCombination::from_bits(weak_modifiers.mask());
 
                         // Reduce the previously aggregated keeps with the match_any mask
                         // (since this is the expected behavior in most cases)
@@ -1076,7 +1235,8 @@ impl<'a> Keyboard<'a> {
 
             let mut new_event = event;
             new_event.pressed = true;
-            self.process_key_action(&action, new_event, true, Instant::now()).await;
+            self.process_key_action(&action, new_event, true, Instant::now())
+                .await;
             debug!("[Combo] {:?} triggered", action);
             embassy_time::Timer::after_millis(20).await;
             // Reset other combos shadowed by the one that just fired.
@@ -1092,7 +1252,10 @@ impl<'a> Keyboard<'a> {
             combos.iter_mut().filter_map(|c| c.as_mut()).for_each(|c| {
                 if c.is_all_pressed()
                     && !c.is_triggered()
-                    && c.config.actions.iter().any(|a| triggered_actions.contains(a))
+                    && c.config
+                        .actions
+                        .iter()
+                        .any(|a| triggered_actions.contains(a))
                 {
                     info!("Resetting shadowed combo: {:?}", c,);
                     c.reset();
@@ -1134,7 +1297,10 @@ impl<'a> Keyboard<'a> {
                 any
             });
             if reasserted {
-                debug!("[Combo] re-press of triggered-combo key swallowed: {:?}", key_action);
+                debug!(
+                    "[Combo] re-press of triggered-combo key swallowed: {:?}",
+                    key_action
+                );
                 return (None, true);
             }
         }
@@ -1233,7 +1399,8 @@ impl<'a> Keyboard<'a> {
                 //   held), which consumes the release event without sending anything.
                 if releasing_triggered_combo {
                     for output in &combo_outputs {
-                        self.process_key_action(output, event, true, event_time).await;
+                        self.process_key_action(output, event, true, event_time)
+                            .await;
                     }
                     return (None, true);
                 }
@@ -1290,7 +1457,8 @@ impl<'a> Keyboard<'a> {
                     self.update_osl(event);
                 }
                 KeyCode::SystemControl(system_control) => {
-                    self.process_action_system_control(system_control, event).await;
+                    self.process_action_system_control(system_control, event)
+                        .await;
                     self.update_osm(event);
                     self.update_osl(event);
                 }
@@ -1336,7 +1504,9 @@ impl<'a> Keyboard<'a> {
                 #[cfg(feature = "storage")]
                 if event.pressed && self.keymap.get_default_layer() == layer_num {
                     crate::channel::FLASH_CHANNEL
-                        .send(crate::storage::FlashOperationMessage::DefaultLayer(layer_num))
+                        .send(crate::storage::FlashOperationMessage::DefaultLayer(
+                            layer_num,
+                        ))
                         .await;
                 }
             }
@@ -1347,7 +1517,8 @@ impl<'a> Keyboard<'a> {
                     self.unregister_modifiers(modifiers);
                 }
                 //report the modifier press/release in its own hid report
-                self.send_keyboard_report_with_resolved_modifiers(event.pressed).await;
+                self.send_keyboard_report_with_resolved_modifiers(event.pressed)
+                    .await;
                 self.update_osl(event);
             }
             Action::TriggerMacro(macro_idx) => {
@@ -1361,29 +1532,32 @@ impl<'a> Keyboard<'a> {
                 }
             }
             Action::KeyWithModifier(key_code, modifiers) => {
-                if event.pressed {
-                    // These modifiers will be combined into the hid report, so
-                    // they will be "pressed" the same time as the key (in same hid report)
-                    self.with_modifiers |= modifiers;
-                } else {
-                    // The modifiers will not be part of the hid report, so
-                    // they will be "released" the same time as the key (in same hid report)
-                    self.with_modifiers &= !(modifiers);
-                }
+                let owner = match event.pos {
+                    KeyboardEventPos::Key(pos) => (u32::from(pos.row) << 8) | u32::from(pos.col),
+                    KeyboardEventPos::RotaryEncoder(pos) => {
+                        0x10000 | (u32::from(pos.id) << 2) | match pos.direction {
+                            crate::input_device::rotary_encoder::Direction::Clockwise => 1,
+                            crate::input_device::rotary_encoder::Direction::CounterClockwise => 2,
+                            _ => 0,
+                        }
+                    }
+                };
+                self.with_modifiers = ModifierCombination::from_bits(self.weak_modifiers.update(
+                    owner,
+                    modifiers.into_bits(),
+                    event.pressed,
+                ));
                 self.process_action_key(key_code, event).await
             }
             Action::LayerOnWithModifier(layer_num, modifiers) => {
                 if event.pressed {
-                    // These modifiers will be combined into the hid report, so
-                    // they will be "pressed" the same time as the key (in same hid report)
-                    self.held_modifiers |= modifiers;
+                    self.register_modifiers(modifiers);
                 } else {
-                    // The modifiers will not be part of the hid report, so
-                    // they will be "released" the same time as the key (in same hid report)
-                    self.held_modifiers &= !(modifiers);
+                    self.unregister_modifiers(modifiers);
                 }
                 self.process_action_layer_switch(layer_num, event);
-                self.send_keyboard_report_with_resolved_modifiers(event.pressed).await
+                self.send_keyboard_report_with_resolved_modifiers(event.pressed)
+                    .await
             }
             Action::OneShotLayer(l) => {
                 self.process_action_osl(l, event).await;
@@ -1396,7 +1570,11 @@ impl<'a> Keyboard<'a> {
                 self.update_osl(event);
             }
             Action::OneShotKey(_k) => warn!("One-shot key is not supported: {:?}", action),
-            Action::Light(light_action) => {if !event.pressed {crate::panda_lighting::action(light_action);}},
+            Action::Light(light_action) => {
+                if !event.pressed {
+                    crate::panda_lighting::action(light_action);
+                }
+            }
             Action::KeyboardControl(c) => self.process_action_keyboard_control(c, event).await,
             Action::Special(special_key) => self.process_action_special(special_key, event).await,
             Action::User(id) => self.process_user(id, event).await,
@@ -1544,7 +1722,8 @@ impl<'a> Keyboard<'a> {
             self.unregister_key(key, event);
         }
 
-        self.send_keyboard_report_with_resolved_modifiers(event.pressed).await;
+        self.send_keyboard_report_with_resolved_modifiers(event.pressed)
+            .await;
     }
 
     // Process action special keys
@@ -1559,7 +1738,10 @@ impl<'a> Keyboard<'a> {
                 self.process_hid_keycode(hid_keycode, event).await;
             }
             SpecialKey::Repeat => {
-                debug!("Repeat last key code: {:?} , {:?}", self.last_key_code, event);
+                debug!(
+                    "Repeat last key code: {:?} , {:?}",
+                    self.last_key_code, event
+                );
                 let key = self.last_key_code;
                 self.process_action_key(key, event).await;
             }
@@ -1567,7 +1749,11 @@ impl<'a> Keyboard<'a> {
         };
     }
 
-    async fn process_action_keyboard_control(&mut self, keyboard_control: KeyboardAction, event: KeyboardEvent) {
+    async fn process_action_keyboard_control(
+        &mut self,
+        keyboard_control: KeyboardAction,
+        event: KeyboardEvent,
+    ) {
         match keyboard_control {
             KeyboardAction::CapsWordToggle => {
                 // Handle Caps Word
@@ -1601,7 +1787,10 @@ impl<'a> Keyboard<'a> {
                 }
             }
 
-            _ => warn!("KeyboardAction: {:?} is not supported yet", keyboard_control),
+            _ => warn!(
+                "KeyboardAction: {:?} is not supported yet",
+                keyboard_control
+            ),
         }
     }
 
@@ -1612,7 +1801,10 @@ impl<'a> Keyboard<'a> {
         // Process `Again` key first.
         // Not all platform support `Again` key, so we manually repeat it for users.
         if key == HidKeyCode::Again {
-            debug!("Repeat(Again) last key code: {:?} , {:?}", self.last_key_code, event);
+            debug!(
+                "Repeat(Again) last key code: {:?} , {:?}",
+                self.last_key_code, event
+            );
             key = self.last_key_code;
         }
 
@@ -1641,7 +1833,8 @@ impl<'a> Keyboard<'a> {
             self.process_action_consumer_control(consumer, event).await;
             false
         } else if let Some(system_control) = key.process_as_system_control() {
-            self.process_action_system_control(system_control, event).await;
+            self.process_action_system_control(system_control, event)
+                .await;
             false
         } else if key.is_mouse_key() {
             self.process_action_mouse(key, event).await;
@@ -1655,7 +1848,8 @@ impl<'a> Keyboard<'a> {
         let quick_release = self.keymap.one_shot_modifiers_config().quick_release;
         let osm_consumed = self.update_osm(event);
         if quick_release && osm_consumed && is_basic_keyboard_key && event.pressed {
-            self.send_keyboard_report_with_resolved_modifiers(true).await;
+            self.send_keyboard_report_with_resolved_modifiers(true)
+                .await;
         }
         self.update_osl(event);
     }
@@ -1718,26 +1912,6 @@ impl<'a> Keyboard<'a> {
         }
     }
 
-    /// True when the key is still down 5s later. A release inside the window is
-    /// pushed back to `unprocessed_events`, so it replays as a short press.
-    #[cfg(feature = "_ble")]
-    async fn held_for_5s(&mut self) -> bool {
-        match select(
-            embassy_time::Timer::after_millis(5000),
-            self.keyboard_event_subscriber.next_message_pure(),
-        )
-        .await
-        {
-            Either::First(_) => true,
-            Either::Second(e) => {
-                if self.unprocessed_events.push(e).is_err() {
-                    warn!("Unprocessed event queue is full, dropping event");
-                }
-                false
-            }
-        }
-    }
-
     async fn process_user(&mut self, id: u8, event: KeyboardEvent) {
         // Preserve the unused legacy EC11 hold command at ID 26.
         if (9..=33).contains(&id) && id != 26 {
@@ -1753,32 +1927,7 @@ impl<'a> Keyboard<'a> {
             use crate::NUM_BLE_PROFILE;
             use crate::ble::profile::BleProfileAction;
             use crate::channel::BLE_PROFILE_CHANNEL;
-            if event.pressed {
-                // The uniform gesture across all bond slots: tap switches, a 5s
-                // hold forgets the slot's bond and re-pairs. Holding a profile key
-                // clears that profile and switches to it, so it advertises openly.
-                if id < NUM_BLE_PROFILE as u8 && self.held_for_5s().await {
-                    info!("Profile key held: clearing bond on profile {}", id);
-                    BLE_PROFILE_CHANNEL.send(BleProfileAction::ClearSlot(id)).await;
-                    BLE_PROFILE_CHANNEL.send(BleProfileAction::Switch(id)).await;
-                }
-                // A 5s hold of the dongle key clears the local dongle bond and goes
-                // seeking, which is how a keyboard moves to a different dongle.
-                #[cfg(feature = "dongle")]
-                if id == NUM_BLE_PROFILE as u8 + 5 && self.held_for_5s().await {
-                    use crate::ble::profile::DONGLE_PROFILE;
-                    info!("Dongle key held: clearing dongle bond, seeking a dongle");
-                    BLE_PROFILE_CHANNEL
-                        .send(BleProfileAction::ClearSlot(DONGLE_PROFILE))
-                        .await;
-                    BLE_PROFILE_CHANNEL.send(BleProfileAction::Switch(DONGLE_PROFILE)).await;
-                }
-                #[cfg(feature = "split")]
-                if id == NUM_BLE_PROFILE as u8 + 4 && self.held_for_5s().await {
-                    publish_event(ClearPeerEvent);
-                    info!("Clear peer");
-                }
-            } else {
+            if !event.pressed {
                 // Other user keys are processed when released.
                 // Slots 0..NUM_BLE_PROFILE select a profile directly; the next four are
                 // fixed actions stacked on top.
@@ -1793,21 +1942,24 @@ impl<'a> Keyboard<'a> {
                     BLE_PROFILE_CHANNEL.send(BleProfileAction::Previous).await;
                 } else if id == NUM_BLE_PROFILE as u8 + 2 {
                     // Clear bond on current profile
-                    BLE_PROFILE_CHANNEL.send(BleProfileAction::ClearBond).await;
+                    crate::panda_ui::command(id).await;
                 } else if id == NUM_BLE_PROFILE as u8 + 3 {
                     // Toggle preferred transport (USB <-> BLE);
                     // only meaningful when both transports exist in this build.
                     #[cfg(not(feature = "_no_usb"))]
                     crate::state::toggle_preferred().await;
                 }
-                // Short press of the dongle key: switch to the dongle slot. Also runs
-                // after a 5s hold, where it is a no-op (the hold already put the
-                // keyboard on the dongle profile or was an in-place authorization).
+                if id == NUM_BLE_PROFILE as u8 + 4 {
+                    crate::panda_ui::command(id).await;
+                }
+                // The dongle key only selects its transport. Clearing is explicit.
                 #[cfg(feature = "dongle")]
                 if id == NUM_BLE_PROFILE as u8 + 5 {
                     info!("Switch to dongle profile");
                     BLE_PROFILE_CHANNEL
-                        .send(BleProfileAction::Switch(crate::ble::profile::DONGLE_PROFILE))
+                        .send(BleProfileAction::Switch(
+                            crate::ble::profile::DONGLE_PROFILE,
+                        ))
                         .await;
                 }
             }
@@ -1821,26 +1973,32 @@ impl<'a> Keyboard<'a> {
             let mut offset = 0;
             loop {
                 // First, get the next macro operation
-                let (operation, new_offset) = self.keymap.get_next_macro_operation(macro_start_idx, offset);
+                let (operation, new_offset) = self
+                    .keymap
+                    .get_next_macro_operation(macro_start_idx, offset);
                 // Execute the operation
                 match operation {
                     MacroOperation::Press(k) => {
                         self.macro_texting = false;
                         self.register_key(k, event);
-                        self.send_keyboard_report_with_resolved_modifiers(true).await;
+                        self.send_keyboard_report_with_resolved_modifiers(true)
+                            .await;
                     }
                     MacroOperation::Release(k) => {
                         self.macro_texting = false;
                         self.unregister_key(k, event);
-                        self.send_keyboard_report_with_resolved_modifiers(false).await;
+                        self.send_keyboard_report_with_resolved_modifiers(false)
+                            .await;
                     }
                     MacroOperation::Tap(k) => {
                         self.macro_texting = false;
                         self.register_key(k, event);
-                        self.send_keyboard_report_with_resolved_modifiers(true).await;
+                        self.send_keyboard_report_with_resolved_modifiers(true)
+                            .await;
                         embassy_time::Timer::after_millis(2).await;
                         self.unregister_key(k, event);
-                        self.send_keyboard_report_with_resolved_modifiers(false).await;
+                        self.send_keyboard_report_with_resolved_modifiers(false)
+                            .await;
                     }
                     // A macro can't trigger another macro: that would re-enter this queue, and a
                     // self- or cycle-triggering macro would loop here forever. Drop it at the source.
@@ -1855,8 +2013,14 @@ impl<'a> Keyboard<'a> {
                     #[cfg(feature = "vial")]
                     MacroOperation::PressAction(action) => {
                         self.macro_texting = false;
-                        self.process_key_action_normal(action, KeyboardEvent { pressed: true, ..event })
-                            .await;
+                        self.process_key_action_normal(
+                            action,
+                            KeyboardEvent {
+                                pressed: true,
+                                ..event
+                            },
+                        )
+                        .await;
                     }
                     #[cfg(feature = "vial")]
                     MacroOperation::ReleaseAction(action) => {
@@ -1873,8 +2037,14 @@ impl<'a> Keyboard<'a> {
                     #[cfg(feature = "vial")]
                     MacroOperation::TapAction(action) => {
                         self.macro_texting = false;
-                        self.process_key_action_normal(action, KeyboardEvent { pressed: true, ..event })
-                            .await;
+                        self.process_key_action_normal(
+                            action,
+                            KeyboardEvent {
+                                pressed: true,
+                                ..event
+                            },
+                        )
+                        .await;
                         embassy_time::Timer::after_millis(2).await;
                         self.process_key_action_normal(
                             action,
@@ -1889,18 +2059,22 @@ impl<'a> Keyboard<'a> {
                         self.macro_texting = true;
                         self.macro_caps = is_cap;
                         if is_cap {
-                            self.send_keyboard_report_with_resolved_modifiers(true).await;
+                            self.send_keyboard_report_with_resolved_modifiers(true)
+                                .await;
                             embassy_time::Timer::after_millis(12).await;
                         }
                         self.register_keycode(k, event);
-                        self.send_keyboard_report_with_resolved_modifiers(true).await;
+                        self.send_keyboard_report_with_resolved_modifiers(true)
+                            .await;
                         embassy_time::Timer::after_millis(12).await;
                         self.unregister_keycode(k, event);
-                        self.send_keyboard_report_with_resolved_modifiers(false).await;
+                        self.send_keyboard_report_with_resolved_modifiers(false)
+                            .await;
                         if is_cap {
                             self.macro_caps = false;
                             embassy_time::Timer::after_millis(12).await;
-                            self.send_keyboard_report_with_resolved_modifiers(false).await;
+                            self.send_keyboard_report_with_resolved_modifiers(false)
+                                .await;
                         }
                     }
                     MacroOperation::Delay(t) => {
@@ -1909,7 +2083,8 @@ impl<'a> Keyboard<'a> {
                     MacroOperation::End => {
                         if self.macro_texting {
                             //restore the state of the keyboard (held modifiers, etc.) after text typing
-                            self.send_keyboard_report_with_resolved_modifiers(false).await;
+                            self.send_keyboard_report_with_resolved_modifiers(false)
+                                .await;
                             self.macro_texting = false;
                         }
                         break;
@@ -1937,13 +2112,14 @@ impl<'a> Keyboard<'a> {
     pub(crate) fn build_keyboard_report(&mut self, pressed: bool) -> KeyboardReport {
         let modifiers = self.resolve_modifiers(pressed).into_bits();
         let raw_keys = self.held_keycodes.map(|key| key as u8);
-        #[cfg(all(feature="panda_usb",feature="_nrf_ble",feature="storage"))]
+        #[cfg(all(feature = "panda_usb", feature = "_nrf_ble", feature = "storage"))]
         let (raw_keys, modifiers) = {
             let match_mods = self.resolve_explicit_modifiers(pressed).into_bits();
             let layer = self.keymap.active_layer();
             let now = Instant::now().as_millis();
             crate::panda_persist::with_overrides(|rules| {
-                self.overrides.report(rules, raw_keys, modifiers, match_mods, layer, now)
+                self.overrides
+                    .report(rules, raw_keys, modifiers, match_mods, layer, now)
             })
         };
         info!(
@@ -1958,7 +2134,10 @@ impl<'a> Keyboard<'a> {
                 n += 1;
             }
         }
-        let modifiers=self.gui_guard.filter(modifiers,crate::panda_input::WIN_LOCK.load(core::sync::atomic::Ordering::Relaxed));
+        let modifiers = self.gui_guard.filter(
+            modifiers,
+            crate::panda_input::WIN_LOCK.load(core::sync::atomic::Ordering::Relaxed),
+        );
         KeyboardReport {
             modifier: modifiers,
             reserved: 0,
@@ -1986,7 +2165,8 @@ impl<'a> Keyboard<'a> {
 
     /// Send media report if needed
     pub(crate) async fn send_media_report(&mut self) {
-        self.send_report(Report::MediaKeyboardReport(self.media_report)).await;
+        self.send_report(Report::MediaKeyboardReport(self.media_report))
+            .await;
         self.media_report.usage_id = 0;
         yield_now().await;
     }
@@ -1994,7 +2174,8 @@ impl<'a> Keyboard<'a> {
     /// Send mouse report. Rate is implicitly bounded by the repeat interval
     /// for movement/wheel, but button events are sent immediately.
     pub(crate) async fn send_mouse_report(&mut self) {
-        self.send_report(Report::MouseReport(self.mouse.get_report())).await;
+        self.send_report(Report::MouseReport(self.mouse.get_report()))
+            .await;
         yield_now().await;
     }
 
@@ -2037,8 +2218,13 @@ impl<'a> Keyboard<'a> {
             }
             self.held_keycodes[slot] = key;
             self.registered_keys[slot] = Some(event);
-            #[cfg(all(feature="panda_usb",feature="_nrf_ble",feature="storage"))]
-            self.overrides.press(slot, key as u8, self.keymap.source_layer(event.pos), Instant::now().as_millis());
+            #[cfg(all(feature = "panda_usb", feature = "_nrf_ble", feature = "storage"))]
+            self.overrides.press(
+                slot,
+                key as u8,
+                self.keymap.source_layer(event.pos),
+                Instant::now().as_millis(),
+            );
         }
     }
 
@@ -2064,16 +2250,23 @@ impl<'a> Keyboard<'a> {
         if let Some(index) = slot {
             self.held_keycodes[index] = HidKeyCode::No;
             self.registered_keys[index] = None;
-            #[cfg(all(feature="panda_usb",feature="_nrf_ble",feature="storage"))]
+            #[cfg(all(feature = "panda_usb", feature = "_nrf_ble", feature = "storage"))]
             self.overrides.release(index);
         }
     }
 
     /// Register a modifier to be sent in hid report.
     fn register_modifier_key(&mut self, key: HidKeyCode) {
-        self.held_modifiers |= key.to_hid_modifiers();
+        self.held_modifiers = ModifierCombination::from_bits(
+            self.modifier_counts
+                .update(key.to_hid_modifiers().into_bits(), true),
+        );
 
-        crate::panda_ui::MODS.store(self.held_modifiers.into_bits(),core::sync::atomic::Ordering::Relaxed);
+        crate::panda_lighting::wake();
+        crate::panda_ui::MODS.store(
+            self.held_modifiers.into_bits(),
+            core::sync::atomic::Ordering::Relaxed,
+        );
         publish_event(ModifierEvent {
             modifier: self.held_modifiers,
         });
@@ -2084,9 +2277,16 @@ impl<'a> Keyboard<'a> {
 
     /// Unregister a modifier from hid report.
     fn unregister_modifier_key(&mut self, key: HidKeyCode) {
-        self.held_modifiers &= !key.to_hid_modifiers();
+        self.held_modifiers = ModifierCombination::from_bits(
+            self.modifier_counts
+                .update(key.to_hid_modifiers().into_bits(), false),
+        );
 
-        crate::panda_ui::MODS.store(self.held_modifiers.into_bits(),core::sync::atomic::Ordering::Relaxed);
+        crate::panda_lighting::wake();
+        crate::panda_ui::MODS.store(
+            self.held_modifiers.into_bits(),
+            core::sync::atomic::Ordering::Relaxed,
+        );
         publish_event(ModifierEvent {
             modifier: self.held_modifiers,
         });
@@ -2094,9 +2294,15 @@ impl<'a> Keyboard<'a> {
 
     /// Register a modifier combination to be sent in hid report.
     fn register_modifiers(&mut self, modifiers: ModifierCombination) {
-        self.held_modifiers |= modifiers;
+        self.held_modifiers = ModifierCombination::from_bits(
+            self.modifier_counts.update(modifiers.into_bits(), true),
+        );
 
-        crate::panda_ui::MODS.store(self.held_modifiers.into_bits(),core::sync::atomic::Ordering::Relaxed);
+        crate::panda_lighting::wake();
+        crate::panda_ui::MODS.store(
+            self.held_modifiers.into_bits(),
+            core::sync::atomic::Ordering::Relaxed,
+        );
         publish_event(ModifierEvent {
             modifier: self.held_modifiers,
         });
@@ -2107,9 +2313,15 @@ impl<'a> Keyboard<'a> {
 
     /// Unregister a modifier combination from hid report.
     fn unregister_modifiers(&mut self, modifiers: ModifierCombination) {
-        self.held_modifiers &= !modifiers;
+        self.held_modifiers = ModifierCombination::from_bits(
+            self.modifier_counts.update(modifiers.into_bits(), false),
+        );
 
-        crate::panda_ui::MODS.store(self.held_modifiers.into_bits(),core::sync::atomic::Ordering::Relaxed);
+        crate::panda_lighting::wake();
+        crate::panda_ui::MODS.store(
+            self.held_modifiers.into_bits(),
+            core::sync::atomic::Ordering::Relaxed,
+        );
         publish_event(ModifierEvent {
             modifier: self.held_modifiers,
         });
@@ -2202,7 +2414,8 @@ mod test {
         // Box::leak is acceptable in tests: nextest runs each #[test] in its own process,
         // so the leaked memory is reclaimed when the process exits.
         let behavior_config: &'static mut BehaviorConfig = Box::leak(Box::new(config));
-        let per_key_config: &'static PositionalConfig<5, 14> = Box::leak(Box::new(PositionalConfig::default()));
+        let per_key_config: &'static PositionalConfig<5, 14> =
+            Box::leak(Box::new(PositionalConfig::default()));
         let data = Box::leak(Box::new(crate::keymap::KeymapData::new(get_keymap())));
         let keymap = block_on(KeyMap::new(data, behavior_config, per_key_config));
         let keymap_ref = Box::leak(Box::new(keymap));
@@ -2249,7 +2462,9 @@ mod test {
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::Grave); // A key's HID code is 0x04
 
             // Release A key
-            keyboard.process_inner(KeyboardEvent::key(0, 0, false)).await;
+            keyboard
+                .process_inner(KeyboardEvent::key(0, 0, false))
+                .await;
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::No);
         };
         block_on(main);
@@ -2288,13 +2503,17 @@ mod test {
                     && keyboard.held_keycodes.contains(&HidKeyCode::Tab)
             );
 
-            keyboard.process_inner(KeyboardEvent::key(1, 0, false)).await;
+            keyboard
+                .process_inner(KeyboardEvent::key(1, 0, false))
+                .await;
             assert!(
                 keyboard.held_keycodes.contains(&HidKeyCode::Grave)
                     && !keyboard.held_keycodes.contains(&HidKeyCode::Tab)
             );
 
-            keyboard.process_inner(KeyboardEvent::key(0, 0, false)).await;
+            keyboard
+                .process_inner(KeyboardEvent::key(0, 0, false))
+                .await;
             assert!(!keyboard.held_keycodes.contains(&HidKeyCode::Grave));
             assert!(keyboard.held_keycodes.iter().all(|&k| k == HidKeyCode::No));
         };
@@ -2321,7 +2540,9 @@ mod test {
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::Escape); // A key's HID code is 0x04
 
             // Release A key
-            keyboard.process_inner(KeyboardEvent::key(2, 0, false)).await;
+            keyboard
+                .process_inner(KeyboardEvent::key(2, 0, false))
+                .await;
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::No);
 
             // after another key is pressed, that key is repeated
@@ -2329,7 +2550,9 @@ mod test {
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::Escape); // A key's HID code is 0x04
 
             // releasing the repeat key
-            keyboard.process_inner(KeyboardEvent::key(0, 0, false)).await;
+            keyboard
+                .process_inner(KeyboardEvent::key(0, 0, false))
+                .await;
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::No); // A key's HID code is 0x04
 
             // Press S key
@@ -2370,21 +2593,29 @@ mod test {
             // Press down F
             // first press ever of the Again issues KeyCode:No
             keyboard.process_inner(KeyboardEvent::key(0, 0, true)).await;
-            keyboard.send_keyboard_report_with_resolved_modifiers(true).await;
+            keyboard
+                .send_keyboard_report_with_resolved_modifiers(true)
+                .await;
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::No);
             // Release F
-            keyboard.process_inner(KeyboardEvent::key(0, 0, false)).await;
+            keyboard
+                .process_inner(KeyboardEvent::key(0, 0, false))
+                .await;
 
             // Press A key
             keyboard.process_inner(KeyboardEvent::key(2, 1, true)).await;
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::A);
 
             // Release A key
-            keyboard.process_inner(KeyboardEvent::key(2, 1, false)).await;
+            keyboard
+                .process_inner(KeyboardEvent::key(2, 1, false))
+                .await;
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::No);
 
             // Release F
-            keyboard.process_inner(KeyboardEvent::key(0, 0, false)).await;
+            keyboard
+                .process_inner(KeyboardEvent::key(0, 0, false))
+                .await;
 
             // Here release event should make again into hold
 
@@ -2399,7 +2630,9 @@ mod test {
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::A);
 
             // releasing the repeat key
-            keyboard.process_inner(KeyboardEvent::key(0, 0, false)).await;
+            keyboard
+                .process_inner(KeyboardEvent::key(0, 0, false))
+                .await;
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::No);
 
             // Press S key
@@ -2426,7 +2659,9 @@ mod test {
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::Q); // Q key's HID code is 0x14
 
             // Release Transparent key
-            keyboard.process_inner(KeyboardEvent::key(1, 1, false)).await;
+            keyboard
+                .process_inner(KeyboardEvent::key(1, 1, false))
+                .await;
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::No);
         };
         block_on(main);
@@ -2442,7 +2677,9 @@ mod test {
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::No);
 
             // Release No key
-            keyboard.process_inner(KeyboardEvent::key(4, 3, false)).await;
+            keyboard
+                .process_inner(KeyboardEvent::key(4, 3, false))
+                .await;
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::No);
         };
         block_on(main);
@@ -2475,7 +2712,9 @@ mod test {
             let fork2 = Fork {
                 trigger: KeyAction::Single(Action::Key(KeyCode::Hid(HidKeyCode::Comma))),
                 negative_output: KeyAction::Single(Action::Key(KeyCode::Hid(HidKeyCode::Comma))),
-                positive_output: KeyAction::Single(Action::Key(KeyCode::Hid(HidKeyCode::Semicolon))),
+                positive_output: KeyAction::Single(Action::Key(KeyCode::Hid(
+                    HidKeyCode::Semicolon,
+                ))),
                 match_any: StateBits {
                     modifiers: ModifierCombination::default()
                         .with_left_shift(true)
@@ -2495,7 +2734,9 @@ mod test {
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::Dot);
 
             // Release Dot key
-            keyboard.process_inner(KeyboardEvent::key(3, 9, false)).await;
+            keyboard
+                .process_inner(KeyboardEvent::key(3, 9, false))
+                .await;
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::No);
 
             // Press LShift key
@@ -2510,7 +2751,9 @@ mod test {
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::Semicolon);
 
             //Release Dot key
-            keyboard.process_inner(KeyboardEvent::key(3, 9, false)).await;
+            keyboard
+                .process_inner(KeyboardEvent::key(3, 9, false))
+                .await;
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::No);
             assert_eq!(
                 keyboard.resolve_modifiers(false),
@@ -2518,16 +2761,23 @@ mod test {
             );
 
             // Release LShift key
-            keyboard.process_inner(KeyboardEvent::key(3, 0, false)).await;
+            keyboard
+                .process_inner(KeyboardEvent::key(3, 0, false))
+                .await;
             assert_eq!(keyboard.held_modifiers, ModifierCombination::new());
-            assert_eq!(keyboard.resolve_modifiers(false), ModifierCombination::new());
+            assert_eq!(
+                keyboard.resolve_modifiers(false),
+                ModifierCombination::new()
+            );
 
             // Press Comma key, by itself it should emit ','
             keyboard.process_inner(KeyboardEvent::key(3, 8, true)).await;
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::Comma);
 
             // Release Dot key
-            keyboard.process_inner(KeyboardEvent::key(3, 8, false)).await;
+            keyboard
+                .process_inner(KeyboardEvent::key(3, 8, false))
+                .await;
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::No);
 
             // Press LShift key
@@ -2539,7 +2789,9 @@ mod test {
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::Semicolon);
 
             // Release Comma key, shift is still held
-            keyboard.process_inner(KeyboardEvent::key(3, 8, false)).await;
+            keyboard
+                .process_inner(KeyboardEvent::key(3, 8, false))
+                .await;
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::No);
             assert_eq!(
                 keyboard.resolve_modifiers(false),
@@ -2547,9 +2799,14 @@ mod test {
             );
 
             // Release LShift key
-            keyboard.process_inner(KeyboardEvent::key(3, 0, false)).await;
+            keyboard
+                .process_inner(KeyboardEvent::key(3, 0, false))
+                .await;
             assert_eq!(keyboard.held_modifiers, ModifierCombination::new());
-            assert_eq!(keyboard.resolve_modifiers(false), ModifierCombination::new());
+            assert_eq!(
+                keyboard.resolve_modifiers(false),
+                ModifierCombination::new()
+            );
         };
 
         block_on(main);
@@ -2560,7 +2817,9 @@ mod test {
             //{ trigger = "Z", negative_output = "MouseBtn5", positive_output = "C", match_any = "LCtrl|RCtrl|LShift|RShift", kept_modifiers="LShift|RShift" },
             let fork1 = Fork {
                 trigger: KeyAction::Single(Action::Key(KeyCode::Hid(HidKeyCode::Z))),
-                negative_output: KeyAction::Single(Action::Key(KeyCode::Hid(HidKeyCode::MouseBtn5))),
+                negative_output: KeyAction::Single(Action::Key(KeyCode::Hid(
+                    HidKeyCode::MouseBtn5,
+                ))),
                 positive_output: KeyAction::Single(Action::Key(KeyCode::Hid(HidKeyCode::C))),
                 match_any: StateBits {
                     modifiers: ModifierCombination::default()
@@ -2608,7 +2867,9 @@ mod test {
             assert_eq!(keyboard.mouse.report.buttons, 1u8 << 4); // MouseBtn5
 
             // Release Z key
-            keyboard.process_inner(KeyboardEvent::key(3, 1, false)).await;
+            keyboard
+                .process_inner(KeyboardEvent::key(3, 1, false))
+                .await;
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::No);
             assert_eq!(keyboard.mouse.report.buttons, 0);
 
@@ -2618,7 +2879,9 @@ mod test {
             keyboard.process_inner(KeyboardEvent::key(3, 0, true)).await;
             assert_eq!(
                 keyboard.resolve_modifiers(true),
-                ModifierCombination::new().with_left_ctrl(true).with_left_shift(true)
+                ModifierCombination::new()
+                    .with_left_ctrl(true)
+                    .with_left_shift(true)
             );
 
             // Press 'Z' key, with Ctrl it should emit 'C', with suppressed ctrl, but kept shift
@@ -2631,32 +2894,48 @@ mod test {
             assert_eq!(keyboard.mouse.report.buttons, 0);
 
             // Release 'Z' key, suppression of ctrl is removed
-            keyboard.process_inner(KeyboardEvent::key(3, 1, false)).await;
+            keyboard
+                .process_inner(KeyboardEvent::key(3, 1, false))
+                .await;
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::No);
             assert_eq!(
                 keyboard.resolve_modifiers(false),
-                ModifierCombination::new().with_left_ctrl(true).with_left_shift(true)
+                ModifierCombination::new()
+                    .with_left_ctrl(true)
+                    .with_left_shift(true)
             );
 
             // Release LCtrl key
-            keyboard.process_inner(KeyboardEvent::key(4, 0, false)).await;
+            keyboard
+                .process_inner(KeyboardEvent::key(4, 0, false))
+                .await;
             assert_eq!(
                 keyboard.resolve_modifiers(false),
                 ModifierCombination::new().with_left_shift(true)
             );
 
             // Release LShift key
-            keyboard.process_inner(KeyboardEvent::key(3, 0, false)).await;
-            assert_eq!(keyboard.resolve_modifiers(false), ModifierCombination::new());
+            keyboard
+                .process_inner(KeyboardEvent::key(3, 0, false))
+                .await;
+            assert_eq!(
+                keyboard.resolve_modifiers(false),
+                ModifierCombination::new()
+            );
 
             // Press 'A' key, by itself it should emit 'S'
             keyboard.process_inner(KeyboardEvent::key(2, 1, true)).await;
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::S);
 
             // Release 'A' key
-            keyboard.process_inner(KeyboardEvent::key(2, 1, false)).await;
+            keyboard
+                .process_inner(KeyboardEvent::key(2, 1, false))
+                .await;
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::No);
-            assert_eq!(keyboard.resolve_modifiers(false), ModifierCombination::new());
+            assert_eq!(
+                keyboard.resolve_modifiers(false),
+                ModifierCombination::new()
+            );
             assert_eq!(keyboard.mouse.report.buttons, 0);
 
             // Under embassy-time/mock-driver (the test config), `Timer::after`
@@ -2674,11 +2953,15 @@ mod test {
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::D);
 
             // Release Z (MouseBtn1) key, 'D' is still held
-            keyboard.process_inner(KeyboardEvent::key(3, 1, false)).await;
+            keyboard
+                .process_inner(KeyboardEvent::key(3, 1, false))
+                .await;
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::D);
 
             // Release 'A' key -> releases 'D'
-            keyboard.process_inner(KeyboardEvent::key(2, 1, false)).await;
+            keyboard
+                .process_inner(KeyboardEvent::key(2, 1, false))
+                .await;
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::No);
         };
 

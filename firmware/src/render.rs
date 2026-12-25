@@ -80,6 +80,7 @@ pub struct Model<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SystemModel {
     pub stats: Stats,
+    pub journal: [u32; 2],
     pub version: u16,
     pub right_version: u16,
     pub receiver_version: u16,
@@ -103,6 +104,7 @@ impl Default for SystemModel {
     fn default() -> Self {
         Self {
             stats: Stats::default(),
+            journal: [0; 2],
             version: super::system::VERSION,
             right_version: 0,
             receiver_version: 0,
@@ -506,6 +508,17 @@ impl Frame {
         self.center(title, 15, 1);
         self.rect(2, 24, 28, 1, true);
         match m.page {
+            29 => {
+                for (i, label) in ["WRITES", "ERRORS"].iter().enumerate() {
+                    let y = 38 + i as i16 * 36;
+                    self.center(label, y, 1);
+                    let mut n = heapless::String::<12>::new();
+                    write!(n, "{}", s.journal[i].min(9_999_999)).ok();
+                    self.center(&n, y + 12, 1);
+                }
+                self.center("BACK", 111, 1);
+                return;
+            }
             3 | 12 => {
                 let mut text = heapless::String::<5>::new();
                 if m.page == 3 {

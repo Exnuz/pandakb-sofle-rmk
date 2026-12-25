@@ -185,6 +185,7 @@ pub async fn initialize_nrf_ble_split_peripheral_and_run<
     stack: &'b Stack<'s, C, DefaultPacketPool>,
 ) {
     crate::DIAGNOSTIC_SPLIT.store(false, core::sync::atomic::Ordering::Relaxed);
+    crate::panda_lighting::wake();
     publish_event(CentralConnectedEvent { connected: false });
 
     let mut peripheral = stack.peripheral();
@@ -204,8 +205,10 @@ pub async fn initialize_nrf_ble_split_peripheral_and_run<
         let server = BleSplitPeripheralServer::new_default("rmk").unwrap();
         let mut retry_attempt = 0u8;
         loop {
+            reconnect_offline().await;
             update_status(|c| *c = ConnectionStatus::new());
             crate::DIAGNOSTIC_SPLIT.store(false, core::sync::atomic::Ordering::Relaxed);
+            crate::panda_lighting::wake();
             publish_event(CentralConnectedEvent { connected: false });
             crate::panda_system::TEST.store(false, core::sync::atomic::Ordering::Relaxed);
             crate::panda_stats::right_disconnected();
@@ -215,6 +218,7 @@ pub async fn initialize_nrf_ble_split_peripheral_and_run<
                     retry_attempt = 0;
                     info!("Connected to the central");
                     crate::DIAGNOSTIC_SPLIT.store(true, core::sync::atomic::Ordering::Relaxed);
+                    crate::panda_lighting::wake();
                     publish_event(CentralConnectedEvent { connected: true });
                     let mut peripheral =
                         SplitPeripheral::new(BleSplitPeripheralDriver::new(&server, &conn));
@@ -281,7 +285,7 @@ pub async fn initialize_nrf_ble_split_peripheral_and_run<
 
     join(
         crate::ble::ble_task(runner, &crate::ble::NoopHandler),
-        peri_task,
+        join(peri_task, track_physical_keys()),
     )
     .await;
 }
@@ -318,4 +322,92 @@ async fn split_peripheral_advertise<'a, 'b, C: Controller>(
         Duration::from_secs(if eco { 30 } else { 300 }),
     )
     .await
+}
+
+static RECONNECT: embassy_sync::blocking_mutex::Mutex<
+    crate::RawMutex,
+    core::cell::RefCell<crate::split::panda_sync::ReconnectKeys>,
+> = embassy_sync::blocking_mutex::Mutex::new(core::cell::RefCell::new(
+    crate::split::panda_sync::ReconnectKeys::new(),
+));
+static RECONNECT_REQUEST: embassy_sync::signal::Signal<crate::RawMutex, bool> =
+    embassy_sync::signal::Signal::new();
+static RECONNECT_DONE: embassy_sync::signal::Signal<crate::RawMutex, (u64, Option<u8>, u32)> =
+    embassy_sync::signal::Signal::new();
+pub async fn reconnect_offline() {
+    RECONNECT_DONE.reset();
+    RECONNECT_REQUEST.signal(false);
+    RECONNECT_DONE.wait().await;
+}
+pub async fn reconnect_snapshot() -> (u64, Option<u8>, u32) {
+    RECONNECT_DONE.reset();
+    RECONNECT_REQUEST.signal(true);
+    RECONNECT_DONE.wait().await
+}
+pub async fn track_physical_keys() {
+    use crate::event::{KeyboardEvent, KeyboardEventPos, SubscribableEvent};
+    let mut sub = KeyboardEvent::subscriber();
+    let mut online = false;
+    loop {
+        match embassy_futures::select::select(sub.next_message_pure(), RECONNECT_REQUEST.wait())
+            .await
+        {
+            embassy_futures::select::Either::First(e) => {
+                if let KeyboardEventPos::Key(k) = e.pos {
+                    RECONNECT.lock(|s| {
+                        s.borrow_mut().key(
+                            k.row,
+                            k.col,
+                            e.pressed,
+                            embassy_time::Instant::now().as_millis() as u32,
+                        )
+                    });
+                }
+                if online {
+                    if e.pressed {
+                        ONLINE_REVISION.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    }
+                    // A disconnect must cancel backpressure from the departed reader.
+                    if let embassy_futures::select::Either::First(next) =
+                        embassy_futures::select::select(
+                            RECONNECT_REQUEST.wait(),
+                            RECONNECT_EVENTS.send(e),
+                        )
+                        .await
+                    {
+                        online = next;
+                        complete_reconnect(next);
+                    }
+                }
+            }
+            embassy_futures::select::Either::Second(next) => {
+                online = next;
+                complete_reconnect(next);
+            }
+        }
+    }
+}
+static RECONNECT_EVENTS: embassy_sync::channel::Channel<crate::RawMutex, KeyboardEvent, 32> =
+    embassy_sync::channel::Channel::new();
+fn complete_reconnect(online: bool) {
+    // The same collector owns snapshot and queue cutover: no overlap, gap or duplicate wake tap.
+    RECONNECT_EVENTS.clear();
+    let snapshot = RECONNECT.lock(|s| {
+        let mut state = s.borrow_mut();
+        if online {
+            state.connect(embassy_time::Instant::now().as_millis() as u32)
+        } else {
+            state.offline();
+            (0, None)
+        }
+    });
+    RECONNECT_DONE.signal((snapshot.0, snapshot.1, reconnect_revision()));
+}
+pub async fn reconnect_next_key() -> KeyboardEvent {
+    RECONNECT_EVENTS.receive().await
+}
+
+static ONLINE_REVISION: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub fn reconnect_revision() -> u32 {
+    ONLINE_REVISION.load(core::sync::atomic::Ordering::Relaxed)
 }

@@ -36,6 +36,7 @@ impl WpmProcessor {
     }
 
     fn poll(&mut self) {
+        crate::panda_stats::tick(embassy_time::Instant::now().as_millis() as u32);
         let avg_wpm = self.estimator.sample(crate::panda_wpm::take());
 
         if avg_wpm != self.wpm {

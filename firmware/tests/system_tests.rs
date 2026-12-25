@@ -61,6 +61,18 @@ pub fn verify() {
         }
     }
     LOG.lock().unwrap().clear();
+    cmd(5);
+    assert_eq!(page(), 4);
+    pick(0);
+    cmd(7);
+    assert_eq!(page(), 28);
+    assert_eq!(menu::SELECTION.load(Relaxed), 0);
+    pick(0);
+    assert_eq!(page(), 0);
+    assert!(LOG.lock().unwrap().is_empty());
+    cmd(7);
+    pick(1);
+    assert_eq!(LOG.lock().unwrap().pop().as_deref(), Some("ClearPeer"));
     cmd(16);
     pick(1);
     pick(11);
@@ -76,10 +88,10 @@ pub fn verify() {
     pick(4);
     pick(4);
     pick(2);
-    assert_eq!(sys::debounce_ms(8),12);
+    assert_eq!(sys::debounce_ms(8), 12);
     pick(4);
     pick(0);
-    assert_eq!(sys::debounce_ms(8),8);
+    assert_eq!(sys::debounce_ms(8), 8);
     pick(3);
     assert!(panda_input::WIN_LOCK.load(Relaxed));
     pick(3);
@@ -104,6 +116,10 @@ pub fn verify() {
     pick(2);
     assert_eq!(sys::GEAR.load(Relaxed), 2);
     cmd(28);
+    pick(9);
+    assert_eq!(page(), 29);
+    pick(0);
+    assert_eq!(page(), 5);
     pick(8);
     assert_eq!(page(), 21);
     assert_eq!(menu::SELECTION.load(Relaxed), 0);
@@ -184,7 +200,14 @@ pub fn verify() {
     assert_eq!(sys::menu_line(5, 6), "SAVED");
     panda_persist::RESULT.store(false, Relaxed);
     pick(6);
+    assert_eq!(sys::menu_line(5, 6), "CFG FAIL");
+    panda_persist::STATS_OK.store(false, Relaxed);
+    pick(6);
     assert_eq!(sys::menu_line(5, 6), "FAILED");
+    panda_persist::RESULT.store(true, Relaxed);
+    pick(6);
+    assert_eq!(sys::menu_line(5, 6), "XP FAIL");
+    panda_persist::STATS_OK.store(true, Relaxed);
     panda_persist::RESULT.store(true, Relaxed);
     menu::rotate(false);
     assert_eq!(sys::menu_line(5, 6), "SAVE");
@@ -246,7 +269,7 @@ pub fn verify() {
     assert_eq!(panda_wpm::take(), 6);
     assert_eq!(panda_wpm::take(), 0);
     println!(
-        "PASS RC9.5: paired encoders, menu & pairing guard, 60-key test isolation, RGB profiles, time wrap, Vial IDs and text-only WPM"
+        "PASS RC9.7: paired encoders, menu & pairing guard, 60-key test isolation, RGB profiles, time wrap, Vial IDs and text-only WPM"
     );
 }
 
@@ -281,7 +304,7 @@ fn check_pages() {
     };
     let mut frames = Vec::new();
     sys::PAIR_SLOT.store(3, Relaxed);
-    for page in 0..=27 {
+    for page in 0..=29 {
         m.page = page;
         s.title = sys::menu_title(page);
         s.lines = core::array::from_fn(|i| sys::menu_line(page, i as u8));

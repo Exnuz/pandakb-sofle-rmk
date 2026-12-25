@@ -25,8 +25,11 @@ static DONE: Signal<crate::RawMutex, (u32, bool)> = Signal::new();
 static OVERRIDES: embassy_sync::blocking_mutex::Mutex<crate::RawMutex, Cell<[Rule; COUNT]>> =
     embassy_sync::blocking_mutex::Mutex::new(Cell::new([Rule::decode([0; RULE_BYTES]); COUNT]));
 
+static SAVED_SETTINGS: embassy_sync::blocking_mutex::Mutex<crate::RawMutex, Cell<[u8; 34]>> =
+    embassy_sync::blocking_mutex::Mutex::new(Cell::new([0; 34]));
 enum SaveKind {
     Lighting,
+    Settings,
     Stats,
     Override { index: usize, rule: Rule },
 }
@@ -65,7 +68,7 @@ impl NorFlash for SharedFlash {
         NorFlash::erase(g.as_mut().unwrap(), from, to).await
     }
 }
-fn snapshot(buf: &mut [u8; 4096]) {
+fn snapshot(buf: &mut [u8; 4096], rgb_only: bool) {
     let mut n = 16;
     for data in [&colors::BASE[..], &colors::BLINK[..], &colors::FLAGS[..]] {
         for v in data {
@@ -87,6 +90,9 @@ fn snapshot(buf: &mut [u8; 4096]) {
     }
     let mut state = [0; light::PROFILE_STATE_BYTES];
     light::snapshot_profiles(&mut state);
+    if rgb_only {
+        SAVED_SETTINGS.lock(|saved| record::retain_system_settings(&mut state, &saved.get()));
+    }
     record::seal_lighting_tail(buf, &state);
 }
 fn restore(buf: &[u8; 4096]) {
@@ -130,11 +136,18 @@ pub async fn share(flash: Flash) -> SharedFlash {
             }))
         });
     }
+    // Normalize legacy records to the current marker before partial updates.
+    let mut baseline = [0; light::PROFILE_STATE_BYTES];
+    light::snapshot_profiles(&mut baseline);
+    SAVED_SETTINGS.lock(|saved| saved.set(baseline));
     READY.store(true, Relaxed);
     crate::panda_stats::restore(&mut f).await;
     f
 }
 pub async fn save() -> bool {
+    request(SaveKind::Settings).await
+}
+pub async fn save_rgb() -> bool {
     request(SaveKind::Lighting).await
 }
 pub async fn save_stats() -> bool {
@@ -177,11 +190,8 @@ async fn request(kind: SaveKind) -> bool {
 
 pub(crate) async fn commit(request: SaveRequest) {
     let result = match request.kind {
-        SaveKind::Lighting => {
-            let lighting = write_lighting().await;
-            let stats = autosave_stats().await;
-            lighting && stats
-        }
+        SaveKind::Lighting => write_lighting(true).await,
+        SaveKind::Settings => write_lighting(false).await,
         SaveKind::Stats => autosave_stats().await,
         SaveKind::Override { index, rule } => {
             let mut rules = with_overrides(|table| *table);
@@ -192,12 +202,20 @@ pub(crate) async fn commit(request: SaveRequest) {
     DONE.signal((request.id, result));
 }
 
-async fn write_lighting() -> bool {
+async fn write_lighting(rgb_only: bool) -> bool {
     let mut old = Page([255; 4096]);
     let mut buf = Page([255; 4096]);
-    record::LIGHTING
-        .commit(&mut SharedFlash, BASE, &mut old.0, &mut buf.0, snapshot)
-        .await
+    let saved = record::LIGHTING
+        .commit(&mut SharedFlash, BASE, &mut old.0, &mut buf.0, |page| {
+            snapshot(page, rgb_only)
+        })
+        .await;
+    if saved && !rgb_only {
+        if let Some(tail) = record::lighting_tail(&buf.0) {
+            SAVED_SETTINGS.lock(|baseline| baseline.set(*tail));
+        }
+    }
+    saved
 }
 
 pub(crate) async fn clear_overrides() -> bool {

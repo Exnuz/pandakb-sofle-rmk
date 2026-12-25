@@ -195,7 +195,7 @@ test('strict import rejects foreign maps, malformed layers and flags before muta
 
 
 for (const platform of ['qmk', 'rmk']) {
-  test(`${platform} preview uses only changed block SET/GET plus activation, unchanged costs zero after activation`, async () => {
+  test(`${platform} preview uses only changed block SET/GET plus activation, unchanged reactivates after external mode changes`, async () => {
     const device = new Device(platform), colors = new Colors(new Transport(device), platform);
     await colors.identify();
     const project = newProject(platform);
@@ -204,7 +204,8 @@ for (const platform of ['qmk', 'rmk']) {
     assert.deepEqual(device.requests.map(r => r.slice(0, 2)), [[2, 0xa4]]);
     device.requests.length = 0;
     await colors.preview(project);
-    assert.equal(device.requests.length, 0);
+    assert.deepEqual(device.requests.map(r => r.slice(0, 2)), [[2, 0xa4]]);
+    device.requests.length = 0;
     project.layers[0][0].rgb = [9, 8, 7];
     await colors.preview(project);
     assert.deepEqual(device.requests.map(r => r.slice(0, 5)), [[2, 0xa5, 0, 0, 9], [2, 0xa7, 0, 0, 9], [2, 0xa4, 0, 0, 0]]);

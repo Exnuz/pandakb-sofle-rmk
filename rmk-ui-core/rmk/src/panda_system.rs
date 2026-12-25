@@ -1,6 +1,6 @@
 //! Shared local display preferences and the public menu schema.
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering::Relaxed};
-pub const VERSION: u16 = 0x0905;
+pub const VERSION: u16 = 0x0907;
 pub static DEBOUNCE: AtomicU8 = AtomicU8::new(0);
 pub fn debounce_ms(default: u16) -> u16 {
     match DEBOUNCE.load(Relaxed) {
@@ -66,6 +66,8 @@ pub fn menu_title(page: u8) -> &'static str {
         25 => "ZONE",
         26 => "RGB OFF",
         27 => "DEBOUNCE",
+        28 => "CLR R?",
+        29 => "XP LOG",
         _ => "",
     }
 }
@@ -81,7 +83,7 @@ pub fn lines(page: u8) -> &'static [&'static str] {
         4 => &["CANCEL", "RESET"],
         5 => &[
             "VERSION", "BATTERY", "POWER", "DISPLAY", "TEST", "PROFILE", "SAVE", "STATS", "DFU L",
-            "BACK",
+            "XP LOG", "BACK",
         ],
         8 => &["AUTO", "ECO", "NORMAL", "BACK"],
         9 => &["OLED", "CONTRAST", "SLEEP", "MENU", "ANIM", "PET", "BACK"],
@@ -93,7 +95,7 @@ pub fn lines(page: u8) -> &'static [&'static str] {
         17 => &["LINK", "LIGHT", "OLED", "POWER", "INPUT", "SYSTEM"],
         18 => &["MOUSE", "SCROLL", "ACCEL", "WINLOCK", "DEBOUNCE", "BACK"],
         19 => &["SPEED", "SESSION", "TOTAL", "LEVEL", "CLR XP", "BACK"],
-        20 | 21 => &["CANCEL", "CONFIRM"],
+        20 | 21 | 28 => &["CANCEL", "CONFIRM"],
         22 => &["RIPPLE", "ZONE", "CAPS", "LOW BAT", "SLEEP", "BACK"],
         23 => &["SLOW", "NORMAL", "FAST", "BACK"],
         24 => &["SLOW", "NORMAL", "FAST", "BACK"],
@@ -109,6 +111,8 @@ pub fn menu_line(page: u8, index: u8) -> &'static str {
             1 => "SAVED",
             2 => "FAILED",
             3 => "WAIT",
+            4 => "XP FAIL",
+            5 => "CFG FAIL",
             _ => "SAVE",
         },
         (9, 0) => {

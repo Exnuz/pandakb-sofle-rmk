@@ -684,7 +684,7 @@ fn verify_presentation() {
     // A cache hit must always imply identical pixels, including scrolling and
     // link blink. Exercise the actual renderer, not a separately mocked layout.
     for left in [true, false] {
-        for page in 0..=27 {
+        for page in 0..=29 {
             for animation in 0..3 {
                 for selection in 0..12 {
                     m.page = page;
@@ -722,6 +722,6 @@ fn verify_presentation() {
     assert_eq!(render::graph_scale(&[255; 30], 999), 180);
     assert_eq!(render::graph_scale(&zero, 0), 180);
     println!(
-        "PASS RC9.5 presentation: 8 distinct layers; 27 menu pages with scrolling and cache/pixel equivalence; peak WPM buckets/fixed scale; USB/battery/eco sleep, menu wake, phase stability, right disconnect fade and static RGB/OLED keys"
+        "PASS RC9.7 presentation: 8 distinct layers; 29 menu pages with scrolling and cache/pixel equivalence; peak WPM buckets/fixed scale; USB/battery/eco sleep, menu wake, phase stability, right disconnect fade and static RGB/OLED keys"
     );
 }
