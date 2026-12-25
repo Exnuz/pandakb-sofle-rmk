@@ -37,6 +37,10 @@ python tools/build_firmware.py
 The script requires Rust 1.99.1, checks the application addresses and writes
 3 UF2 files, a source-digest manifest and SHA256SUMS to `build/uf2/`.
 
+`--package-only` requires a successful build stamp with matching source,
+compiler and ELF hashes. It rejects binaries left over from older sources.
+Run `python tools/test_build_provenance.py` to check this safeguard.
+
 | Board | Firmware |
 | --- | --- |
 | Left half | `PandaKB_Sofle_LEFT_UI_RC8_1.uf2` |
