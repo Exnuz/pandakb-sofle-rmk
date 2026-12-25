@@ -23,3 +23,18 @@ path = "router.rs"
 [[test]]
 name = "split"
 path = "split.rs"
+[[test]]
+name = "render95"
+path = "render95.rs"
+
+[[test]]
+name="mouse"
+path="mouse.rs"
+
+[[test]]
+name = "debounce95"
+path = "debounce95.rs"
+
+[[test]]
+name="stats"
+path="stats.rs"

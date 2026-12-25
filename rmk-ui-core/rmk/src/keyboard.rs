@@ -262,6 +262,7 @@ pub struct Keyboard<'a> {
 
     /// Mouse state (report, acceleration, repeat counters, repeat deadlines)
     mouse: MouseState,
+    gui_guard: crate::panda_input::GuiGuard,
 
     /// Internal media report buf
     media_report: MediaKeyboardReport,
@@ -305,6 +306,7 @@ impl<'a> Keyboard<'a> {
             #[cfg(all(feature="panda_usb",feature="_nrf_ble",feature="storage"))]
             overrides: crate::panda_override::State::default(),
             mouse: MouseState::new(),
+            gui_guard: crate::panda_input::GuiGuard::default(),
             media_report: MediaKeyboardReport { usage_id: 0 },
             system_control_report: SystemControlReport { usage_id: 0 },
             last_key_code: HidKeyCode::No,
@@ -386,15 +388,28 @@ impl<'a> Keyboard<'a> {
 
     /// Process key changes at (row, col)
     pub async fn process_inner(&mut self, event: KeyboardEvent) {
+        let activity_time=Instant::now().as_millis()as u32;
+        match event.pos{
+            KeyboardEventPos::Key(position)=>{
+                crate::panda_stats::key(position.row,position.col,event.pressed,activity_time);
+                if event.pressed{crate::panda_lighting::key_pressed(position.row,position.col);}
+            },
+            KeyboardEventPos::RotaryEncoder(position)=>{
+                use crate::input_device::rotary_encoder::Direction;
+                if position.direction!=Direction::None{crate::panda_stats::encoder(position.id,position.direction==Direction::Clockwise,event.pressed,activity_time);}
+            },
+        }
         #[cfg(feature = "host_lock")]
         self.keymap.update_matrix_state(&event);
         if crate::panda_ui::intercept(event).await == 1 {
             // Menu and self-test input must wake the radio as well as the OLED.
             #[cfg(feature = "_ble")]
             report_activity();
+            if self.gui_guard.changed(crate::panda_input::WIN_LOCK.load(core::sync::atomic::Ordering::Relaxed)) {self.send_keyboard_report_with_resolved_modifiers(true).await;}
             return;
         }
         self.process_regular(event).await;
+        if self.gui_guard.changed(crate::panda_input::WIN_LOCK.load(core::sync::atomic::Ordering::Relaxed)) {self.send_keyboard_report_with_resolved_modifiers(true).await;}
     }
     async fn process_regular(&mut self, event: KeyboardEvent) {
         // Check for mode transitions (e.g., entering/exiting passkey entry)
@@ -1725,7 +1740,7 @@ impl<'a> Keyboard<'a> {
 
     async fn process_user(&mut self, id: u8, event: KeyboardEvent) {
         // Preserve the unused legacy EC11 hold command at ID 26.
-        if (9..=31).contains(&id) && id != 26 {
+        if (9..=33).contains(&id) && id != 26 {
             if !event.pressed {
                 crate::panda_ui::command(id).await;
             }
@@ -1943,6 +1958,7 @@ impl<'a> Keyboard<'a> {
                 n += 1;
             }
         }
+        let modifiers=self.gui_guard.filter(modifiers,crate::panda_input::WIN_LOCK.load(core::sync::atomic::Ordering::Relaxed));
         KeyboardReport {
             modifier: modifiers,
             reserved: 0,
@@ -2013,6 +2029,7 @@ impl<'a> Keyboard<'a> {
         if let Some(slot) = slot {
             if matches!(event.pos, crate::event::KeyboardEventPos::Key(_)) {
                 crate::panda_wpm::record(key as u8, self.held_modifiers.into_bits());
+                crate::panda_stats::record(key as u8,self.held_modifiers.into_bits(),Instant::now().as_millis()as u32);
             }
             self.held_keycodes[slot] = key;
             self.registered_keys[slot] = Some(event);

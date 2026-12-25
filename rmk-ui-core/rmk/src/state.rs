@@ -76,7 +76,15 @@ pub(crate) fn update_status(f: impl FnOnce(&mut ConnectionStatus)) {
 }
 
 pub fn set_usb_state(s: UsbState) {
-    update_status(|c| c.usb = s);
+    update_status(|c| {
+        // Only a freshly enumerated data cable should override BLE. Preserve
+        // an explicit wireless selection during suspend/resume and charging.
+        if cfg!(feature = "panda_usb") {
+            c.on_usb_change(s);
+        } else {
+            c.usb = s;
+        }
+    });
 }
 
 pub(crate) fn set_ble_state(s: BleState) {

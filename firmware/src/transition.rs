@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: MIT
+//! Blend only layer colors, starting from the last successful SPI frame.
+type Pixels = [[u8; 3]; 36];
+pub struct LayerBlend {
+    layer: Option<u8>,
+    start: Option<u32>,
+    from: Pixels,
+}
+
+impl LayerBlend {
+    pub const fn new() -> Self {
+        Self {
+            layer: None,
+            start: None,
+            from: [[0; 3]; 36],
+        }
+    }
+
+    pub fn step(&mut self, now: u32, layer: u8, enabled: bool, previous: Option<&Pixels>) -> u8 {
+        if !enabled {
+            self.layer = None;
+            self.start = None;
+            return 100;
+        }
+        if self.layer.replace(layer).is_some_and(|last| last != layer)
+            && let Some(previous) = previous
+        {
+            self.from = *previous;
+            self.start = Some(now);
+        }
+        let elapsed = self.start.map_or(100, |start| now.wrapping_sub(start));
+        if elapsed >= 100 {
+            self.start = None;
+            return 100;
+        }
+        elapsed as u8
+    }
+
+    pub fn apply(&self, frame: &mut Pixels, progress: u8, brightness: u8) {
+        if progress >= 100 {
+            return;
+        }
+        let limit = (u16::from(brightness.min(100)) * 48 / 100) as u8;
+        for (dest, &src) in frame.iter_mut().flatten().zip(self.from.iter().flatten()) {
+            *dest = ((u16::from(*dest) * progress as u16
+                + u16::from(src.min(limit)) * (100 - progress) as u16
+                + 50)
+                / 100) as u8;
+        }
+    }
+}
+
+#[test]
+fn rapid_layer_changes_wrap_and_abort_when_lights_go_off() {
+    let mut t = LayerBlend::new();
+    let mut frame = [[40; 3]; 36];
+    assert_eq!(t.step(0, 0, true, None), 100);
+    assert_eq!(t.step(u32::MAX - 49, 1, true, Some(&[[0; 3]; 36])), 0);
+    let half = t.step(0, 1, true, None);
+    t.apply(&mut frame, half, 100);
+    assert_eq!(frame, [[20; 3]; 36]);
+    assert_eq!(t.step(10, 2, true, Some(&frame)), 0);
+    let mut next = [[10; 3]; 36];
+    t.apply(&mut next, 50, 100);
+    assert_eq!(next, [[15; 3]; 36]);
+    assert_eq!(t.step(15, 2, false, Some(&next)), 100);
+    assert_eq!(t.step(16, 3, true, Some(&next)), 100);
+}
+
+#[test]
+fn eco_cap_applies_even_during_an_active_fade() {
+    let mut t = LayerBlend::new();
+    t.step(0,0,true,None);
+    t.step(1,1,true,Some(&[[48;3];36]));
+    for progress in 0..100 {
+        let mut frame = [[9;3];36];
+        t.apply(&mut frame,progress,20);
+        assert_eq!(frame,[[9;3];36]);
+    }
+}
+
+#[derive(Default)]
+pub struct Greeting {
+    connected: bool,
+    start: Option<u32>,
+}
+impl Greeting {
+    pub fn age(&mut self, now: u32, connected: bool) -> u16 {
+        if connected && !self.connected {
+            self.start = Some(now);
+        }
+        self.connected = connected;
+        if let Some(start) = self.start {
+            let age = now.wrapping_sub(start);
+            if connected && age < 1800 {
+                return age.max(1) as u16;
+            }
+            self.start = None;
+        }
+        0
+    }
+}
+#[test]
+fn greeting_only_on_connect() {
+    let mut g = Greeting::default();
+    assert_eq!(g.age(0, false), 0);
+    assert_eq!(g.age(20, true), 1);
+    assert_eq!(g.age(1820, true), 0);
+    assert_eq!(g.age(2000, true), 0);
+    assert_eq!(g.age(u32::MAX - 30, false), 0);
+    assert_eq!(g.age(u32::MAX - 20, true), 1);
+    assert_eq!(g.age(80, true), 101);
+}
+
+/// Explicit LED sleep choices override only the timeout, never a power ceiling.
+pub fn rgb_brightness(
+    auto: u8,
+    requested: u8,
+    power: u8,
+    eco: bool,
+    mode: u8,
+    idle: u32,
+    menu: bool,
+) -> u8 {
+    if mode == 0 {
+        return auto;
+    }
+    let ceiling = if power == 1 {
+        20
+    } else if eco {
+        50
+    } else {
+        100
+    };
+    if !menu && (mode == 1 && idle >= 20_000 || mode == 2 && idle >= 300_000) {
+        0
+    } else {
+        requested.min(ceiling)
+    }
+}
+#[test]
+fn led_sleep_is_independent_and_preserves_power_limits() {
+    assert_eq!(rgb_brightness(0, 100, 1, true, 3, u32::MAX, false), 20);
+    assert_eq!(rgb_brightness(0, 100, 0, true, 2, 61_000, false), 50);
+    assert_eq!(rgb_brightness(100, 100, 0, false, 2, 300_000, false), 0);
+    assert_eq!(rgb_brightness(100, 100, 0, false, 1, 20_000, false), 0);
+    assert_eq!(rgb_brightness(0, 98, 0, false, 1, 20_000, true), 98);
+    assert_eq!(rgb_brightness(0, 98, 0, false, 0, 20_000, false), 0);
+}

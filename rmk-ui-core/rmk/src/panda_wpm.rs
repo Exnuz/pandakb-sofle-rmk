@@ -23,14 +23,17 @@ impl Estimator {
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 static TEXT_KEYS: AtomicU8 = AtomicU8::new(0);
 pub fn record(usage: u8, mods: u8) {
+    if is_text(usage, mods) {
+        let _ = TEXT_KEYS.try_update(Relaxed, Relaxed, |v| Some(v.saturating_add(1)));
+    }
+}
+pub fn is_text(usage: u8, mods: u8) -> bool {
     // Letters, digits, space, punctuation, keypad operators and digits.
     // Ignore Ctrl/GUI/left Alt shortcuts, but permit Ctrl+AltGr text entry.
     if mods & 0x8c != 0 || (mods & 0x11 != 0 && mods & 0x40 == 0) {
-        return;
+        return false;
     }
-    if matches!(usage,4..=39|44..=56|84..=87|89..=100|103|133..=134) {
-        let _ = TEXT_KEYS.try_update(Relaxed, Relaxed, |v| Some(v.saturating_add(1)));
-    }
+    matches!(usage,4..=39|44..=56|84..=87|89..=100|103|133..=134)
 }
 pub fn take() -> u8 {
     TEXT_KEYS.swap(0, Relaxed)

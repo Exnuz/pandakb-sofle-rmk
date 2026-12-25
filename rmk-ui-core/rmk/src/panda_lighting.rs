@@ -1,6 +1,6 @@
 //! Shared lighting implementation for OLED menu, VialRGB packets and RGB keycodes.
 use crate::panda_ui::{BRIGHT, RGB};
-use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
 use rmk_types::action::LightAction;
 pub static HUE: AtomicU8 = AtomicU8::new(0);
 pub static SAT: AtomicU8 = AtomicU8::new(255);
@@ -8,14 +8,18 @@ pub static SPEED: AtomicU8 = AtomicU8::new(128);
 static LAST_ON: AtomicU8 = AtomicU8::new(3);
 static BEFORE_GUIDE: AtomicU8 = AtomicU8::new(255);
 static BEFORE_GUIDE_ON: AtomicU8 = AtomicU8::new(3);
-pub const MODE_COUNT: u8 = 9;
+pub const MODE_COUNT: u8 = 10;
 pub const SAT_LEVELS: [u8; 10] = [0, 28, 57, 85, 113, 142, 170, 198, 227, 255];
 pub const BRIGHTNESS_LEVELS: [u8; 10] = [0, 11, 22, 33, 44, 56, 67, 78, 89, 100];
 
 pub static PROFILE: AtomicU8 = AtomicU8::new(0);
 pub const PROFILE_COUNT: u8 = 5;
 pub const PROFILE_STATE_BYTES: usize = 34;
-const PROFILE_MARKER: u8 = 0xa8;
+const PROFILE_MARKER: u8 = 0xad;
+pub static ZONE: AtomicU8 = AtomicU8::new(0);
+pub static CAPS_INDICATOR: AtomicBool = AtomicBool::new(false);
+pub static LOW_BATTERY: AtomicBool = AtomicBool::new(false);
+static BATTERY: AtomicU8 = AtomicU8::new(255);
 
 // Six bytes per slot: mode/OFF context, GUIDE context, brightness, H/S/speed.
 // Palette arrays stay shared; switching profiles never copies or saves them.
@@ -61,7 +65,7 @@ fn non_off(value: u8) -> u8 {
 fn capture_profile() -> [u8; 6] {
     let guide = BEFORE_GUIDE.load(Relaxed);
     [
-        RGB.load(Relaxed).min(8) | (non_off(LAST_ON.load(Relaxed)) << 4),
+        RGB.load(Relaxed).min(MODE_COUNT - 1) | (non_off(LAST_ON.load(Relaxed)) << 4),
         (if guide < MODE_COUNT { guide } else { 15 })
             | (non_off(BEFORE_GUIDE_ON.load(Relaxed)) << 4),
         BRIGHT.load(Relaxed).min(100),
@@ -119,30 +123,84 @@ pub fn snapshot_profiles(out: &mut [u8; PROFILE_STATE_BYTES]) {
     for (bytes, slot) in out[..30].chunks_exact_mut(6).zip(&PROFILES) {
         bytes.copy_from_slice(&slot.read());
     }
-    out[30] = PROFILE_MARKER | selected;
+    for (i, flag) in [
+        ZONE.load(Relaxed) & 1 != 0,
+        ZONE.load(Relaxed) & 2 != 0,
+        CAPS_INDICATOR.load(Relaxed),
+        LOW_BATTERY.load(Relaxed),
+        crate::panda_input::ACCEL.load(Relaxed),
+    ]
+    .iter()
+    .enumerate()
+    {
+        out[i * 6 + 2] |= u8::from(*flag) << 7;
+    }
+    // 0xAD..=0xFC holds exactly 5 profiles x 4 RGB timers x 4 debounce choices.
+    // 0xA8..=0xAC remains the original RC8.8 representation.
+    out[30] = PROFILE_MARKER + selected + PROFILE_COUNT * (
+        crate::panda_system::RGB_TIMEOUT.load(Relaxed).min(3) +
+        4 * crate::panda_system::DEBOUNCE.load(Relaxed).min(3));
     use crate::panda_system as system;
     out[31] = system::POWER.load(Relaxed).min(2)
         | (system::TIMEOUT.load(Relaxed).min(3) << 2)
         | (u8::from(system::DISPLAY.load(Relaxed)) << 4)
-        | (system::ANIMATION.load(Relaxed).min(2) << 5);
+        | (system::ANIMATION.load(Relaxed).min(2) << 5)
+        | ((crate::panda_input::SCROLL.load(Relaxed).min(2) >> 1) << 7);
     out[32] = system::CONTRAST.load(Relaxed);
-    out[33] = system::MENU_TIMEOUT.load(Relaxed).min(3);
+    out[33] = system::MENU_TIMEOUT.load(Relaxed).min(3)
+        | (system::GEAR.load(Relaxed).min(4) << 2)
+        | (crate::panda_input::GEAR.load(Relaxed).min(2) << 5)
+        | ((crate::panda_input::SCROLL.load(Relaxed).min(2) & 1) << 7);
 }
 pub fn restore_profiles(bytes: &[u8; PROFILE_STATE_BYTES]) -> bool {
-    if bytes[30] & 0xf8 != PROFILE_MARKER
-        || bytes[30] & 7 >= PROFILE_COUNT
-        || !bytes[..30].chunks_exact(6).all(valid_profile)
-        || bytes[31] & 0x80 != 0
+    let modern = (PROFILE_MARKER..=0xfc).contains(&bytes[30]);
+    let (selected, timers) = if modern {
+        let packed = bytes[30] - PROFILE_MARKER;
+        (packed % PROFILE_COUNT, packed / PROFILE_COUNT)
+    } else if (0xa8..=0xac).contains(&bytes[30]) {
+        (bytes[30] & 7, 0)
+    } else {
+        return false;
+    };
+    let mut clean = *bytes;
+    if modern {
+        for i in 0..5 {
+            clean[i * 6 + 2] &= 127;
+        }
+    }
+    if (modern
+        && ((((bytes[2] >> 7) & 1) | (((bytes[8] >> 7) & 1) << 1)) > 2 || (bytes[33] >> 2) & 7 > 4))
+        || !clean[..30].chunks_exact(6).all(valid_profile)
         || bytes[31] & 3 > 2
         || (bytes[31] >> 5) & 3 > 2
-        || bytes[33] > 3
+        || (!modern && (bytes[31] & 128 != 0 || bytes[33] > 3))
+        || (modern && ((bytes[33] >> 5) & 3 > 2 || ((bytes[31] >> 7) << 1 | bytes[33] >> 7) > 2))
     {
         return false;
     }
-    for (source, slot) in bytes[..30].chunks_exact(6).zip(&PROFILES) {
+    for (source, slot) in clean[..30].chunks_exact(6).zip(&PROFILES) {
         slot.write(source.try_into().unwrap());
     }
-    let selected = bytes[30] & 7;
+    ZONE.store(
+        if modern {
+            ((bytes[2] >> 7) & 1) | (((bytes[8] >> 7) & 1) << 1)
+        } else {
+            0
+        },
+        Relaxed,
+    );
+    CAPS_INDICATOR.store(modern && bytes[14] & 128 != 0, Relaxed);
+    LOW_BATTERY.store(modern && bytes[20] & 128 != 0, Relaxed);
+    crate::panda_input::ACCEL.store(!modern || bytes[26] & 128 != 0, Relaxed);
+    crate::panda_input::GEAR.store(if modern { (bytes[33] >> 5) & 3 } else { 1 }, Relaxed);
+    crate::panda_input::SCROLL.store(
+        if modern {
+            ((bytes[31] >> 7) << 1) | (bytes[33] >> 7)
+        } else {
+            1
+        },
+        Relaxed,
+    );
     install_profile(PROFILES[selected as usize].read());
     PROFILE.store(selected, Relaxed);
     use crate::panda_system as system;
@@ -151,7 +209,10 @@ pub fn restore_profiles(bytes: &[u8; PROFILE_STATE_BYTES]) -> bool {
     system::DISPLAY.store(bytes[31] & 16 != 0, Relaxed);
     system::ANIMATION.store((bytes[31] >> 5) & 3, Relaxed);
     system::CONTRAST.store(bytes[32], Relaxed);
-    system::MENU_TIMEOUT.store(bytes[33], Relaxed);
+    system::MENU_TIMEOUT.store(bytes[33] & 3, Relaxed);
+    system::GEAR.store(if modern { (bytes[33] >> 2) & 7 } else { 0 }, Relaxed);
+    system::RGB_TIMEOUT.store(timers % 4, Relaxed);
+    system::DEBOUNCE.store(timers / 4, Relaxed);
     true
 }
 /// Old PC04 records contain only the active five lighting fields. Preserve them
@@ -168,7 +229,7 @@ pub fn restore_legacy(mode: u8, bright: u8, hue: u8, sat: u8, speed: u8) {
         slot.write(bytes);
     }
     install_profile([
-        mode.min(8) | (3 << 4),
+        mode.min(MODE_COUNT - 1) | (3 << 4),
         0x3f,
         bright.min(100),
         hue,
@@ -184,6 +245,15 @@ pub fn restore_legacy(mode: u8, bright: u8, hue: u8, sat: u8, speed: u8) {
     system::DISPLAY.store(true, Relaxed);
     system::ANIMATION.store(0, Relaxed);
     system::MENU_TIMEOUT.store(0, Relaxed);
+    system::GEAR.store(0, Relaxed);
+    system::RGB_TIMEOUT.store(0, Relaxed);
+    system::DEBOUNCE.store(0, Relaxed);
+    ZONE.store(0, Relaxed);
+    CAPS_INDICATOR.store(false, Relaxed);
+    LOW_BATTERY.store(false, Relaxed);
+    crate::panda_input::GEAR.store(1, Relaxed);
+    crate::panda_input::SCROLL.store(1, Relaxed);
+    crate::panda_input::ACCEL.store(true, Relaxed);
 }
 fn vial_mode(mode: u8) -> u16 {
     match mode {
@@ -412,7 +482,7 @@ pub fn packet(request: &[u8; 32], reply: &mut [u8; 32]) {
             // Vial repeats its reported effect and HSV while moving the brightness
             // slider. Mode 2 is the wire alias for local LAYER/WHITE/PER KEY; retain
             // that richer local mode when the other reported controls are unchanged.
-            let brightness_only = matches!(current, 1 | 3 | 8)
+            let brightness_only = matches!(current, 1 | 3 | 8 | 9)
                 && mode == vial_mode(current)
                 && request[4] == SPEED.load(Relaxed)
                 && request[5] == HUE.load(Relaxed)
@@ -444,7 +514,8 @@ fn hue(h: u8) -> [u8; 3] {
         _ => [255, 0, (255 - rem) as u8],
     }
 }
-pub fn color(mode: u8, bright: u8, layer: u8, tick: u64, index: usize) -> [u8; 3] {
+pub fn raw_color(mode: u8, layer: u8, tick: u64, global_index: usize) -> [u8; 3] {
+    let index = global_index % 36;
     const GROUP: [u8; 36] = [
         255, 255, 255, 255, 255, 255, 255, 4, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 1, 1, 1, 1, 2, 2, 2, 2,
         4, 4, 3, 3, 3, 3, 3, 3, 3, 3,
@@ -480,7 +551,8 @@ pub fn color(mode: u8, bright: u8, layer: u8, tick: u64, index: usize) -> [u8; 3
         3 => [255; 3],
         5 | 6 => hue(HUE.load(Relaxed)),
         7 => hue((tick / speed) as u8),
-        8 => crate::panda_colors::color(layer, index, tick),
+        8 => crate::panda_colors::color(layer, global_index.min(71), tick),
+        9 => ripple(tick, global_index.min(71)),
         _ => [0; 3],
     };
     if matches!(mode, 2 | 5 | 6 | 7) {
@@ -493,5 +565,174 @@ pub fn color(mode: u8, bright: u8, layer: u8, tick: u64, index: usize) -> [u8; 3
     } else {
         255
     };
-    value.map(|v| (v as u32 * bright.min(100) as u32 * 48 * factor / (255 * 100 * 255)) as u8)
+    value.map(|v| (v as u32 * factor / 255) as u8)
+}
+
+/// Apply optional status and zone overlays before the electrical brightness cap.
+pub fn overlays(mut rgb: [u8; 3], index: usize, tick: u64) -> [u8; 3] {
+    let glow = index % 36 < 7;
+    if (ZONE.load(Relaxed) == 1 && glow) || (ZONE.load(Relaxed) == 2 && !glow) {
+        return [0; 3];
+    }
+    if index % 36 == 0
+        && CAPS_INDICATOR.load(Relaxed)
+        && crate::panda_ui::LEDS.load(Relaxed) & 2 != 0
+    {
+        rgb = [255; 3];
+    }
+    let battery = BATTERY.load(Relaxed);
+    if index % 36 == 0 && LOW_BATTERY.load(Relaxed) && battery <= 10 && tick / 500 % 2 == 0 {
+        rgb = [255, 0, 0];
+    }
+    rgb
+}
+pub fn set_battery(value: Option<u8>) {
+    BATTERY.store(value.map(|p| p.min(100)).unwrap_or(255), Relaxed);
+}
+pub fn visual_key(tick: u64) -> (u8, u8, u32, u32) {
+    (
+        ZONE.load(Relaxed),
+        u8::from(CAPS_INDICATOR.load(Relaxed))
+            | (u8::from(LOW_BATTERY.load(Relaxed)) << 1)
+            | ((crate::panda_ui::LEDS.load(Relaxed) & 2) << 1),
+        BATTERY.load(Relaxed) as u32,
+        if LOW_BATTERY.load(Relaxed) && BATTERY.load(Relaxed) <= 10 {
+            (tick / 500 % 2) as u32
+        } else {
+            0
+        },
+    )
+}
+pub fn color(mode: u8, bright: u8, layer: u8, tick: u64, index: usize) -> [u8; 3] {
+    overlays(raw_color(mode, layer, tick, index), index, tick)
+        .map(|v| (v as u32 * bright.min(100) as u32 * 48 / 25500) as u8)
+}
+const KEY_LEDS: [[u8; 6]; 10] = [
+    [11, 12, 21, 22, 31, 32],
+    [10, 13, 20, 23, 30, 33],
+    [9, 14, 19, 24, 29, 34],
+    [8, 15, 18, 25, 28, 35],
+    [7, 16, 17, 26, 27, 255],
+    [47, 48, 57, 58, 67, 68],
+    [46, 49, 56, 59, 66, 69],
+    [45, 50, 55, 60, 65, 70],
+    [44, 51, 54, 61, 64, 71],
+    [43, 52, 53, 62, 63, 255],
+];
+static REACTIVE_IDS: [AtomicU8; 8] = [const { AtomicU8::new(255) }; 8];
+static REACTIVE_TIMES: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+pub static REACTIVE_REVISION: AtomicU32 = AtomicU32::new(0);
+pub fn key_pressed(row: u8, col: u8) {
+    if let Some(&led) = KEY_LEDS.get(row as usize).and_then(|r| r.get(col as usize)) {
+        if led < 72 {
+            let i = REACTIVE_REVISION.fetch_add(1, Relaxed) as usize % 8;
+            REACTIVE_IDS[i].store(255, Relaxed);
+            REACTIVE_TIMES[i].store(embassy_time::Instant::now().as_millis() as u32, Relaxed);
+            REACTIVE_IDS[i].store(led, Relaxed);
+        }
+    }
+}
+pub fn reactive_active(tick: u64) -> bool {
+    (0..8).any(|i| {
+        REACTIVE_IDS[i].load(Relaxed) < 72
+            && (tick as u32).wrapping_sub(REACTIVE_TIMES[i].load(Relaxed)) < 900
+    })
+}
+const POSITIONS: [(i16, i16); 72] = [
+    (3, 6),
+    (3, 6),
+    (3, 6),
+    (3, 6),
+    (3, 6),
+    (3, 6),
+    (3, 6),
+    (0, 12),
+    (0, 9),
+    (0, 6),
+    (0, 3),
+    (0, 0),
+    (3, 0),
+    (3, 3),
+    (3, 6),
+    (3, 9),
+    (3, 12),
+    (6, 12),
+    (6, 9),
+    (6, 6),
+    (6, 3),
+    (6, 0),
+    (9, 0),
+    (9, 3),
+    (9, 6),
+    (9, 9),
+    (9, 12),
+    (12, 12),
+    (12, 9),
+    (12, 6),
+    (12, 3),
+    (12, 0),
+    (15, 0),
+    (15, 3),
+    (15, 6),
+    (15, 9),
+    (30, 6),
+    (30, 6),
+    (30, 6),
+    (30, 6),
+    (30, 6),
+    (30, 6),
+    (30, 6),
+    (36, 12),
+    (36, 9),
+    (36, 6),
+    (36, 3),
+    (36, 0),
+    (33, 0),
+    (33, 3),
+    (33, 6),
+    (33, 9),
+    (33, 12),
+    (30, 12),
+    (30, 9),
+    (30, 6),
+    (30, 3),
+    (30, 0),
+    (27, 0),
+    (27, 3),
+    (27, 6),
+    (27, 9),
+    (27, 12),
+    (24, 12),
+    (24, 9),
+    (24, 6),
+    (24, 3),
+    (24, 0),
+    (21, 0),
+    (21, 3),
+    (21, 6),
+    (21, 9),
+];
+fn position(led: usize) -> (i16, i16) {
+    POSITIONS[led.min(71)]
+}
+fn ripple(tick: u64, index: usize) -> [u8; 3] {
+    let (x, y) = position(index);
+    let mut strength = 0u32;
+    for i in 0..8 {
+        let id = REACTIVE_IDS[i].load(Relaxed);
+        if id >= 72 {
+            continue;
+        }
+        let age = (tick as u32).wrapping_sub(REACTIVE_TIMES[i].load(Relaxed));
+        if age >= 900 {
+            continue;
+        }
+        let (a, b) = position(id as usize);
+        let distance = (x - a).abs() + (y - b).abs();
+        let ring = (distance - age as i16 / 30).abs() as u32;
+        let v = 255u32.saturating_sub(ring * 64) * (900 - age) / 900;
+        strength = strength.max(v);
+    }
+    let sat = SAT.load(Relaxed) as u32;
+    hue(HUE.load(Relaxed)).map(|v| ((255 - (255 - v as u32) * sat / 255) * strength / 255) as u8)
 }

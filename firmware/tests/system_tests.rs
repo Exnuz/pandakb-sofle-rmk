@@ -25,6 +25,22 @@ fn cmd(n: u8) {
 }
 pub fn verify() {
     check_pages();
+    use types::connection::{ConnectionStatus, ConnectionType, UsbState};
+    let mut link = ConnectionStatus::new();
+    link.ble.state = types::ble::BleState::Connected;
+    link.ble.profile = 3;
+    link.preferred = ConnectionType::Ble;
+    link.on_usb_change(UsbState::Enabled);
+    assert_eq!(link.decide_active(), Some(ConnectionType::Ble));
+    link.on_usb_change(UsbState::Configured);
+    assert_eq!(link.decide_active(), Some(ConnectionType::Usb));
+    link.preferred = ConnectionType::Ble;
+    link.on_usb_change(UsbState::Suspended);
+    link.on_usb_change(UsbState::Configured);
+    assert_eq!(link.decide_active(), Some(ConnectionType::Ble));
+    link.on_usb_change(UsbState::Disabled);
+    assert_eq!(link.ble.profile, 3);
+    assert_eq!(link.decide_active(), Some(ConnectionType::Ble));
     menu::PAGE.store(0, Relaxed);
     // Clear any in-flight menu rotation from the legacy harness.
     let _ = turn(0, true, false);
@@ -46,6 +62,71 @@ pub fn verify() {
     }
     LOG.lock().unwrap().clear();
     cmd(16);
+    pick(1);
+    pick(11);
+    pick(4);
+    assert_eq!(page(), 26);
+    pick(2);
+    assert_eq!(sys::RGB_TIMEOUT.load(Relaxed), 2);
+    pick(4);
+    pick(0);
+    pick(0);
+    assert_eq!(menu::RGB.load(Relaxed), 9);
+    cmd(16);
+    pick(4);
+    pick(4);
+    pick(2);
+    assert_eq!(sys::debounce_ms(8),12);
+    pick(4);
+    pick(0);
+    assert_eq!(sys::debounce_ms(8),8);
+    pick(3);
+    assert!(panda_input::WIN_LOCK.load(Relaxed));
+    pick(3);
+    pick(0);
+    pick(2);
+    assert_eq!(panda_input::GEAR.load(Relaxed), 2);
+    pick(0);
+    pick(1);
+    cmd(16);
+    cmd(32);
+    assert_eq!(panda_stats::PAGE.load(Relaxed), 1);
+    cmd(33);
+    assert_eq!(panda_stats::PAGE.load(Relaxed), 0);
+    cmd(16);
+    assert_eq!(page(), 17);
+    pick(2);
+    pick(5);
+    assert_eq!(menu::menu_line(16, 2), "LVL 30");
+    pick(2);
+    assert_eq!(sys::GEAR.load(Relaxed), 0);
+    panda_stats::LEVEL_GEAR.store(2, Relaxed);
+    pick(2);
+    assert_eq!(sys::GEAR.load(Relaxed), 2);
+    cmd(28);
+    pick(8);
+    assert_eq!(page(), 21);
+    assert_eq!(menu::SELECTION.load(Relaxed), 0);
+    pick(0);
+    assert!(LOG.lock().unwrap().is_empty());
+    pick(7);
+    panda_stats::SAVE_STATE.store(3, Relaxed);
+    assert_eq!(menu::menu_line(19, 4), "FAILED");
+    pick(4);
+    assert_eq!(page(), 19);
+    panda_stats::SAVE_STATE.store(0, Relaxed);
+    pick(4);
+    pick(0);
+    assert_eq!(sys::GEAR.load(Relaxed), 2);
+    pick(4);
+    pick(1);
+    assert_eq!(sys::GEAR.load(Relaxed), 0);
+    pick(3);
+    assert_eq!(panda_stats::PAGE.load(Relaxed), 3);
+    cmd(32);
+    assert_eq!(panda_stats::PAGE.load(Relaxed), 0);
+    cmd(16);
+    pick(0);
     pick(6);
     assert_eq!(page(), 4);
     assert_eq!(menu::SELECTION.load(Relaxed), 0);
@@ -145,7 +226,7 @@ pub fn verify() {
     CLOCK.fetch_add(120_000, Relaxed);
     menu::timeout();
     assert_eq!(page(), 0);
-    for n in 9..=31 {
+    for n in 9..=33 {
         let code = 0x7e00 + n;
         assert_eq!(
             keycode_convert::to_via_keycode(keycode_convert::from_via_keycode(code)),
@@ -165,7 +246,7 @@ pub fn verify() {
     assert_eq!(panda_wpm::take(), 6);
     assert_eq!(panda_wpm::take(), 0);
     println!(
-        "PASS RC8.8: paired encoders, menu & pairing guard, 60-key test isolation, RGB profiles, time wrap, Vial IDs and text-only WPM"
+        "PASS RC9.5: paired encoders, menu & pairing guard, 60-key test isolation, RGB profiles, time wrap, Vial IDs and text-only WPM"
     );
 }
 
@@ -200,7 +281,7 @@ fn check_pages() {
     };
     let mut frames = Vec::new();
     sys::PAIR_SLOT.store(3, Relaxed);
-    for page in 0..=15 {
+    for page in 0..=27 {
         m.page = page;
         s.title = sys::menu_title(page);
         s.lines = core::array::from_fn(|i| sys::menu_line(page, i as u8));

@@ -69,12 +69,8 @@ pub fn power_plan(
     } else {
         brightness.min(ceiling)
     };
-    // Small toroidal pixel shifts avoid clipping either mounted panel's borders.
-    let shift = if menu || idle < 30_000 {
-        (0, 0)
-    } else {
-        [(0, 0), (1, 0), (0, 1), (-1, 0), (0, -1)][(now / 60_000 % 5) as usize]
-    };
+    // RC9.5 keeps the approved layout fixed. Dimming/sleep protect idle panels.
+    let shift = (0, 0);
     PowerPlan {
         awake,
         dimmed,
@@ -184,6 +180,12 @@ pub struct History {
     pub samples: [u8; 30],
     last: Option<u64>,
     peak: u8,
+    average_values: [u16; 60],
+    average_valid: [bool; 60],
+    average_next: u8,
+    average_last: Option<u64>,
+    average_sum: u32,
+    average_count: u8,
 }
 impl History {
     pub const fn new() -> Self {
@@ -191,9 +193,16 @@ impl History {
             samples: [0; 30],
             last: None,
             peak: 0,
+            average_values: [0; 60],
+            average_valid: [false; 60],
+            average_next: 0,
+            average_last: None,
+            average_sum: 0,
+            average_count: 0,
         }
     }
     pub fn update(&mut self, now: u64, wpm: u16) {
+        self.update_average(now, wpm);
         let value = wpm.min(255) as u8;
         let Some(last) = self.last else {
             self.last = Some(now);
@@ -224,6 +233,50 @@ impl History {
         out[..29].copy_from_slice(&self.samples[1..]);
         out[29] = self.peak.max(wpm.min(255) as u8);
         out
+    }
+    fn average_push(&mut self, value: Option<u16>) {
+        let index = self.average_next as usize;
+        if self.average_valid[index] {
+            self.average_sum -= self.average_values[index] as u32;
+            self.average_count -= 1;
+        }
+        self.average_valid[index] = value.is_some();
+        if let Some(value) = value {
+            self.average_values[index] = value;
+            self.average_sum += value as u32;
+            self.average_count += 1;
+        }
+        self.average_next = (self.average_next + 1) % 60;
+    }
+    fn update_average(&mut self, now: u64, wpm: u16) {
+        let Some(last) = self.average_last else {
+            self.average_last = Some(now);
+            self.average_push(Some(wpm));
+            return;
+        };
+        let steps = now.saturating_sub(last) / 1000;
+        if steps == 0 {
+            return;
+        }
+        self.average_last = Some(last + steps * 1000);
+        if steps >= 60 {
+            self.average_valid.fill(false);
+            self.average_sum = 0;
+            self.average_count = 0;
+        }
+        for _ in 1..steps.min(60) {
+            self.average_push(None);
+        }
+        self.average_push(Some(wpm));
+    }
+    /// Mean of observed one-second WPM samples over the last minute. Startup
+    /// slots and unknown skipped seconds are excluded; graph peaks are not used.
+    pub fn average(&self) -> u16 {
+        if self.average_count == 0 {
+            0
+        } else {
+            (self.average_sum / self.average_count as u32) as u16
+        }
     }
 }
 pub struct LinkFade {

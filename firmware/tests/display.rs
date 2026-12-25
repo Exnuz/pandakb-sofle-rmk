@@ -307,8 +307,12 @@ fn trace_report() {
     let zero = [0; 30];
     let mut traces = Vec::new();
     let idle = model(&zero);
+    let still = super::render::SystemModel {
+        animation: 2,
+        ..super::render::SystemModel::default()
+    };
     let frames: Vec<_> = (0..121)
-        .map(|step| Frame::draw(true, &idle, 3000 + step * 50).hardware())
+        .map(|step| Frame::draw_with_system(true, &idle, &still, 3000 + step * 50).hardware())
         .collect();
     traces.push(trace("static_left_6s", &frames));
     let mut history = History::new();
@@ -640,7 +644,10 @@ fn verify_presentation() {
     }
     let zero = [0; 30];
     let mut m = model(&zero);
-    let s = SystemModel::default();
+    let s = SystemModel {
+        animation: 2,
+        ..SystemModel::default()
+    };
     let idle = render::frame_key(true, &m, &s, 3000);
     for step in 0..120 {
         assert_eq!(render::frame_key(true, &m, &s, 3000 + step * 50), idle);
@@ -677,7 +684,7 @@ fn verify_presentation() {
     // A cache hit must always imply identical pixels, including scrolling and
     // link blink. Exercise the actual renderer, not a separately mocked layout.
     for left in [true, false] {
-        for page in 0..=15 {
+        for page in 0..=27 {
             for animation in 0..3 {
                 for selection in 0..12 {
                     m.page = page;
@@ -711,10 +718,10 @@ fn verify_presentation() {
         assert_eq!(moved.pixels.iter().map(|b| b.count_ones()).sum::<u32>(), 2);
     }
     let high = [240; 30];
-    assert_eq!(render::graph_scale(&high, 240), 240);
-    assert_eq!(render::graph_scale(&[255; 30], 999), 300);
-    assert_eq!(render::graph_scale(&zero, 0), 60);
+    assert_eq!(render::graph_scale(&high, 240), 180);
+    assert_eq!(render::graph_scale(&[255; 30], 999), 180);
+    assert_eq!(render::graph_scale(&zero, 0), 180);
     println!(
-        "PASS RC8.8 presentation: 8 distinct layers; all 15 menu pages with scrolling and cache/pixel equivalence; peak WPM buckets/autoscale; USB/battery/eco sleep, menu wake, phase stability, right disconnect fade and static RGB/OLED keys"
+        "PASS RC9.5 presentation: 8 distinct layers; 27 menu pages with scrolling and cache/pixel equivalence; peak WPM buckets/fixed scale; USB/battery/eco sleep, menu wake, phase stability, right disconnect fade and static RGB/OLED keys"
     );
 }

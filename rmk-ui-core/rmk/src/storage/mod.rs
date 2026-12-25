@@ -661,9 +661,10 @@ impl<F: AsyncNorFlash, const ROW: usize, const COL: usize, const NUM_LAYER: usiz
         loop {
             let info: FlashOperationMessage = {
                 #[cfg(all(feature="panda_usb",feature="_nrf_ble"))]
-                {match embassy_futures::select::select(FLASH_CHANNEL.receive(),crate::panda_persist::SAVE.wait()).await{
-                    embassy_futures::select::Either::First(v)=>v,
-                    embassy_futures::select::Either::Second(request)=>{crate::panda_persist::commit(request).await;continue;}
+                {match embassy_futures::select::select3(FLASH_CHANNEL.receive(),crate::panda_persist::SAVE.wait(),crate::panda_stats::CHECKPOINT.wait()).await{
+                    embassy_futures::select::Either3::First(v)=>v,
+                    embassy_futures::select::Either3::Second(request)=>{crate::panda_persist::commit(request).await;continue;}
+                    embassy_futures::select::Either3::Third(_)=>{crate::panda_persist::autosave_stats().await;continue;}
                 }}
                 #[cfg(not(all(feature="panda_usb",feature="_nrf_ble")))]
                 {FLASH_CHANNEL.receive().await}

@@ -74,7 +74,7 @@ impl<const ROW: usize, const COL: usize> DebouncerTrait<ROW, COL> for DefaultDeb
                 // Calculate elapsed time, then check the debouncing state
                 let elapsed = now.get().wrapping_sub(start_time.get());
 
-                if elapsed >= DEBOUNCE_THRESHOLD {
+                if elapsed >= crate::panda_system::debounce_ms(DEBOUNCE_THRESHOLD) {
                     *counter = DebounceCounter::Idle;
                     DebounceState::Debounced
                 } else {

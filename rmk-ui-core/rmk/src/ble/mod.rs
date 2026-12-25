@@ -137,9 +137,11 @@ where
     async fn run(&mut self) -> ! {
         // Load the preferred connection from storage
         let preferred = crate::state::load_preferred_connection().await;
-        crate::state::set_preferred_connection(preferred);
-        #[cfg(feature="diagnostic_receiver_default")]
-        crate::state::set_preferred_connection(crate::types::connection::ConnectionType::Ble);
+        crate::state::update_status(|c| {
+            if !cfg!(feature = "panda_usb") || !matches!(c.usb, crate::types::connection::UsbState::Configured | crate::types::connection::UsbState::Suspended) {
+                c.preferred = preferred;
+            }
+        });
         let controller = self.controller.take().expect("BleTransport::run called twice");
         // Exactly one link — the host.
         let mut resources: HostResources<DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX> = HostResources::new();
@@ -174,9 +176,11 @@ impl<
     async fn run(&mut self) -> ! {
         // Load the preferred connection from storage
         let preferred = crate::state::load_preferred_connection().await;
-        crate::state::set_preferred_connection(preferred);
-        #[cfg(feature="diagnostic_receiver_default")]
-        crate::state::set_preferred_connection(crate::types::connection::ConnectionType::Ble);
+        crate::state::update_status(|c| {
+            if !cfg!(feature = "panda_usb") || !matches!(c.usb, crate::types::connection::UsbState::Configured | crate::types::connection::UsbState::Suspended) {
+                c.preferred = preferred;
+            }
+        });
         let controller = self.controller.take().expect("BleTransport::run called twice");
 
         let mut resources: HostResources<DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX> = HostResources::new();

@@ -129,13 +129,49 @@ pub mod state {
 }
 #[path = "../../rmk-ui-core/rmk/src/panda_ui.rs"]
 mod menu;
+#[path = "../src/transition.rs"]
+mod transition;
 use menu as panda_ui;
+mod boot {
+    pub fn jump_to_bootloader() {
+        crate::LOG.lock().unwrap().push("DFU".into());
+    }
+}
+mod panda_stats {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    pub static PAGE: AtomicU8 = AtomicU8::new(0);
+    pub static SAVE_STATE: AtomicU8 = AtomicU8::new(0);
+    pub static LEVEL_GEAR: AtomicU8 = AtomicU8::new(0);
+    pub struct Snapshot {
+        pub page: u8,
+    }
+    pub fn unlocked() -> u8 {
+        LEVEL_GEAR.load(Relaxed)
+    }
+    pub fn change_page(next: bool) {
+        PAGE.store((PAGE.load(Relaxed) + if next { 1 } else { 3 }) % 4, Relaxed);
+    }
+    pub fn snapshot(_: u32) -> Snapshot {
+        Snapshot {
+            page: PAGE.load(Relaxed),
+        }
+    }
+    pub fn reset() {
+        LEVEL_GEAR.store(0, Relaxed);
+    }
+}
+#[path = "../../rmk-ui-core/rmk/src/panda_input.rs"]
+mod panda_input;
 #[path = "../../rmk-ui-core/rmk/src/panda_system.rs"]
 mod panda_system;
 use panda_system as system;
 mod panda_persist {
     pub static RESULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    pub async fn save_stats() -> bool {
+        RESULT.load(super::Relaxed)
+    }
     pub async fn save() -> bool {
+        assert_eq!(super::panda_system::menu_line(5, 6), "WAIT");
         RESULT.load(super::Relaxed)
     }
 }
@@ -228,9 +264,10 @@ fn main() {
     block_on(menu::command(16));
     assert_eq!(
         menu::PAGE.load(Relaxed),
-        1,
+        17,
         "Assignable Menu opens immediately on command"
     );
+    block_on(menu::command(19)); // LINK
     let rotate = event::KeyboardEvent {
         pressed: true,
         pos: event::KeyboardEventPos::RotaryEncoder(event::RotaryEncoderPos {
@@ -269,7 +306,7 @@ fn main() {
     block_on(menu::command(20));
     assert_eq!(menu::PAGE.load(Relaxed), 2);
     block_on(menu::command(20));
-    assert_eq!(menu::PAGE.load(Relaxed), 1);
+    assert_eq!(menu::PAGE.load(Relaxed), 17);
     block_on(menu::command(20));
     assert_eq!(menu::PAGE.load(Relaxed), 0);
     // A click started before opening the menu must still release normally.
@@ -283,6 +320,7 @@ fn main() {
     assert_eq!(menu::PAGE.load(Relaxed), 0);
     assert_eq!(block_on(menu::intercept(key(9, 5, false))), 1);
     block_on(menu::command(16));
+    block_on(menu::command(19)); // LINK
     menu::SELECTION.store(4, Relaxed);
     block_on(menu::command(19));
     assert_eq!(

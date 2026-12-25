@@ -90,7 +90,7 @@ pub(crate) fn to_via_keycode(key_action: KeyAction) -> u16 {
                     0
                 }
             },
-            Action::User(id) => (id as u16 & 0x1F) | 0x7E00,
+            Action::User(id @ 0..=33) => (id as u16) | 0x7E00,
             Action::Light(action) => crate::panda_lighting::to_keycode(action).unwrap_or(0),
             _ => {
                 warn!("Action: {:?} in vial is not supported yet", a);
@@ -283,9 +283,9 @@ pub(crate) fn from_via_keycode(via_keycode: u16) -> KeyAction {
             );
             KeyAction::No
         }
-        0x7E00..=0x7E1F => {
+        0x7E00..=0x7E21 => {
             // QK_KB_N, aka UserN
-            KeyAction::Single(Action::User(via_keycode as u8 & 0x1F))
+            KeyAction::Single(Action::User(via_keycode as u8))
         }
         _ => {
             warn!("Via keycode {:#X} is not processed", via_keycode);

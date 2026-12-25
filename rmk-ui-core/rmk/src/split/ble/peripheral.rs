@@ -208,6 +208,7 @@ pub async fn initialize_nrf_ble_split_peripheral_and_run<
             crate::DIAGNOSTIC_SPLIT.store(false, core::sync::atomic::Ordering::Relaxed);
             publish_event(CentralConnectedEvent { connected: false });
             crate::panda_system::TEST.store(false, core::sync::atomic::Ordering::Relaxed);
+            crate::panda_stats::right_disconnected();
             publish_event(SleepStateEvent::new(false));
             match split_peripheral_advertise(id, central_addr, &mut peripheral, &server).await {
                 Ok(conn) => {

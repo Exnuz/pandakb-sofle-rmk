@@ -148,7 +148,7 @@ where
         }
         debug!("Loaded {} bond info", self.bonded_devices.len());
 
-        let profile = if let Some(profile) = read_active_ble_profile().await {
+        let profile = if let Some(profile) = read_active_ble_profile().await.filter(|p| (*p as usize) < SLOTS) {
             debug!("Loaded active profile: {}", profile);
             profile
         } else {
@@ -156,10 +156,6 @@ where
             if cfg!(feature="diagnostic_receiver_default") && SLOTS>1 {DONGLE_PROFILE} else {0}
         };
         set_ble_profile(profile);
-        // Keep the proven TEST6 boot policy when migrating saved host profiles.
-        // Menu selections change the active connection for the current session.
-        #[cfg(feature="diagnostic_receiver_default")]
-        if SLOTS>1 { set_ble_profile(DONGLE_PROFILE); }
     }
 
     /// Cached bond info for the currently active profile, cloned to free the

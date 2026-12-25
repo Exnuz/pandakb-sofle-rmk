@@ -62,7 +62,7 @@ def binary_snapshot(root, manifest, approved):
     validate_artifacts(manifest, files)
     for name in ['LICENSE', 'LICENSE-SCOPE.md', 'BINARY-LICENSE.txt', 'THIRD_PARTY_NOTICES.md',
                  'ACKNOWLEDGEMENTS.md', 'docs/COMPONENT-PROVENANCE.md', 'docs/MIGRATION.md',
-                 'docs/LOCAL_RC8_8_RU.md',
+                 'docs/LOCAL_RC8_8_RU.md', 'docs/RC9_5.md', 'docs/RC9_5_RU.md', 'docs/RC9_5_AUDIT.md',
                  'docs/SOFTWARE_AUDIT_RC8_4.md', 'docs/RECOVERY_EN.md', 'docs/RECOVERY_RU.md',
                  'docs/HARDWARE.md', 'docs/LICENSING.md']:
         files[name] = approved[name]

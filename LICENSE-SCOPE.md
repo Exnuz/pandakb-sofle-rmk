@@ -1,4 +1,4 @@
-# License scope for UI RC8.4
+# License scope for UI RC9.5
 
 Original PandaKB application code, display adapter, renderer, project-created
 font, generated Panda Face artwork and project tools are offered under MIT by

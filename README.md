@@ -1,26 +1,18 @@
-# PandaKB Sofle RMK
+# Sofle RGB · RMK for nRF52840
 
-Local development on `work/local-rc8.5` is documented in
-[local work](docs/LOCAL_RC8_5.md) and the [home test checklist](docs/LOCAL_TEST_CHECKLIST_RU.md).
-These changes are not published. The RC8.4 links below describe the released baseline.
+[Download RC9.5](https://github.com/Exnuz/pandakb-sofle-rmk/releases/tag/ui-rc9.5) · [English guide](docs/RC9_5.md) · [Русская инструкция](docs/RC9_5_RU.md) · [Audit](docs/RC9_5_AUDIT.md) · [Credits](ACKNOWLEDGEMENTS.md)
 
-See [acknowledgements and source lineage](ACKNOWLEDGEMENTS.md) for upstream
-authors, references and component credits.
+**Hardware testing pending.** Check the [board profile](docs/HARDWARE.md)
+before flashing. Download the firmware ZIP and extract the UF2 for each role.
+The source ZIP is for building. Do not mix nRF52840 and RP2040 files.
 
-The [software audit](docs/SOFTWARE_AUDIT_RC8_3.md) records independent findings
-against the local RC8.3 candidate and proposed corrections.
-
-UI RC8.4 is the software-audit candidate for the nRF52840 profile below.
-[Download the separate candidate packages](https://github.com/Exnuz/pandakb-sofle-rmk/releases/tag/ui-rc8.4)
-and select the controller/role described in the tables below.
-It includes receiver recovery, consistent lighting controls, and a separate
-color editor with verified writes. Hardware acceptance remains pending.
-See [audit results](docs/SOFTWARE_AUDIT_RC8_4.md), [credits](ACKNOWLEDGEMENTS.md)
-and [component provenance](docs/COMPONENT-PROVENANCE.md).
+RC9.5 adds an animated companion with independent paws, four statistics pages,
+local typing progress, unlockable accessories, reactive lighting and mouse controls.
+The existing keyboard layout stays editable in Vial.
 
 The original nRF application uses MIT; Nordic libraries retain separate terms.
 RP2040/Vial-QMK remains a [separate GPL package](rp2040/README.md).
-The independent [PandaKB Colors editor](tools/colors/README.md) keeps MIT code
+The independent [Keyboard Colors editor](tools/colors/README.md) keeps MIT code
 and separately attributed GPL board data. Historical releases retain their terms.
 See [license scope](LICENSE-SCOPE.md) and [licensing evidence](docs/LICENSING.md).
 
@@ -28,9 +20,9 @@ Experimental RMK firmware for the PandaKB Sofle with nice!nano v2–compatible n
 
 ## OLED displays
 
-![Left status display, right typing-speed display and the connection menu](docs/panda-face-preview.png)
+![Left status display, right typing-speed display and the settings menu](docs/rc95-preview.png)
 
-*Firmware-rendered preview of the left display, right display and connection menu.*
+*Firmware-rendered preview of the left display, right display and settings menu.*
 
 ## Features
 
@@ -45,7 +37,7 @@ Experimental RMK firmware for the PandaKB Sofle with nice!nano v2–compatible n
 
 ## Build and flash
 
-Install Rust with the `thumbv7em-none-eabihf` target, a host C compiler, Clang with libclang, `arm-none-eabi-objcopy` and Python 3.11+. RC8 was built with Rust 1.99.1.
+Install Rust with the `thumbv7em-none-eabihf` target, a host C compiler, Clang with libclang, `arm-none-eabi-objcopy` and Python 3.11+. RC9.5 was built with Rust 1.99.1.
 
 ```sh
 rustup target add thumbv7em-none-eabihf
@@ -66,20 +58,20 @@ Run `python tools/test_build_provenance.py` to check this safeguard.
 
 | Board | Firmware |
 | --- | --- |
-| Left half | `PandaKB_Sofle_LEFT_UI_RC8_4.uf2` |
-| Right half | `PandaKB_Sofle_RIGHT_UI_RC8_4.uf2` |
-| USB receiver | `PandaKB_Sofle_RECEIVER_UI_RC8_4.uf2` |
+| Left half | `PandaKB_Sofle_LEFT_UI_RC9_5.uf2` |
+| Right half | `PandaKB_Sofle_RIGHT_UI_RC9_5.uf2` |
+| USB receiver | `PandaKB_Sofle_RECEIVER_UI_RC9_5.uf2` |
 
 1. Back up your layout in Vial using **File → Save current layout**.
 2. Connect each board individually and double-press Reset to open the `NICENANO` drive.
 3. Copy the matching UF2 to the drive and reopen Vial after the keyboard restarts.
 
-For RC8.4, update all roles that you use together. Export your Vial layout and
+For RC9.5, update all roles that you use together. Export your Vial layout and
 color JSON before updating. See the [migration table](docs/MIGRATION.md).
 RC8.1 is the minimum color-capabilities protocol version, not the current
 recommended firmware. Existing RC8 storage identifiers and geometry are retained;
 upgrade persistence still requires the hardware checks in the recovery guide.
-`release/verification.json` describes historical RC8 tests, not RC8.4 acceptance.
+`release/verification.json` describes historical RC8 tests, not RC9.5 acceptance.
 
 ## Tools and verification
 

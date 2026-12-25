@@ -1,4 +1,4 @@
-"""Build the three RC8 roles and package nRF52840 Adafruit UF2 images."""
+"""Build the three RC9.5 roles and package nRF52840 Adafruit UF2 images."""
 
 import argparse
 import hashlib
@@ -18,10 +18,10 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 APP_START = 0x1000
-APP_END = 0xE0000
+APP_END = 0xDC000
 UF2_FAMILY = 0xADA52840
-RELEASE = "UI_RC8_8_LOCAL"
-DISPLAY_VERSION = b"RC8.8L"
+RELEASE = "UI_RC9_5"
+DISPLAY_VERSION = b"RC9.5"
 RUST_VERSION = "1.99.1"
 RUST_COMMIT = "58cf8f9c35b355199727627d07ae34a4e2846d67"
 TARGET = "thumbv7em-none-eabihf"

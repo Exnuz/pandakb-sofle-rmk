@@ -15,7 +15,7 @@ fn vial_brightness(value: u8) {
 pub fn verify() {
     use panda_lighting as light;
     // A Vial slider round-trip must preserve opaque local modes and hidden HSV.
-    for mode in [1, 3, 8] {
+    for mode in [1, 3, 8, 9] {
         light::restore_legacy(mode, 20, 91, 177, 142);
         for byte in [0, 1, 63, 128, 204, 255] {
             vial_brightness(byte);
@@ -170,6 +170,101 @@ pub fn verify() {
     assert!(panda_system::DISPLAY.load(Relaxed));
     assert_eq!(panda_system::CONTRAST.load(Relaxed), 95);
 
+    // v2 fits the same PC04 tail; each preference survives every mouse/zone combination.
+    for zone in 0..3 {
+        for gear in 0..3 {
+            for scroll in 0..3 {
+                light::ZONE.store(zone, Relaxed);
+                light::CAPS_INDICATOR.store(true, Relaxed);
+                light::LOW_BATTERY.store(true, Relaxed);
+                panda_input::GEAR.store(gear, Relaxed);
+                panda_input::SCROLL.store(scroll, Relaxed);
+                panda_input::ACCEL.store(false, Relaxed);
+                panda_system::GEAR.store(4, Relaxed);
+                light::set_mode(9);
+                light::snapshot_profiles(&mut bytes);
+                light::restore_legacy(3, 20, 0, 255, 128);
+                assert!(light::restore_profiles(&bytes));
+                assert_eq!(
+                    (
+                        light::ZONE.load(Relaxed),
+                        panda_input::GEAR.load(Relaxed),
+                        panda_input::SCROLL.load(Relaxed),
+                        panda_system::GEAR.load(Relaxed)
+                    ),
+                    (zone, gear, scroll, 4)
+                );
+                assert!(light::CAPS_INDICATOR.load(Relaxed) && light::LOW_BATTERY.load(Relaxed));
+                assert!(!panda_input::ACCEL.load(Relaxed));
+                assert_eq!(menu::RGB.load(Relaxed), 9);
+            }
+        }
+    }
+    for timeout in 0..4 {
+        panda_system::RGB_TIMEOUT.store(timeout, Relaxed);
+        light::snapshot_profiles(&mut bytes);
+        light::restore_legacy(3, 20, 0, 255, 128);
+        assert!(light::restore_profiles(&bytes));
+        assert_eq!(panda_system::RGB_TIMEOUT.load(Relaxed), timeout);
+    }
+    for selected in 0..5 {
+        for timeout in 0..4 {
+            for debounce in 0..4 {
+                light::profile(selected);
+                panda_system::RGB_TIMEOUT.store(timeout, Relaxed);
+                panda_system::DEBOUNCE.store(debounce, Relaxed);
+                light::snapshot_profiles(&mut bytes);
+                light::restore_legacy(3, 20, 0, 255, 128);
+                assert!(light::restore_profiles(&bytes));
+                assert_eq!(light::PROFILE.load(Relaxed), selected);
+                assert_eq!(panda_system::RGB_TIMEOUT.load(Relaxed), timeout);
+                assert_eq!(panda_system::DEBOUNCE.load(Relaxed), debounce);
+            }
+        }
+    }
+    let mut invalid = bytes;
+    invalid[2] |= 128;
+    invalid[8] |= 128;
+    assert!(!light::restore_profiles(&invalid));
+    let mut invalid = bytes;
+    invalid[33] = (invalid[33] & !28) | 20;
+    assert!(!light::restore_profiles(&invalid));
+    light::restore_legacy(3, 20, 0, 255, 128);
+    light::snapshot_profiles(&mut bytes);
+    // Old A8 profile records restore defaults for new settings.
+    bytes[30] = 0xa8;
+    bytes[33] &= 3;
+    bytes[31] &= 127;
+    for i in 0..5 {
+        bytes[i * 6 + 2] &= 127;
+    }
+    assert!(light::restore_profiles(&bytes));
+    assert_eq!(panda_input::GEAR.load(Relaxed), 1);
+    assert!(panda_input::ACCEL.load(Relaxed));
+    menu::LEDS.store(2, Relaxed);
+    light::CAPS_INDICATOR.store(true, Relaxed);
+    assert_eq!(light::overlays([1, 2, 3], 0, 0), [255; 3]);
+    light::ZONE.store(1, Relaxed);
+    assert_eq!(light::overlays([1, 2, 3], 0, 0), [0; 3]);
+    light::ZONE.store(2, Relaxed);
+    assert_eq!(light::overlays([1, 2, 3], 8, 0), [0; 3]);
+    light::ZONE.store(0, Relaxed);
+    light::CAPS_INDICATOR.store(false, Relaxed);
+    light::LOW_BATTERY.store(true, Relaxed);
+    light::set_battery(None);
+    assert_eq!(light::overlays([1, 2, 3], 0, 0), [1, 2, 3]);
+    light::set_battery(Some(10));
+    assert_eq!(light::overlays([1, 2, 3], 0, 0), [255, 0, 0]);
+    assert_eq!(light::overlays([1, 2, 3], 0, 500), [1, 2, 3]);
+    CLOCK.store(100, Relaxed);
+    light::key_pressed(0, 0);
+    assert!(light::reactive_active(100));
+    assert!(light::raw_color(9, 0, 100, 11).iter().any(|v| *v > 0));
+    assert_eq!(light::raw_color(9, 0, 1000, 11), [0; 3]);
+    assert!(!light::reactive_active(1000));
+    menu::LEDS.store(0, Relaxed);
+    light::set_battery(None);
+    light::restore_legacy(3, 20, 0, 255, 128);
     // Palette generations change once per successful changed packet/frame only.
     let mut req = [0; 32];
     req[..5].copy_from_slice(&[2, 0xa5, 0, 0, 1]);

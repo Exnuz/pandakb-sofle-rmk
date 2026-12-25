@@ -22,6 +22,9 @@ pub mod serial;
 
 /// Maximum size of a split message
 pub const SPLIT_MESSAGE_MAX_SIZE: usize = SplitMessage::POSTCARD_MAX_SIZE + 4;
+// The production BLE extension must fit the established 32-byte GATT value.
+#[cfg(not(feature = "dfu_split"))]
+const _: () = core::assert!(SplitMessage::POSTCARD_MAX_SIZE <= 32);
 
 /// The rectangular region of the central's keymap covered by one split
 /// peripheral: its matrix size, and where it sits.
@@ -149,6 +152,28 @@ pub(crate) enum SplitMessage {
         row: u8,
         col: u8,
         encoder: u8,
+    },
+    PandaLightingSettings {
+        zone: u8,
+        flags: u8,
+    },
+    PandaStatsCore {
+        epoch: u16,
+        total: u32,
+        session: u32,
+        active_secs: u32,
+        lifetime_secs: u32,
+        best: u16,
+        achievements: u16,
+        page: u8,
+    },
+    PandaStatsLive {
+        epoch: u16,
+        physical: u32,
+        session_physical: u32,
+        award: u8,
+        award_value: u32,
+        award_ms: u16,
     },
 }
 

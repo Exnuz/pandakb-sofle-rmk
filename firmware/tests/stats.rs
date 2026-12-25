@@ -1,0 +1,411 @@
+//! Production statistics model/journal, with deterministic power-loss injection.
+#![allow(dead_code, unused_imports)]
+extern crate self as embassy_time;
+type RawMutex = embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+static CLOCK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub struct Instant(u32);
+impl Instant {
+    pub fn now() -> Self {
+        Self(CLOCK.load(core::sync::atomic::Ordering::Relaxed))
+    }
+    pub fn as_millis(&self) -> u64 {
+        self.0 as u64
+    }
+}
+#[path = "../../rmk-ui-core/rmk/src/panda_stats_record.rs"]
+mod journal;
+#[path = "../../rmk-ui-core/rmk/src/panda_stats.rs"]
+mod panda_stats;
+#[path = "../../rmk-ui-core/rmk/src/panda_stats_model.rs"]
+mod panda_stats_model;
+#[path = "../../rmk-ui-core/rmk/src/panda_wpm.rs"]
+mod panda_wpm;
+use journal as panda_stats_record;
+#[path = "../../rmk-ui-core/rmk/src/panda_record.rs"]
+mod panda_record;
+use embedded_storage_async::nor_flash::{NorFlash, ReadNorFlash};
+use panda_stats_model::{Progress, RemoteRx, Snapshot, State};
+fn block_on<F: core::future::Future>(f: F) -> F::Output {
+    let mut f = core::pin::pin!(f);
+    let mut cx = core::task::Context::from_waker(std::task::Waker::noop());
+    match f.as_mut().poll(&mut cx) {
+        core::task::Poll::Ready(v) => v,
+        _ => panic!("unexpected wait"),
+    }
+}
+#[derive(Clone, Copy, Debug)]
+struct Fault;
+impl embedded_storage::nor_flash::NorFlashError for Fault {
+    fn kind(&self) -> embedded_storage::nor_flash::NorFlashErrorKind {
+        embedded_storage::nor_flash::NorFlashErrorKind::Other
+    }
+}
+#[derive(Clone)]
+struct Flash {
+    data: Vec<u8>,
+    budget: usize,
+    operations: usize,
+    erases: [usize; 4],
+    fail_after_commit: bool,
+}
+impl Flash {
+    fn new() -> Self {
+        Self {
+            data: vec![255; 16384],
+            budget: usize::MAX,
+            operations: 0,
+            erases: [0; 4],
+            fail_after_commit: false,
+        }
+    }
+    fn at(&self, offset: u32, len: usize) -> usize {
+        assert!(offset >= journal::BASE);
+        let at = (offset - journal::BASE) as usize;
+        assert!(at + len <= self.data.len());
+        at
+    }
+}
+impl embedded_storage::nor_flash::ErrorType for Flash {
+    type Error = Fault;
+}
+impl ReadNorFlash for Flash {
+    const READ_SIZE: usize = 1;
+    async fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Fault> {
+        let at = self.at(offset, bytes.len());
+        bytes.copy_from_slice(&self.data[at..at + bytes.len()]);
+        Ok(())
+    }
+    fn capacity(&self) -> usize {
+        1024 * 1024
+    }
+}
+impl NorFlash for Flash {
+    const WRITE_SIZE: usize = 4;
+    const ERASE_SIZE: usize = 4096;
+    async fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Fault> {
+        assert_eq!(offset % 4, 0);
+        assert_eq!(bytes.len() % 4, 0);
+        let at = self.at(offset, bytes.len());
+        self.operations += 1;
+        for (i, byte) in bytes.iter().enumerate() {
+            if self.budget == 0 {
+                return Err(Fault);
+            }
+            self.budget -= 1;
+            assert_eq!(self.data[at + i] & byte, *byte);
+            self.data[at + i] &= byte;
+        }
+        if self.fail_after_commit && bytes.len() == 4 {
+            self.fail_after_commit = false;
+            return Err(Fault);
+        }
+        Ok(())
+    }
+    async fn erase(&mut self, from: u32, to: u32) -> Result<(), Fault> {
+        let at = self.at(from, (to - from) as usize);
+        assert_eq!(at % 4096, 0);
+        assert_eq!(to - from, 4096);
+        self.operations += 1;
+        self.erases[at / 4096] += 1;
+        for i in at..at + 4096 {
+            if self.budget == 0 {
+                return Err(Fault);
+            }
+            self.budget -= 1;
+            self.data[i] = 255;
+        }
+        Ok(())
+    }
+}
+fn progress(n: u32) -> Progress {
+    Progress {
+        physical: n.saturating_mul(2),
+        total: n,
+        lifetime_secs: n / 5,
+        best: 80,
+        achievements: 7,
+        page: 2,
+    }
+}
+#[test]
+fn physical_paws_dedup_and_text_are_independent() {
+    let mut s = State::new();
+    s.key(1, 1, true, 1);
+    s.key(1, 1, true, 2);
+    s.key(8, 3, true, 3);
+    s.record(4, true, 3);
+    let v = s.snapshot(4);
+    assert_eq!((v.physical, v.total, v.paws), (2, 1, 3));
+    s.key(1, 1, false, 5);
+    s.release_right();
+    assert_eq!(s.snapshot(200).paws, 0);
+    s.key(8, 3, true, 201);
+    assert_eq!(s.progress.physical, 3);
+}
+#[test]
+fn level_and_unlock_thresholds() {
+    assert_eq!(panda_stats_model::level(0), 1);
+    assert_eq!(panda_stats_model::level(9999), 1);
+    assert_eq!(panda_stats_model::level(10000), 2);
+    for (level, gear) in [(20, 1), (30, 2), (50, 3), (100, 4)] {
+        assert_eq!(
+            panda_stats_model::unlocked((level - 1) * 10000 - 1),
+            gear - 1
+        );
+        assert_eq!(panda_stats_model::unlocked((level - 1) * 10000), gear);
+    }
+}
+#[test]
+fn complete_minute_precedes_eviction_and_running_sum_matches_reference() {
+    let mut s = State::new();
+    let mut times = Vec::new();
+    for sec in 0..180 {
+        for k in 0..(sec % 8 + 1) {
+            let time = sec * 1000 + k * 50;
+            s.record(4, true, time);
+            times.push(time);
+        }
+        let now = (sec + 1) * 1000;
+        s.advance(now);
+        if sec < 59 {
+            assert_eq!(s.progress.best, 0);
+        } else {
+            let expected = times
+                .iter()
+                .filter(|&&t| t >= now - 60000 && t < now)
+                .count()
+                / 5;
+            assert!(s.progress.best >= expected as u16);
+        }
+    }
+    assert!(s.progress.best > 0);
+}
+#[test]
+fn exactly_first_minute_is_counted() {
+    let mut s = State::new();
+    for _ in 0..300 {
+        s.record(4, true, 0);
+    }
+    assert_eq!(s.snapshot(59999).best, 0);
+    assert_eq!(s.snapshot(60000).best, 60);
+    assert_eq!(s.snapshot(61000).best, 60);
+}
+#[test]
+fn active_time_pauses_and_wraps() {
+    let mut s = State::new();
+    s.reset(u32::MAX - 1000);
+    s.record(4, true, u32::MAX - 1000);
+    s.advance(1000);
+    assert_eq!(s.active_secs, 2);
+    s.advance(10000);
+    assert_eq!(s.active_secs, 5);
+    s.advance(20000);
+    assert_eq!(s.active_secs, 5);
+    s.record(4, true, 20000);
+    s.advance(21000);
+    assert_eq!(s.active_secs, 6);
+}
+#[test]
+fn restore_merges_early_input_and_reset_clears_all() {
+    let mut s = State::new();
+    s.key(0, 0, true, 0);
+    s.record(4, true, 0);
+    s.advance(2000);
+    s.restore(progress(50));
+    assert_eq!(
+        (
+            s.progress.total,
+            s.progress.physical,
+            s.progress.lifetime_secs
+        ),
+        (51, 101, 12)
+    );
+    s.reset(3000);
+    assert_eq!(s.progress, Progress::default());
+    assert_eq!(s.snapshot(3000).level, 1);
+}
+#[test]
+fn actions_awards_age_and_reset() {
+    let mut s = State::new();
+    s.progress.total = 9999;
+    s.progress.achievements = 1;
+    s.record(44, true, 10);
+    let v = s.snapshot(10);
+    assert_eq!((v.award, v.award_value, v.action), (1, 2, 1));
+    let v = panda_stats_model::age_snapshot(v, 3500);
+    assert_eq!((v.action, v.action_ms, v.award, v.award_ms), (0, 0, 0, 0));
+    s.encoder(1, false, true, 4000);
+    assert_eq!(s.snapshot(4000).action, 4);
+    assert_eq!(s.snapshot(4500).action, 0);
+}
+#[test]
+fn remote_pair_requires_same_epoch_rejects_stale_and_handles_wrap() {
+    let mut rx = RemoteRx::new();
+    let core = Snapshot {
+        total: 500,
+        session: 3,
+        page: 2,
+        ..Default::default()
+    };
+    assert!(rx.core(65535, core).is_none());
+    let (v, t) = rx.live(65535, 800, 4, 1, 2, 100, 50).unwrap();
+    assert_eq!((v.total, v.physical, v.award, t), (500, 800, 1, 50));
+    assert!(rx.live(65535, 900, 5, 0, 0, 0, 60).is_none());
+    assert!(rx.live(0, 1000, 6, 0, 0, 0, 70).is_none());
+    assert!(rx.core(65534, core).is_none());
+    let (v, _) = rx.core(0, core).unwrap();
+    assert_eq!((v.physical, v.award), (1000, 0));
+}
+#[test]
+fn journal_roundtrip_crc_marker_and_version() {
+    let p = progress(u32::MAX);
+    let bytes = journal::encode(p, u32::MAX);
+    assert_eq!(journal::decode(&bytes), Some((u32::MAX, p)));
+    for index in 0..36 {
+        let mut broken = bytes;
+        broken[index] ^= 1;
+        assert_eq!(journal::decode(&broken), None, "{index}");
+    }
+    let mut uncommitted = bytes;
+    uncommitted[124..].fill(255);
+    assert_eq!(journal::decode(&uncommitted), None);
+}
+#[test]
+fn journal_power_loss_at_every_initial_commit_byte() {
+    for cut in 0..4137 {
+        let mut flash = Flash::new();
+        flash.budget = cut;
+        let _ = block_on(journal::append(&mut flash, progress(1)));
+        let loaded = block_on(journal::scan(&mut flash)).unwrap();
+        assert!(loaded.is_none() || loaded.unwrap().progress == progress(1));
+        flash.budget = usize::MAX;
+        assert!(block_on(journal::append(&mut flash, progress(2))).unwrap());
+        assert_eq!(
+            block_on(journal::scan(&mut flash))
+                .unwrap()
+                .unwrap()
+                .progress,
+            progress(2)
+        );
+    }
+}
+#[test]
+fn interrupted_recycle_never_erases_latest_commit() {
+    let mut base = Flash::new();
+    for n in 1..=128 {
+        assert!(block_on(journal::append(&mut base, progress(n))).unwrap());
+    }
+    for cut in [0, 1, 100, 2048, 4095, 4096, 4097, 4131, 4132, 4135, 4136] {
+        let mut flash = base.clone();
+        flash.budget = cut;
+        let _ = block_on(journal::append(&mut flash, progress(129)));
+        let p = block_on(journal::scan(&mut flash))
+            .unwrap()
+            .unwrap()
+            .progress;
+        assert!(p == progress(128) || p == progress(129));
+        flash.budget = usize::MAX;
+        assert!(block_on(journal::append(&mut flash, progress(130))).unwrap());
+        assert_eq!(
+            block_on(journal::scan(&mut flash))
+                .unwrap()
+                .unwrap()
+                .progress,
+            progress(130)
+        );
+    }
+}
+#[test]
+fn wear_spread_dedup_and_uncertain_commit_retry() {
+    let mut flash = Flash::new();
+    for n in 1..=512 {
+        assert!(block_on(journal::append(&mut flash, progress(n))).unwrap());
+    }
+    assert_eq!(flash.erases, [4; 4]);
+    let operations = flash.operations;
+    assert!(block_on(journal::append(&mut flash, progress(512))).unwrap());
+    assert_eq!(flash.operations, operations);
+    flash.fail_after_commit = true;
+    assert!(block_on(journal::append(&mut flash, progress(513))).is_err());
+    let seq = block_on(journal::scan(&mut flash))
+        .unwrap()
+        .unwrap()
+        .sequence;
+    assert!(block_on(journal::append(&mut flash, progress(514))).unwrap());
+    assert_eq!(
+        block_on(journal::scan(&mut flash))
+            .unwrap()
+            .unwrap()
+            .sequence,
+        seq.wrapping_add(1)
+    );
+}
+#[test]
+fn sequence_wrap_and_reset_progress_are_not_rolled_back() {
+    let mut flash = Flash::new();
+    flash.data[..128].copy_from_slice(&journal::encode(progress(50), u32::MAX));
+    assert!(block_on(journal::append(&mut flash, Progress::default())).unwrap());
+    let latest = block_on(journal::scan(&mut flash)).unwrap().unwrap();
+    assert_eq!((latest.sequence, latest.progress), (0, Progress::default()));
+}
+
+#[test]
+fn runtime_primary_restore_manual_save_reset_and_remote_mirror() {
+    let mut flash = Flash::new();
+    assert!(block_on(journal::append(&mut flash, progress(500))).unwrap());
+    assert!(block_on(panda_stats::restore(&mut flash)));
+    panda_stats::set_primary(true);
+    panda_stats::key(2, 2, true, 100);
+    panda_stats::record(4, 0, 100);
+    panda_stats::record(5, 1, 100); // Ctrl shortcut excluded.
+    let v = panda_stats::snapshot(100);
+    assert_eq!((v.total, v.physical), (501, 1001));
+    assert!(block_on(panda_stats::checkpoint(&mut flash, 100)));
+    assert_eq!(
+        panda_stats::SAVE_STATE.load(core::sync::atomic::Ordering::Relaxed),
+        2
+    );
+    assert_eq!(
+        block_on(journal::scan(&mut flash))
+            .unwrap()
+            .unwrap()
+            .progress
+            .total,
+        501
+    );
+    panda_stats::reset();
+    assert_eq!(panda_stats::snapshot(100).total, 0);
+    flash.budget = 0;
+    assert!(!block_on(panda_stats::checkpoint(&mut flash, 100)));
+    assert_eq!(
+        block_on(journal::scan(&mut flash))
+            .unwrap()
+            .unwrap()
+            .progress
+            .total,
+        501
+    );
+    flash.budget = usize::MAX;
+    assert!(block_on(panda_stats::checkpoint(&mut flash, 100)));
+    assert_eq!(
+        block_on(journal::scan(&mut flash))
+            .unwrap()
+            .unwrap()
+            .progress,
+        Progress::default()
+    );
+    panda_stats::set_primary(false);
+    panda_stats::receive(
+        Snapshot {
+            total: 50,
+            physical: 70,
+            award: 1,
+            award_value: 2,
+            award_ms: 0,
+            ..Default::default()
+        },
+        100,
+    );
+    let v = panda_stats::snapshot(4000);
+    assert_eq!((v.total, v.physical, v.award), (50, 70, 0));
+}

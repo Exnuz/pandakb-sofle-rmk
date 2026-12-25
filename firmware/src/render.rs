@@ -1,12 +1,51 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) Exnuz and contributors
 // Approved 32x128 layout, with original Panda Face and geometric layer tiles.
+use super::pixel_font::glyph;
 use super::types::{
     ble::BleState,
     connection::{ConnectionStatus, ConnectionType},
 };
-use super::{assets, pixel_font::glyph};
 use core::fmt::Write;
+#[path = "render_pet.rs"]
+mod companion;
+#[path = "render_stats.rs"]
+mod statistics;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub physical: u32,
+    pub session_physical: u32,
+    pub total: u32,
+    pub session: u32,
+    pub active_secs: u32,
+    pub lifetime_secs: u32,
+    pub best: u16,
+    pub avg: u16,
+    pub paws: u8,
+    pub action: u8,
+    pub action_ms: u16,
+    pub idle_ms: u32,
+    pub award: u8,
+    pub award_value: u32,
+    pub award_ms: u16,
+    pub link_ms: u16,
+    pub page: u8,
+    pub gear: u8,
+}
+pub fn level(total: u32) -> u32 {
+    1 + total / 10_000
+}
+pub fn gear_unlocked(gear: u8, total: u32) -> bool {
+    match gear {
+        0 => true,
+        1 => level(total) >= 20,
+        2 => level(total) >= 30,
+        3 => level(total) >= 50,
+        4 => level(total) >= 100,
+        _ => false,
+    }
+}
 
 pub fn connection_badge(status: ConnectionStatus, central_reachable: bool) -> (u8, u8) {
     let active = central_reachable.then(|| status.decide_active()).flatten();
@@ -40,6 +79,7 @@ pub struct Model<'a> {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SystemModel {
+    pub stats: Stats,
     pub version: u16,
     pub right_version: u16,
     pub receiver_version: u16,
@@ -62,6 +102,7 @@ pub struct SystemModel {
 impl Default for SystemModel {
     fn default() -> Self {
         Self {
+            stats: Stats::default(),
             version: super::system::VERSION,
             right_version: 0,
             receiver_version: 0,
@@ -94,7 +135,8 @@ pub struct FrameKey {
     values: [u16; 12],
     system: SystemModel,
     history: [u8; 30],
-    phases: [u16; 3],
+    pose: companion::Pose,
+    phases: [u16; 4],
 }
 pub fn menu_window(count: usize, selection: u8) -> (usize, usize) {
     let selected = (selection as usize).min(count.saturating_sub(1));
@@ -131,63 +173,98 @@ fn choices<'a>(page: u8, s: &'a SystemModel) -> &'a [&'static str] {
     super::system::lines(page)
 }
 pub fn graph_scale(history: &[u8; 30], wpm: u16) -> u16 {
-    let maximum = history.iter().copied().max().unwrap_or(0) as u16;
-    maximum.max(wpm.min(255)).max(1).div_ceil(60) * 60
+    let _ = (history, wpm);
+    180
 }
 pub fn frame_key(left: bool, m: &Model, s: &SystemModel, tick: u64) -> FrameKey {
-    let animated = animation_tick(tick, s);
-    let pet = if m.wpm <= 10 && m.mods & 0x33 == 0 {
-        1
-    } else {
-        (animated / 200 % 2) as u16
-    };
     let items = choices(m.page, s);
     let selected = items.get(m.selection as usize).copied().unwrap_or("");
+    let mut significant = *s;
+    significant.stats = Stats::default();
+    let award = m.page == 0 && !left && statistics::award_active(s);
+    let speed = m.page == 0 && !left && !award && s.stats.page.min(3) == 0;
+    if m.page == 0 && !left {
+        if award {
+            significant.stats.award = s.stats.award;
+            significant.stats.award_value = s.stats.award_value;
+            significant.stats.total = s.stats.total;
+            significant.stats.gear = s.stats.gear;
+        } else {
+            significant.stats.page = s.stats.page.min(3);
+            match s.stats.page.min(3) {
+                0 => significant.stats.avg = s.stats.avg,
+                1 => {
+                    significant.stats.session_physical = s.stats.session_physical;
+                    significant.stats.session = s.stats.session;
+                    significant.stats.active_secs = s.stats.active_secs;
+                }
+                2 => {
+                    significant.stats.total = s.stats.total;
+                    significant.stats.physical = s.stats.physical;
+                    significant.stats.lifetime_secs = s.stats.lifetime_secs;
+                    significant.stats.best = s.stats.best;
+                }
+                _ => significant.stats.total = s.stats.total,
+            }
+        }
+    }
     FrameKey {
         left,
         values: [
-            if left {
-                if m.wpm <= 10 {
-                    0
-                } else if m.wpm < 60 {
-                    1
-                } else {
-                    2
-                }
+            if speed { m.wpm } else { 0 },
+            if left && m.page == 0 {
+                m.layer as u16
             } else {
-                m.wpm
+                0
             },
-            m.layer as u16,
-            m.mods as u16,
-            m.leds as u16,
+            if left && m.page == 0 {
+                m.mods as u16
+            } else {
+                0
+            },
+            if left && m.page == 0 {
+                m.leds as u16
+            } else {
+                0
+            },
             m.battery.map_or(255, |v| v as u16),
             m.usb as u16,
             m.mode as u16,
             m.link as u16,
             m.page as u16,
-            m.selection as u16,
-            if matches!(m.page, 3) {
-                m.brightness as u16
-            } else {
-                0
-            },
+            if m.page != 0 { m.selection as u16 } else { 0 },
+            if m.page == 3 { m.brightness as u16 } else { 0 },
             0,
         ],
-        system: *s,
-        history: if !left && m.page == 0 {
-            *m.history
+        system: significant,
+        history: if speed { *m.history } else { [0; 30] },
+        pose: if left && m.page == 0 {
+            companion::pose(m, s, tick)
         } else {
-            [0; 30]
+            companion::Pose::default()
         },
         phases: [
-            if left || m.page != 0 { pet } else { 0 },
-            if m.page == 0 && m.link == 1 {
-                (tick / 600 % 2) as u16
+            if m.link == 1 {
+                (tick / 500 % 2) as u16
             } else {
                 0
             },
             if m.page != 0 {
                 scroll_offset(Frame::text_width(selected, 1), 28, tick) as u16
+            } else {
+                0
+            },
+            if !left && m.page == 0 && statistics::award_active(s) {
+                if s.animation == 2 {
+                    6
+                } else {
+                    s.stats.award_ms / 100
+                }
+            } else {
+                0
+            },
+            if !left && m.page == 0 && statistics::award_active(s) {
+                statistics::award_bar(s.stats.award_ms)
             } else {
                 0
             },
@@ -272,88 +349,94 @@ impl Frame {
         self.text(t, x, y + 2, 1, !on);
     }
     fn battery(&mut self, m: &Model) {
-        if m.usb {
-            self.center("USB", 0, 1);
-            return;
-        }
+        self.rect(1, 0, 12, 7, true);
+        self.rect(2, 1, 10, 5, false);
+        self.rect(13, 2, 1, 3, true);
         if let Some(value) = m.battery {
-            self.rect(0, 0, 9, 6, true);
-            self.rect(1, 1, 7, 4, false);
-            self.rect(9, 2, 1, 2, true);
-            let fill = (value as i16 * 5 / 100).max(0);
-            self.rect(2, 2, fill, 2, true);
-            let mut text = heapless::String::<5>::new();
-            write!(text, "{}%", value).ok();
-            self.text(&text, 12, 0, 1, true);
-        } else {
-            self.center("--%", 0, 1);
+            self.rect(3, 2, (value.min(100) as i16 * 8 / 100).max(0), 3, true);
         }
+        let mut text = heapless::String::<5>::new();
+        if let Some(value) = m.battery {
+            write!(text, "{}%", value.min(100)).ok();
+        } else {
+            text.push_str(if m.usb { "USB" } else { "--%" }).ok();
+        }
+        self.text(&text, 32 - Self::text_width(&text, 1), 1, 1, true);
     }
-    fn pet(&mut self, m: &Model, tick: u64) {
-        let data = if m.mods & 0x22 != 0 {
-            &assets::BARK
-        } else if m.mods & 0x11 != 0 {
-            &assets::SNEAK
-        } else if m.wpm <= 10 {
-            &assets::SIT
-        } else if m.wpm < 60 {
-            &assets::WALK
-        } else {
-            &assets::RUN
+    fn home_left(&mut self, m: &Model, s: &SystemModel, tick: u64) {
+        companion::draw(self, companion::pose(m, s, tick));
+        let active = match m.layer {
+            0 => 1,
+            1 => 0,
+            2 => 2,
+            _ => m.layer % 3,
         };
-        let frame = if m.wpm <= 10 && m.mods & 0x33 == 0 {
-            1
+        let labels: [&str; 3] = if m.layer < 3 {
+            ["L", "B", "R"]
+        } else if m.layer < 6 {
+            ["3", "4", "5"]
         } else {
-            ((tick / 200) % 2) as usize
+            ["6", "7", "-"]
         };
-        for (i, b) in data[frame * 96..frame * 96 + 96].iter().enumerate() {
-            for bit in 0..8 {
-                let yy = (i / 32) * 8 + bit;
-                if yy < 22 && b & (1 << bit) != 0 {
-                    self.px((i % 32) as i16, 7 + yy as i16, true);
-                }
-            }
+        for (index, label) in labels.iter().enumerate() {
+            let x = index as i16 * 11;
+            let on = if m.layer < 3 {
+                index as u8 == active
+            } else {
+                index as u8
+                    == if m.layer < 6 {
+                        m.layer - 3
+                    } else {
+                        m.layer - 6
+                    }
+            };
+            self.tile(label, x, 59, 10, 11, on);
         }
+        for (index, label) in ["WIN", "ALT", "CTL", "SFT"].iter().enumerate() {
+            let on = match index {
+                0 => m.mods & 0x88 != 0,
+                1 => m.mods & 0x44 != 0,
+                2 => m.mods & 0x11 != 0,
+                _ => m.mods & 0x22 != 0,
+            };
+            self.tile(
+                label,
+                (index % 2) as i16 * 17,
+                74 + (index / 2) as i16 * 11,
+                15,
+                9,
+                on,
+            );
+        }
+        self.badge("CAPS", 96, m.leds & 2 != 0);
+        self.center(
+            match m.layer {
+                0 => "BASE",
+                1 => "LOWER",
+                2 => "RAISE",
+                3 => "LAYER3",
+                4 => "LAYER4",
+                5 => "LAYER5",
+                6 => "NAV",
+                7 => "MOUSE",
+                _ => "LAYER?",
+            },
+            109,
+            1,
+        );
     }
-    fn layer(&mut self, layer: u8) {
-        let data = match layer {
-            0 => &assets::BASE,
-            1 => &assets::RAISE,
-            2 => &assets::LOWER,
-            3 => &assets::ADJUST,
-            4 => {
-                self.badge("LAYER4", 34, true);
-                return;
-            }
-            5 => {
-                self.badge("LAYER5", 34, true);
-                return;
-            }
-            6 => {
-                self.badge("NAV6", 34, true);
-                return;
-            }
-            7 => {
-                self.badge("MOUSE7", 34, true);
-                return;
-            }
-            _ => {
-                self.badge("L?", 34, true);
-                return;
-            }
-        };
-        for (i, b) in data.iter().enumerate() {
-            for bit in 0..8 {
-                let yy = (i / 18) * 8 + bit;
-                if (3..20).contains(&yy) && b & (1 << bit) != 0 {
-                    self.px(7 + (i % 18) as i16, 31 + (yy - 3) as i16, true);
-                }
-            }
+    fn tile(&mut self, text: &str, x: i16, y: i16, width: i16, height: i16, on: bool) {
+        self.rect(x, y, width, height, true);
+        if !on {
+            self.rect(x + 1, y + 1, width - 2, height - 2, false);
         }
-        let digit = [b'0' + layer];
-        if let Ok(text) = core::str::from_utf8(&digit) {
-            self.text(text, 1, 39, 1, true);
-        }
+        self.text(
+            text,
+            x + (width - Self::text_width(text, 1)) / 2,
+            y + (height - 5) / 2,
+            1,
+            !on,
+        );
     }
     fn connection(&mut self, m: &Model, tick: u64) {
         let name = match m.mode {
@@ -363,8 +446,8 @@ impl Frame {
             3 => "BT3",
             _ => "USB",
         };
-        let on = m.link == 2 || (m.link == 1 && (tick / 600) % 2 == 0);
-        self.badge(name, 116, on);
+        let on = m.link == 2 || (m.link == 1 && (tick / 500) % 2 == 0);
+        self.badge(name, 117, on);
     }
     fn window_text(&mut self, t: &str, y: i16, width: i16, offset: i16, on: bool) {
         let mut x = (32 - width) / 2 - offset;
@@ -415,13 +498,13 @@ impl Frame {
         self.center(&text, y, 1);
     }
     fn menu(&mut self, m: &Model, s: &SystemModel, tick: u64) {
-        self.pet(m, animation_tick(tick, s));
         let title = if s.title.is_empty() {
             super::system::menu_title(m.page)
         } else {
             s.title
         };
-        self.center(title, 31, 1);
+        self.center(title, 15, 1);
+        self.rect(2, 24, 28, 1, true);
         match m.page {
             3 | 12 => {
                 let mut text = heapless::String::<5>::new();
@@ -507,7 +590,7 @@ impl Frame {
         for (index, t) in items[first..last].iter().enumerate() {
             self.menu_badge(
                 t,
-                40 + index as i16 * 12,
+                30 + index as i16 * 12,
                 m.selection as usize == first + index,
                 tick,
             );
@@ -520,12 +603,12 @@ impl Frame {
             items.len()
         )
         .ok();
-        self.center(&position, 116, 1);
+        self.center(&position, 106, 1);
         if first > 0 {
-            self.text("^", 1, 116, 1, true);
+            self.text("^", 1, 106, 1, true);
         }
         if last < items.len() {
-            self.text("V", 28, 116, 1, true);
+            self.text("V", 28, 106, 1, true);
         }
     }
     pub fn draw(left: bool, m: &Model, tick: u64) -> Self {
@@ -536,52 +619,16 @@ impl Frame {
         f.battery(m);
         if m.page != 0 {
             f.menu(m, s, tick);
-            return f;
-        }
-        if left {
-            f.pet(m, animation_tick(tick, s));
-            f.layer(m.layer);
-            for (i, label) in ["WIN", "ALT", "CTRL", "SHIFT", "CAPS"].iter().enumerate() {
-                let on = match i {
-                    0 => m.mods & 0x88 != 0,
-                    1 => m.mods & 0x44 != 0,
-                    2 => m.mods & 0x11 != 0,
-                    3 => m.mods & 0x22 != 0,
-                    _ => m.leds & 2 != 0,
-                };
-                f.badge(label, 50 + i as i16 * 11, on);
-            }
+        } else if left {
+            f.home_left(m, s, tick);
         } else {
-            f.center("WPM", 12, 1);
-            let mut text = heapless::String::<8>::new();
-            write!(text, "{:02}", m.wpm.min(999)).ok();
-            f.center(&text, 22, if m.wpm >= 100 { 2 } else { 3 });
-            let scale = graph_scale(m.history, m.wpm);
-            text.clear();
-            write!(text, "{}", scale).ok();
-            f.text(&text, 1, 42, 1, true);
-            f.line(1, 49, 1, 95);
-            f.line(1, 95, 30, 95);
-            let mut last_y = 95;
-            for (i, value) in m.history.iter().enumerate() {
-                let y = 95 - *value as i16 * 46 / scale as i16;
-                if i > 0 {
-                    f.line(i as i16, last_y, i as i16 + 1, y);
-                }
-                last_y = y;
-            }
-            f.text("0", 1, 98, 1, true);
-            text.clear();
-            write!(text, "P{}", m.history.iter().max().unwrap_or(&0)).ok();
-            f.text(&text, 9, 98, 1, true);
-            f.text("60S", 1, 105, 1, true);
-            f.text("0", 28, 105, 1, true);
+            statistics::draw(&mut f, m, s);
         }
-        if versions_differ(s) {
+        if m.page == 0 && versions_differ(s) && (left || !statistics::award_active(s)) {
             f.badge("VER!", 105, true);
         }
         if !left && !s.split_connected {
-            f.badge("NO LEFT", 116, false);
+            f.badge("NO LEFT", 117, false);
         } else {
             f.connection(m, tick);
         }

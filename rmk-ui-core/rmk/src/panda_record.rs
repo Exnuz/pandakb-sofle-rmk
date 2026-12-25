@@ -31,7 +31,7 @@ pub const LIGHTING: Format = Format {
 pub fn lighting_tail(buf: &[u8; PAGE]) -> Option<&[u8; LIGHTING_TAIL_DATA]> {
     let tail = &buf[LIGHTING_TAIL_START..PAGE - 4];
     let data: &[u8; LIGHTING_TAIL_DATA] = tail[..LIGHTING_TAIL_DATA].try_into().unwrap();
-    (data[30] & 0xf8 == 0xa8
+    (matches!(data[30] & 0xf8, 0xa8 | 0xb0 | 0xb8 | 0xc0 | 0xc8)
         && data[30] & 7 < 5
         && crc(data) == u32::from_le_bytes(tail[LIGHTING_TAIL_DATA..].try_into().unwrap()))
     .then_some(data)

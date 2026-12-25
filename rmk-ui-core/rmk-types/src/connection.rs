@@ -65,6 +65,14 @@ impl Default for ConnectionStatus {
 }
 
 impl ConnectionStatus {
+    /// Prefer a newly enumerated host without changing the saved BLE slot.
+    pub fn on_usb_change(&mut self, next: UsbState) {
+        if next == UsbState::Configured && matches!(self.usb, UsbState::Disabled | UsbState::Enabled) {
+            self.preferred = ConnectionType::Usb;
+        }
+        self.usb = next;
+    }
+
     fn usb_ready(&self) -> bool {
         matches!(self.usb, UsbState::Configured | UsbState::Suspended)
     }

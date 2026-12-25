@@ -83,6 +83,7 @@ impl TryFrom<HidKeyCode> for MouseCategory {
 struct DirectionState {
     x: i8,
     y: i8,
+    counts: [u8; 4],
     repeat: u8,
     deadline: Option<Instant>,
 }
@@ -92,14 +93,19 @@ impl DirectionState {
     fn update(&mut self, direction: Direction, pressed: bool, repeat_delay: u16) {
         let was_active = self.has_active_direction();
 
-        // Update x/y value according to direction and the pressed state
-        let delta: i8 = if pressed { 1 } else { -1 };
-        match direction {
-            Direction::Right => self.x = self.x.saturating_add(delta),
-            Direction::Left => self.x = self.x.saturating_sub(delta),
-            Direction::Down => self.y = self.y.saturating_add(delta),
-            Direction::Up => self.y = self.y.saturating_sub(delta),
+        let i = match direction {
+            Direction::Up => 0,
+            Direction::Down => 1,
+            Direction::Left => 2,
+            Direction::Right => 3,
+        };
+        if pressed {
+            self.counts[i] = self.counts[i].saturating_add(1);
+        } else {
+            self.counts[i] = self.counts[i].saturating_sub(1);
         }
+        self.x = (self.counts[3] as i16 - self.counts[2] as i16).clamp(-127, 127) as i8;
+        self.y = (self.counts[1] as i16 - self.counts[0] as i16).clamp(-127, 127) as i8;
 
         let now_active = self.has_active_direction();
 
@@ -170,7 +176,12 @@ impl MouseState {
     }
 
     /// Process a mouse key event (press or release).
-    pub fn process(&mut self, key: HidKeyCode, pressed: bool, config: &MouseKeyConfig) -> MouseAction {
+    pub fn process(
+        &mut self,
+        key: HidKeyCode,
+        pressed: bool,
+        config: &MouseKeyConfig,
+    ) -> MouseAction {
         if let Ok(category) = MouseCategory::try_from(key) {
             match category {
                 MouseCategory::Movement(direction) => {
@@ -245,8 +256,10 @@ impl MouseState {
     /// actually fired, or `None` if nothing fired.
     pub fn fire_repeats(&mut self, config: &MouseKeyConfig) -> Option<MouseReport> {
         let now = Instant::now();
-        let fire_movement = self.movement.deadline.is_some_and(|d| now >= d) && self.movement.has_active_direction();
-        let fire_wheel = self.wheel.deadline.is_some_and(|d| now >= d) && self.wheel.has_active_direction();
+        let fire_movement = self.movement.deadline.is_some_and(|d| now >= d)
+            && self.movement.has_active_direction();
+        let fire_wheel =
+            self.wheel.deadline.is_some_and(|d| now >= d) && self.wheel.has_active_direction();
 
         if fire_movement {
             let delay = config.get_movement_delay(self.movement.repeat);
@@ -306,7 +319,14 @@ impl MouseState {
     /// Two-step speed calculation:
     /// Step 1: acceleration curve based on repeat count
     /// Step 2: accel multiplier (Accel0=0.25x, Accel1=0.5x, Accel2=2.0x, highest wins)
-    fn calculate_unit(accel: u8, repeat: u8, delta: u8, max_speed: u8, ticks_to_max: u8, max: u8) -> i8 {
+    fn calculate_unit(
+        accel: u8,
+        repeat: u8,
+        delta: u8,
+        max_speed: u8,
+        ticks_to_max: u8,
+        max: u8,
+    ) -> i8 {
         // Step 1: Base value from acceleration curve
         let max_unit = (delta as u16).saturating_mul(max_speed as u16);
         let base: u16 = if repeat == 0 {
@@ -354,25 +374,39 @@ impl MouseState {
 
     /// Calculate mouse movement distance based on current repeat count and acceleration settings
     fn calculate_move_unit(&self, config: &MouseKeyConfig) -> i8 {
-        Self::calculate_unit(
-            self.accel,
-            self.movement.repeat,
-            config.move_delta,
-            config.max_speed,
-            config.ticks_to_max,
-            config.move_max,
+        crate::panda_input::scale(
+            Self::calculate_unit(
+                self.accel,
+                if crate::panda_input::ACCEL.load(core::sync::atomic::Ordering::Relaxed) {
+                    self.movement.repeat
+                } else {
+                    0
+                },
+                config.move_delta,
+                config.max_speed,
+                config.ticks_to_max,
+                config.move_max,
+            ),
+            crate::panda_input::GEAR.load(core::sync::atomic::Ordering::Relaxed),
         )
     }
 
     /// Calculate mouse wheel movement distance based on current repeat count and acceleration settings
     fn calculate_wheel_unit(&self, config: &MouseKeyConfig) -> i8 {
-        Self::calculate_unit(
-            self.accel,
-            self.wheel.repeat,
-            config.wheel_delta,
-            config.wheel_max_speed,
-            config.wheel_ticks_to_max,
-            config.wheel_max,
+        crate::panda_input::scale(
+            Self::calculate_unit(
+                self.accel,
+                if crate::panda_input::ACCEL.load(core::sync::atomic::Ordering::Relaxed) {
+                    self.wheel.repeat
+                } else {
+                    0
+                },
+                config.wheel_delta,
+                config.wheel_max_speed,
+                config.wheel_ticks_to_max,
+                config.wheel_max,
+            ),
+            crate::panda_input::SCROLL.load(core::sync::atomic::Ordering::Relaxed),
         )
     }
 
@@ -514,7 +548,10 @@ mod test {
         state.movement.repeat = 10;
         state.process(HidKeyCode::MouseUp, true, &config);
         // Opposite directions cancel → inactive → repeat resets
-        assert_eq!(state.movement.repeat, 0, "Opposite cancel should reset repeat");
+        assert_eq!(
+            state.movement.repeat, 0,
+            "Opposite cancel should reset repeat"
+        );
     }
 
     #[test]
@@ -525,9 +562,15 @@ mod test {
         state.process(HidKeyCode::MouseDown, true, &config);
         state.movement.repeat = 10;
         state.process(HidKeyCode::MouseDown, false, &config);
-        assert_eq!(state.movement.repeat, 10, "Repeat should stay while Right is held");
+        assert_eq!(
+            state.movement.repeat, 10,
+            "Repeat should stay while Right is held"
+        );
         state.process(HidKeyCode::MouseRight, false, &config);
-        assert_eq!(state.movement.repeat, 0, "Repeat should reset when all released");
+        assert_eq!(
+            state.movement.repeat, 0,
+            "Repeat should reset when all released"
+        );
     }
 
     #[test]
@@ -552,7 +595,10 @@ mod test {
         state.process(HidKeyCode::MouseRight, true, &config);
         let x_single = state.report.x;
         let action = state.process(HidKeyCode::MouseRight, true, &config);
-        assert_eq!(state.report.x, x_single, "Duplicate should not change magnitude");
+        assert_eq!(
+            state.report.x, x_single,
+            "Duplicate should not change magnitude"
+        );
         assert_eq!(
             action,
             MouseAction::None,
@@ -567,7 +613,10 @@ mod test {
         state.process(HidKeyCode::MouseRight, true, &config);
         state.process(HidKeyCode::MouseRight, true, &config);
         state.process(HidKeyCode::MouseRight, false, &config);
-        assert!(state.report.x > 0, "x should stay positive with one still held");
+        assert!(
+            state.report.x > 0,
+            "x should stay positive with one still held"
+        );
     }
 
     #[test]
@@ -580,7 +629,10 @@ mod test {
         state.process(HidKeyCode::MouseRight, false, &config);
         state.process(HidKeyCode::MouseRight, false, &config);
         assert_eq!(state.report.x, 0);
-        assert_eq!(state.movement.repeat, 0, "Repeat should reset when all released");
+        assert_eq!(
+            state.movement.repeat, 0,
+            "Repeat should reset when all released"
+        );
     }
 
     // -- E. Diagonal (req 4.6) ------------------------------------------------
@@ -602,8 +654,14 @@ mod test {
         state.process(HidKeyCode::MouseRight, true, &config);
         state.process(HidKeyCode::MouseDown, true, &config);
         let comp = state.get_report();
-        assert!(comp.x < state.report.x, "Compensation should reduce diagonal x");
-        assert!(comp.y < state.report.y, "Compensation should reduce diagonal y");
+        assert!(
+            comp.x < state.report.x,
+            "Compensation should reduce diagonal x"
+        );
+        assert!(
+            comp.y < state.report.y,
+            "Compensation should reduce diagonal y"
+        );
     }
 
     #[test]
@@ -616,9 +674,10 @@ mod test {
         let initial_y = state.report.y;
 
         for _ in 0..10 {
-            state
-                .movement
-                .on_repeat_tick(config.ticks_to_max, config.get_movement_delay(state.movement.repeat));
+            state.movement.on_repeat_tick(
+                config.ticks_to_max,
+                config.get_movement_delay(state.movement.repeat),
+            );
             state.recalculate_report(&config);
         }
 
@@ -713,7 +772,11 @@ mod test {
         state.process(HidKeyCode::MouseAccel2, true, &config);
         let x_before = state.report.x;
         let action = state.process(HidKeyCode::MouseAccel2, false, &config);
-        assert_eq!(action, MouseAction::None, "Accel release should not send report");
+        assert_eq!(
+            action,
+            MouseAction::None,
+            "Accel release should not send report"
+        );
         assert_eq!(
             state.report.x, x_before,
             "Report should not change until next repeat tick"
@@ -827,9 +890,10 @@ mod test {
         assert_eq!(state.movement.repeat, 1);
         let x_initial = state.report.x;
 
-        state
-            .movement
-            .on_repeat_tick(config.ticks_to_max, config.get_movement_delay(state.movement.repeat));
+        state.movement.on_repeat_tick(
+            config.ticks_to_max,
+            config.get_movement_delay(state.movement.repeat),
+        );
         state.recalculate_report(&config);
         assert_eq!(state.movement.repeat, 2);
         assert!(state.report.x >= x_initial);
@@ -842,9 +906,10 @@ mod test {
         state.process(HidKeyCode::MouseRight, true, &config);
         // Clear the deadline set by process so we can verify on_repeat_tick sets it
         state.movement.deadline = None;
-        state
-            .movement
-            .on_repeat_tick(config.ticks_to_max, config.get_movement_delay(state.movement.repeat));
+        state.movement.on_repeat_tick(
+            config.ticks_to_max,
+            config.get_movement_delay(state.movement.repeat),
+        );
         assert!(state.movement.deadline.is_some());
     }
 
@@ -1015,7 +1080,10 @@ mod test {
         let mut state = MouseState::new();
         let config = default_config();
         state.process(HidKeyCode::MouseWheelUp, true, &config);
-        assert!(state.report.wheel < 0, "WheelUp should produce negative wheel");
+        assert!(
+            state.report.wheel < 0,
+            "WheelUp should produce negative wheel"
+        );
         assert_eq!(state.report.pan, 0);
     }
 
@@ -1024,7 +1092,35 @@ mod test {
         let mut state = MouseState::new();
         let config = default_config();
         state.process(HidKeyCode::MouseWheelRight, true, &config);
-        assert!(state.report.pan > 0, "WheelRight should produce positive pan");
+        assert!(
+            state.report.pan > 0,
+            "WheelRight should produce positive pan"
+        );
         assert_eq!(state.report.wheel, 0);
+    }
+}
+
+#[cfg(test)]
+mod safety_tests {
+    use super::*;
+    #[test]
+    fn orphan_releases_never_create_motion() {
+        let mut s = MouseState::new();
+        let c = MouseKeyConfig::default();
+        for key in [
+            HidKeyCode::MouseLeft,
+            HidKeyCode::MouseRight,
+            HidKeyCode::MouseUp,
+            HidKeyCode::MouseDown,
+            HidKeyCode::MouseWheelUp,
+            HidKeyCode::MouseWheelLeft,
+        ] {
+            s.process(key, false, &c);
+            assert_eq!(s.report.x, 0);
+            assert_eq!(s.report.y, 0);
+            assert_eq!(s.report.wheel, 0);
+            assert_eq!(s.report.pan, 0);
+            assert!(s.next_deadline().is_none());
+        }
     }
 }

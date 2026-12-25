@@ -1,6 +1,9 @@
 //! Bounded, transport-independent state for the Panda split extension.
 //! Legacy peers keep their original packets; extensions are sent after Hello.
-pub const CAPABILITIES: u8 = 0x0f; // ACK palette, system settings, clock, test state
+pub const BASE_CAPABILITIES: u8 = 0x0f;
+pub const STATS_CAPABILITY: u8 = 0x10;
+pub const LIGHTING_CAPABILITY: u8 = 0x20;
+pub const CAPABILITIES: u8 = BASE_CAPABILITIES | STATS_CAPABILITY | LIGHTING_CAPABILITY;
 pub const PALETTE_BYTES: usize = 108;
 pub const PART_BYTES: usize = 27;
 pub const PARTS: u8 = 4;
@@ -45,6 +48,15 @@ impl PaletteTx {
         self.data = None;
         self.acked = true;
         self.part = PARTS;
+    }
+    pub fn matches(&self, data: &[u8; PALETTE_BYTES]) -> bool {
+        self.data.as_ref() == Some(data)
+    }
+    /// Keep a generation stable through its ACK; the caller retains latest desired bytes.
+    pub fn offer(&mut self, data: [u8; PALETTE_BYTES]) {
+        if self.confirmed() {
+            self.update(data);
+        }
     }
     pub fn confirmed(&self) -> bool {
         self.acked

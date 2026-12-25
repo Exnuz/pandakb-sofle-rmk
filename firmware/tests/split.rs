@@ -201,3 +201,19 @@ fn version_announcement_is_distinct_from_host_commands() {
     assert!(!maintenance::receiver_announcement_reply(&reply));
     assert!(!maintenance::receiver_announcement_reply(&[0; 32]));
 }
+
+#[test]
+fn moving_palette_waits_for_ack_then_offers_latest_without_starvation() {
+    let mut tx = sync::PaletteTx::new();
+    tx.offer(palette(1));
+    let chunks = parts(&mut tx, 0);
+    for n in 2..20 {
+        tx.offer(palette(n));
+        assert!(!tx.confirmed());
+        assert!(tx.matches(&palette(1)));
+    }
+    assert!(tx.acknowledge(chunks[0].0, sync::checksum(&palette(1))));
+    tx.offer(palette(19));
+    assert!(tx.matches(&palette(19)));
+    assert_eq!(parts(&mut tx, 30)[0].0, chunks[0].0.wrapping_add(1));
+}

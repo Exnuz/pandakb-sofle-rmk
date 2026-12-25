@@ -1,0 +1,126 @@
+//! Append journal in an explicitly reserved application-tail partition.
+//! Commit marker is last; recycling a page never erases the latest valid copy.
+use crate::panda_stats_model::Progress;
+pub const BASE: u32 = 0xDC000;
+pub const PAGE: usize = 4096;
+pub const PAGES: usize = 4;
+pub const RECORD: usize = 128;
+pub const PER_PAGE: usize = PAGE / RECORD;
+pub const SLOTS: usize = PER_PAGE * PAGES;
+const BODY: usize = 36;
+const _: () = core::assert!(BASE as usize + PAGES * PAGE == 0xE0000);
+#[repr(align(4))]
+struct Buffer([u8; RECORD]);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Located {
+    pub slot: usize,
+    pub sequence: u32,
+    pub progress: Progress,
+}
+fn checksum(data: &[u8; RECORD]) -> u32 {
+    let mut covered = [0; 28];
+    covered[..8].copy_from_slice(&data[4..12]);
+    covered[8..].copy_from_slice(&data[16..BODY]);
+    crate::panda_record::crc(&covered)
+}
+pub fn encode(progress: Progress, sequence: u32) -> [u8; RECORD] {
+    let mut data = [255; RECORD];
+    data[..4].copy_from_slice(b"PKS1");
+    data[4..8].copy_from_slice(&sequence.to_le_bytes());
+    data[8..12].copy_from_slice(&20u32.to_le_bytes());
+    data[16..20].copy_from_slice(&progress.total.to_le_bytes());
+    data[20..24].copy_from_slice(&progress.lifetime_secs.to_le_bytes());
+    data[24..26].copy_from_slice(&progress.best.to_le_bytes());
+    data[26..28].copy_from_slice(&progress.achievements.to_le_bytes());
+    data[28] = progress.page.min(3);
+    data[29..32].copy_from_slice(&[1, 0, 0]);
+    data[32..36].copy_from_slice(&progress.physical.to_le_bytes());
+    let crc = checksum(&data);
+    data[12..16].copy_from_slice(&crc.to_le_bytes());
+    data[RECORD - 4..].fill(0);
+    data
+}
+pub fn decode(data: &[u8; RECORD]) -> Option<(u32, Progress)> {
+    if data[..4] != *b"PKS1"
+        || data[8..12] != 20u32.to_le_bytes()
+        || data[RECORD - 4..] != [0; 4]
+        || data[28] > 3
+        || data[29..32] != [1, 0, 0]
+        || u32::from_le_bytes(data[12..16].try_into().unwrap()) != checksum(data)
+    {
+        return None;
+    }
+    Some((
+        u32::from_le_bytes(data[4..8].try_into().unwrap()),
+        Progress {
+            physical: u32::from_le_bytes(data[32..36].try_into().unwrap()),
+            total: u32::from_le_bytes(data[16..20].try_into().unwrap()),
+            lifetime_secs: u32::from_le_bytes(data[20..24].try_into().unwrap()),
+            best: u16::from_le_bytes(data[24..26].try_into().unwrap()),
+            achievements: u16::from_le_bytes(data[26..28].try_into().unwrap()),
+            page: data[28],
+        },
+    ))
+}
+#[cfg(feature = "storage")]
+pub async fn scan<F: embedded_storage_async::nor_flash::ReadNorFlash>(
+    flash: &mut F,
+) -> Result<Option<Located>, F::Error> {
+    let mut buffer = Buffer([255; RECORD]);
+    let mut latest: Option<Located> = None;
+    for slot in 0..SLOTS {
+        flash
+            .read(BASE + (slot * RECORD) as u32, &mut buffer.0)
+            .await?;
+        if let Some((sequence, progress)) = decode(&buffer.0) {
+            if latest.is_none_or(|old| crate::panda_record::newer(sequence, old.sequence)) {
+                latest = Some(Located {
+                    slot,
+                    sequence,
+                    progress,
+                });
+            }
+        }
+    }
+    Ok(latest)
+}
+#[cfg(feature = "storage")]
+pub async fn append<F: embedded_storage_async::nor_flash::NorFlash>(
+    flash: &mut F,
+    progress: Progress,
+) -> Result<bool, F::Error> {
+    // Rescan even after a failed write: an error can be reported after a commit
+    // reached flash, so retrying a cached sequence would create ambiguous ties.
+    let latest = scan(flash).await?;
+    if latest.is_some_and(|last| last.progress == progress) {
+        return Ok(true);
+    }
+    let mut slot = latest.map_or(0, |last| (last.slot + 1) % SLOTS);
+    let mut buffer = Buffer([255; RECORD]);
+    for _ in 0..SLOTS {
+        if slot % PER_PAGE == 0 {
+            // The next page is distinct from the newest committed page.
+            core::assert!(latest.is_none_or(|last| last.slot / PER_PAGE != slot / PER_PAGE));
+            let page = BASE + (slot / PER_PAGE * PAGE) as u32;
+            flash.erase(page, page + PAGE as u32).await?;
+            break;
+        }
+        flash
+            .read(BASE + (slot * RECORD) as u32, &mut buffer.0)
+            .await?;
+        if buffer.0.iter().all(|byte| *byte == 255) {
+            break;
+        }
+        slot = (slot + 1) % SLOTS;
+    }
+    let sequence = latest.map_or(1, |last| last.sequence.wrapping_add(1));
+    buffer.0 = encode(progress, sequence);
+    let address = BASE + (slot * RECORD) as u32;
+    flash.write(address, &buffer.0[..BODY]).await?;
+    flash
+        .write(address + (RECORD - 4) as u32, &buffer.0[RECORD - 4..])
+        .await?;
+    let mut verify = Buffer([255; RECORD]);
+    flash.read(address, &mut verify.0).await?;
+    Ok(decode(&verify.0) == Some((sequence, progress)))
+}

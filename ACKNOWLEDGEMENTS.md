@@ -5,7 +5,7 @@ This document records which work was used, which work served as a reference,
 and which components belong to historical versions. It supplements the actual
 copyright and license notices rather than replacing them.
 
-Historical tags and the current RC8.4 candidate have different contents. RP2040/QMK, nRF52840/RMK and the independent color
+Historical tags and the current RC9.5 candidate have different contents. RP2040/QMK, nRF52840/RMK and the independent color
 editor are separate packages. Attribution here does not establish hardware
 compatibility or permission to relicense another author's contribution.
 
@@ -32,6 +32,15 @@ compatibility or permission to relicense another author's contribution.
 | Panda Sofle firmware metadata | The independent editor's board-map JSON derives from the firmware LED/matrix coordinates and retains separate GPL attribution. Original editor code and board data have separate license notices. | [PandaKB source](https://github.com/PandaKBLab/QMK-firmware-for-keyboards/tree/887274498cfcbe5d531be4a9f612e5984780e8a2/sofle/sofle) |
 
 ## Graphics and display work
+
+The RC9.5 companion, clothing, award cards, motion and timeline are original
+project pixel drawings and Rust implementations. The keyboard pet interaction
+was inspired by [Luna](https://github.com/HellSingCoder/LimeKeyboard#keyboard-pet-luna).
+Other design references include [vertical OLED animations](https://github.com/marekpiechut/qmk-animations),
+[ZMK display widgets](https://zmk.dev/docs/config/displays) and
+[QMK display menu](https://github.com/drashna/qmk_modules/tree/main/display_menu).
+These references contributed ideas only. No external sprite sheets or menu
+implementations are included in the new renderer.
 
 | Project or contributor | Contribution to this project | Source |
 | --- | --- | --- |

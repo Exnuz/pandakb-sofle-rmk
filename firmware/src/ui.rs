@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) Exnuz and contributors
 //! Physical OLED/RGB adapter for the approved PandaKB interface.
-#[path = "assets.rs"]
-mod assets;
 #[path = "display_update.rs"]
 mod display_update;
 #[path = "pixel_font.rs"]
 mod pixel_font;
 #[path = "render.rs"]
 mod render;
+#[path = "transition.rs"]
+mod transition;
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use embassy_nrf::{
     Peri, bind_interrupts,
@@ -88,13 +88,10 @@ async fn display(
 }
 fn led_frame(mode: u8, bright: u8, layer: u8, tick: u64) -> [[u8; 3]; 36] {
     core::array::from_fn(|i| {
-        if mode == 8 && env!("CARGO_BIN_NAME") == "right" {
-            core::array::from_fn(|c| {
-                (rmk::panda_colors::REMOTE[i * 3 + c].load(Relaxed) as u32
-                    * bright.min(100) as u32
-                    * 48
-                    / (255 * 100)) as u8
-            })
+        if matches!(mode, 8 | 9) && env!("CARGO_BIN_NAME") == "right" {
+            let raw = core::array::from_fn(|c| rmk::panda_colors::REMOTE[i * 3 + c].load(Relaxed));
+            rmk::panda_lighting::overlays(raw, i, tick)
+                .map(|v| (v as u32 * bright.min(100) as u32 * 48 / (255 * 100)) as u8)
         } else {
             rmk::panda_lighting::color(mode, bright, layer, tick, i)
         }
@@ -132,8 +129,29 @@ fn phase_tick(now: u32, left: bool) -> u32 {
         now.wrapping_add(system::PHASE_OFFSET.load(Relaxed))
     }
 }
-fn system_model(page: u8, eco: bool) -> render::SystemModel {
+fn system_model(page: u8, eco: bool, now: u32, avg: u16) -> render::SystemModel {
+    let v = rmk::panda_stats::snapshot(now);
     render::SystemModel {
+        stats: render::Stats {
+            link_ms: 0,
+            avg,
+            physical: v.physical,
+            session_physical: v.session_physical,
+            total: v.total,
+            session: v.session,
+            active_secs: v.active_secs,
+            lifetime_secs: v.lifetime_secs,
+            best: v.best,
+            paws: v.paws,
+            action: v.action,
+            action_ms: v.action_ms,
+            idle_ms: v.idle_ms,
+            award: v.award,
+            award_ms: v.award_ms,
+            award_value: v.award_value,
+            page: v.page,
+            gear: system::GEAR.load(Relaxed),
+        },
         version: system::VERSION,
         right_version: system::RIGHT_VERSION.load(Relaxed),
         receiver_version: system::RECEIVER_VERSION.load(Relaxed),
@@ -157,7 +175,7 @@ fn system_model(page: u8, eco: bool) -> render::SystemModel {
         lines: if page == 0 {
             [""; 12]
         } else {
-            core::array::from_fn(|index| system::menu_line(page, index as u8))
+            core::array::from_fn(|index| state::menu_line(page, index as u8))
         },
     }
 }
@@ -178,6 +196,7 @@ pub async fn start(
     let mut cfg = spim::Config::default();
     cfg.frequency = spim::Frequency::M4;
     let spi = spim::Spim::new_txonly_nosck(spi, UiIrqs, mosi, cfg);
+    rmk::panda_stats::set_primary(env!("CARGO_BIN_NAME") == "left");
     spawner.spawn(ui_task(i2c, power).unwrap());
     spawner.spawn(rgb_task(spi).unwrap());
     Timer::after_millis(400).await;
@@ -187,10 +206,15 @@ async fn rgb_task(mut spi: spim::Spim<'static>) {
     let left = env!("CARGO_BIN_NAME") == "left";
     let mut previous = None;
     let mut previous_key = None;
+    let mut blend = transition::LayerBlend::new();
     let mut fade = display_update::LinkFade::new();
     loop {
         let started = Instant::now();
         let now = started.as_millis() as u32;
+        rmk::panda_lighting::set_battery(match state::battery() {
+            BatteryStatus::Available { level, .. } => level,
+            _ => None,
+        });
         let connected = left || rmk::DIAGNOSTIC_SPLIT.load(Relaxed);
         let testing = system::TEST.load(Relaxed) && connected;
         let page = if testing {
@@ -200,22 +224,36 @@ async fn rgb_task(mut spi: spim::Spim<'static>) {
         } else {
             0
         };
+        let settings = power_settings();
+        let activity = system::LAST_ACTIVITY.load(Relaxed);
+        let requested = if testing {
+            20
+        } else {
+            state::BRIGHT.load(Relaxed)
+        };
         let mut plan = display_update::power_plan(
-            power_settings(),
+            settings,
             now,
-            system::LAST_ACTIVITY.load(Relaxed),
+            activity,
             state::usb_powered(),
             page,
-            if testing {
-                20
-            } else {
-                state::BRIGHT.load(Relaxed)
-            },
+            requested,
         );
+        if !testing {
+            plan.brightness = transition::rgb_brightness(
+                plan.brightness,
+                requested,
+                settings.mode,
+                plan.eco,
+                system::RGB_TIMEOUT.load(Relaxed),
+                now.wrapping_sub(activity),
+                page != 0,
+            );
+        }
         plan.brightness = (plan.brightness as u16 * fade.factor(now, connected) as u16 / 100) as u8;
         let mode = if testing { 3 } else { state::RGB.load(Relaxed) };
         let layer = state::LAYER.load(Relaxed);
-        let tick = if mode == 8 {
+        let tick = if matches!(mode, 8 | 9) {
             phase_tick(now, left) as u64
         } else {
             display_update::animation_tick(phase_tick(now, left), plan.animation, plan.eco)
@@ -232,12 +270,40 @@ async fn rgb_task(mut spi: spim::Spim<'static>) {
             tick,
             !left,
         );
+        let blend_step = blend.step(
+            now,
+            layer,
+            mode == 1 && plan.brightness != 0 && plan.animation != 2,
+            previous.as_ref(),
+        );
+        let ripple = if mode == 9 && plan.brightness > 0 {
+            if left {
+                (
+                    rmk::panda_lighting::REACTIVE_REVISION.load(Relaxed),
+                    rmk::panda_lighting::reactive_active(tick).then_some(now / 25),
+                )
+            } else {
+                (rmk::panda_colors::REVISION.load(Relaxed), None)
+            }
+        } else {
+            (0, None)
+        };
+        let key = (
+            key,
+            ripple,
+            rmk::panda_lighting::visual_key(tick),
+            testing,
+            blend_step,
+        );
         if previous_key != Some(key) {
-            let frame = if plan.brightness == 0 || mode == 4 {
+            let mut frame = if plan.brightness == 0 || mode == 4 {
                 [[0; 3]; 36]
+            } else if testing {
+                [[(plan.brightness as u16 * 48 / 100) as u8; 3]; 36]
             } else {
                 led_frame(mode, plan.brightness, layer, tick)
             };
+            blend.apply(&mut frame, blend_step, plan.brightness);
             if previous.as_ref() == Some(&frame) || write_leds(&mut spi, &frame).await {
                 previous = Some(frame);
                 previous_key = Some(key);
@@ -259,7 +325,7 @@ async fn rgb_task(mut spi: spim::Spim<'static>) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UiKey {
     Boot(bool),
-    Live(render::FrameKey, (i8, i8)),
+    Live(render::FrameKey),
 }
 #[embassy_executor::task]
 async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
@@ -269,6 +335,7 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
     let mut history = display_update::History::new();
     let mut smooth = display_update::SmoothWpm::new();
     let mut previous_key = None;
+    let mut wave = transition::Greeting::default();
     let mut panel_on = false;
     let mut panel_contrast = None;
     loop {
@@ -332,6 +399,7 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
             brightness: state::BRIGHT.load(Relaxed),
             history: &live_history,
         };
+        let link_ms = wave.age(now, left && !splash && link == 2);
         if !plan.awake {
             if panel_on {
                 if command(&mut i2c, &[0xAE]).await {
@@ -355,25 +423,22 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
                     initialized = false;
                 }
             }
-            let system = system_model(page, plan.eco);
+            let mut system = system_model(page, plan.eco, now, history.average());
+            system.stats.link_ms = link_ms;
             let key = if splash {
                 UiKey::Boot(left)
             } else {
-                UiKey::Live(render::frame_key(left, &model, &system, tick), plan.shift)
+                UiKey::Live(render::frame_key(left, &model, &system, tick))
             };
             if previous_key != Some(key) || !initialized {
                 let frame = if splash {
                     let mut f = render::Frame::new();
-                    f.center("RC8.8L", 36, 1);
+                    f.center("RC9.5", 36, 1);
                     f.center(if left { "LEFT" } else { "RIGHT" }, 52, 1);
                     f.hardware()
                 } else {
                     let f = render::Frame::draw_with_system(left, &model, &system, tick);
-                    if plan.shift == (0, 0) {
-                        f.hardware()
-                    } else {
-                        f.shifted(plan.shift.0, plan.shift.1).hardware()
-                    }
+                    f.hardware()
                 };
                 if frame == previous && initialized
                     || display(&mut i2c, &frame, &previous, &mut initialized, plan.contrast).await

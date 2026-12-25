@@ -89,6 +89,12 @@ fn open(page: u8) {
         13 => sys::TIMEOUT.load(Relaxed),
         14 => sys::MENU_TIMEOUT.load(Relaxed),
         15 => sys::ANIMATION.load(Relaxed),
+        16 => sys::GEAR.load(Relaxed).min(crate::panda_stats::unlocked()),
+        23 => crate::panda_input::GEAR.load(Relaxed),
+        24 => crate::panda_input::SCROLL.load(Relaxed),
+        25 => light::ZONE.load(Relaxed),
+        26 => sys::RGB_TIMEOUT.load(Relaxed),
+        27 => sys::DEBOUNCE.load(Relaxed),
         _ => 0,
     };
     SELECTION.store(selected, Relaxed);
@@ -97,12 +103,60 @@ fn open(page: u8) {
 }
 fn back() {
     open(match PAGE.load(Relaxed) {
-        2 | 4 | 5 => 1,
+        1 | 2 | 5 | 18 => 17,
+        4 => 1,
+        16 => 9,
+        19 | 21 => 5,
+        20 => 19,
+        22 => 2,
+        23 | 24 | 27 => 18,
+        25 | 26 => 22,
         3 => 2,
         6..=9 | 11 => 5,
         12..=15 => 9,
         _ => 0,
     });
+}
+pub fn menu_line(page: u8, index: u8) -> &'static str {
+    match (page, index) {
+        (19, 4) => match crate::panda_stats::SAVE_STATE.load(Relaxed) {
+            1 => "WAIT",
+            3 => "FAILED",
+            _ => "CLR XP",
+        },
+        (16, i @ 1..=4) if i > crate::panda_stats::unlocked() => {
+            ["", "LVL 20", "LVL 30", "LVL 50", "LVL 100"][i as usize]
+        }
+        (18, 2) => {
+            if crate::panda_input::ACCEL.load(Relaxed) {
+                "ACC ON"
+            } else {
+                "ACC OFF"
+            }
+        }
+        (18, 3) => {
+            if crate::panda_input::WIN_LOCK.load(Relaxed) {
+                "LOCK ON"
+            } else {
+                "LOCKOFF"
+            }
+        }
+        (22, 2) => {
+            if light::CAPS_INDICATOR.load(Relaxed) {
+                "CAPS ON"
+            } else {
+                "CAP OFF"
+            }
+        }
+        (22, 3) => {
+            if light::LOW_BATTERY.load(Relaxed) {
+                "BAT ON"
+            } else {
+                "BAT OFF"
+            }
+        }
+        _ => sys::menu_line(page, index),
+    }
 }
 fn contrast(next: bool) {
     let old = sys::CONTRAST.load(Relaxed);
@@ -126,7 +180,7 @@ pub async fn command(id: u8) {
         }
         13 | 14 => contrast(id == 13),
         15 => sys::POWER.store(if sys::POWER.load(Relaxed) == 1 { 0 } else { 1 }, Relaxed),
-        16 => open(if PAGE.load(Relaxed) == 0 { 1 } else { 0 }),
+        16 => open(if PAGE.load(Relaxed) == 0 { 17 } else { 0 }),
         17 => rotate(false),
         18 => rotate(true),
         19 => select().await,
@@ -138,6 +192,7 @@ pub async fn command(id: u8) {
         27 => open(7),
         28 => open(5),
         29 => open(10),
+        32 | 33 => crate::panda_stats::change_page(id == 32),
         30 | 31 => {
             light::profile((light::PROFILE.load(Relaxed) + if id == 30 { 1 } else { 4 }) % 5);
         }
@@ -186,7 +241,7 @@ pub async fn select() {
     touch();
     let choice = SELECTION.load(Relaxed);
     match PAGE.load(Relaxed) {
-        0 => open(1),
+        0 => open(17),
         1 => match choice {
             0..=3 => {
                 prefer(ConnectionType::Ble).await;
@@ -216,6 +271,7 @@ pub async fn select() {
             }
             5 => open(3),
             10 => open(11),
+            11 => open(22),
             _ => back(),
         },
         4 => {
@@ -235,10 +291,13 @@ pub async fn select() {
         5 => match choice {
             0..=5 => open(choice + 6),
             6 => {
+                sys::SAVE_STATE.store(3, Relaxed);
                 let ok = crate::panda_persist::save().await;
                 sys::SAVE_STATE.store(if ok { 1 } else { 2 }, Relaxed);
                 touch();
             }
+            7 => open(19),
+            8 => open(21),
             _ => back(),
         },
         8 => {
@@ -252,6 +311,7 @@ pub async fn select() {
                 sys::DISPLAY.fetch_xor(true, Relaxed);
             }
             1..=4 => open(choice + 11),
+            5 => open(16),
             _ => back(),
         },
         11 => {
@@ -277,6 +337,97 @@ pub async fn select() {
         15 => {
             if choice < 3 {
                 sys::ANIMATION.store(choice, Relaxed);
+            }
+            back();
+        }
+        16 => {
+            if choice == 5 {
+                back();
+            } else if choice <= crate::panda_stats::unlocked() {
+                sys::GEAR.store(choice, Relaxed);
+                open(0);
+            }
+        }
+        17 => open(
+            [1, 2, 9, 8, 18, 5]
+                .get(choice as usize)
+                .copied()
+                .unwrap_or(0),
+        ),
+        18 => match choice {
+            0 | 1 => open(23 + choice),
+            2 => {
+                crate::panda_input::ACCEL.fetch_xor(true, Relaxed);
+            }
+            3 => {
+                crate::panda_input::WIN_LOCK.fetch_xor(true, Relaxed);
+            }
+            4 => open(27),
+            _ => back(),
+        },
+        19 => match choice {
+            0..=3 => {
+                let current = crate::panda_stats::snapshot(now()).page.min(3);
+                for _ in 0..((choice + 4 - current) % 4) {
+                    crate::panda_stats::change_page(true);
+                }
+                open(0);
+            }
+            4 => match crate::panda_stats::SAVE_STATE.load(Relaxed) {
+                1 => {}
+                3 => {
+                    crate::panda_persist::save_stats().await;
+                }
+                _ => open(20),
+            },
+            _ => back(),
+        },
+        20 => {
+            if choice == 1 {
+                crate::panda_stats::reset();
+                sys::GEAR.store(0, Relaxed);
+            }
+            back();
+        }
+        21 => {
+            if choice == 1 {
+                crate::boot::jump_to_bootloader();
+            }
+            back();
+        }
+        22 => match choice {
+            0 => {
+                light::set_mode(9);
+                open(0);
+            }
+            1 => open(25),
+            2 => {
+                light::CAPS_INDICATOR.fetch_xor(true, Relaxed);
+            }
+            3 => {
+                light::LOW_BATTERY.fetch_xor(true, Relaxed);
+            }
+            4 => open(26),
+            _ => back(),
+        },
+        27 => {
+            if choice < 4 { sys::DEBOUNCE.store(choice, Relaxed); }
+            back();
+        }
+        26 => {
+            if choice < 4 {
+                sys::RGB_TIMEOUT.store(choice, Relaxed);
+            }
+            back();
+        }
+        page @ 23..=25 => {
+            if choice < 3 {
+                match page {
+                    23 => &crate::panda_input::GEAR,
+                    24 => &crate::panda_input::SCROLL,
+                    _ => &light::ZONE,
+                }
+                .store(choice, Relaxed);
             }
             back();
         }

@@ -115,6 +115,7 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
         let mut key_sub = KeyboardEvent::subscriber();
         let mut remote_palette = crate::panda_colors::RemotePalette::default();
         let mut palette_rx = super::panda_sync::PaletteRx::new();
+        let mut stats_rx = crate::panda_stats_model::RemoteRx::new();
         let mut modern = false;
         #[cfg(feature = "_ble")]
         let mut charging_state_sub = ChargingStateEvent::subscriber();
@@ -142,8 +143,8 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                     // Process split messages from the central
                     Ok(split_message) => match split_message {
                         SplitMessage::PandaHello { capabilities, .. } => {
-                            modern = capabilities & super::panda_sync::CAPABILITIES
-                                == super::panda_sync::CAPABILITIES;
+                            modern = capabilities & super::panda_sync::BASE_CAPABILITIES
+                                == super::panda_sync::BASE_CAPABILITIES;
                             if self
                                 .send(&SplitMessage::PandaHello {
                                     version: crate::panda_system::VERSION,
@@ -181,8 +182,62 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                             system::MENU_TIMEOUT.store(menu_timeout.min(3), Relaxed);
                             system::CONTRAST.store(contrast, Relaxed);
                             system::DISPLAY.store(flags & 1 != 0, Relaxed);
+                            system::RGB_TIMEOUT.store((flags >> 4) & 3, Relaxed);
+                            system::DEBOUNCE.store(flags >> 6, Relaxed);
                             system::TEST.store(flags & 2 != 0, Relaxed);
                             system::ANIMATION.store(animation.min(2), Relaxed);
+                        }
+                        SplitMessage::PandaLightingSettings { zone, flags } if modern => {
+                            use crate::panda_lighting as light;
+                            use core::sync::atomic::Ordering::Relaxed;
+                            light::ZONE.store(zone.min(2), Relaxed);
+                            light::CAPS_INDICATOR.store(flags & 1 != 0, Relaxed);
+                            light::LOW_BATTERY.store(flags & 2 != 0, Relaxed);
+                        }
+                        SplitMessage::PandaStatsCore {
+                            epoch,
+                            total,
+                            session,
+                            active_secs,
+                            lifetime_secs,
+                            best,
+                            achievements,
+                            page,
+                        } if modern => {
+                            let core = crate::panda_stats::Snapshot {
+                                total,
+                                session,
+                                active_secs,
+                                lifetime_secs,
+                                best,
+                                achievements: achievements as u32,
+                                page,
+                                ..Default::default()
+                            };
+                            if let Some((snapshot, time)) = stats_rx.core(epoch, core) {
+                                crate::panda_stats::receive(snapshot, time);
+                            }
+                        }
+                        SplitMessage::PandaStatsLive {
+                            epoch,
+                            physical,
+                            session_physical,
+                            award,
+                            award_value,
+                            award_ms,
+                        } if modern => {
+                            let now = embassy_time::Instant::now().as_millis() as u32;
+                            if let Some((snapshot, time)) = stats_rx.live(
+                                epoch,
+                                physical,
+                                session_physical,
+                                award,
+                                award_value,
+                                award_ms,
+                                now,
+                            ) {
+                                crate::panda_stats::receive(snapshot, time);
+                            }
                         }
                         SplitMessage::PandaTestState {
                             count,

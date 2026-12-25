@@ -129,6 +129,22 @@ class ProvenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'exactly'):
             validate_artifacts(manifest, files)
 
+    def test_stats_journal_is_outside_every_uf2(self):
+        from build_firmware import APP_START, APP_END
+        self.assertEqual(APP_START + 876 * 1024, APP_END)
+        self.assertEqual(APP_END + 4 * 4096, 0xE0000)
+        files = {f'PandaKB_Sofle_{role}_{RELEASE}.uf2': make_uf2({APP_START: 1, APP_END: 7})
+                 for role in EXPECTED_ROLES}
+        artifacts = [{'file': name, 'sha256': sha(data), 'bytes': len(data)} for name, data in files.items()]
+        with self.assertRaisesRegex(ValueError, 'address'):
+            validate_artifacts({'roles': list(EXPECTED_ROLES), 'artifacts': artifacts}, files)
+
+    def test_custom_keycode_order_preserves_existing_layouts(self):
+        keys = json.loads((Path(__file__).resolve().parents[1] / 'firmware/vial.json').read_text(encoding='utf-8'))['customKeycodes']
+        self.assertEqual(len(keys), 34)
+        self.assertEqual([keys[i]['name'] for i in [0, 8, 16, 26, 30, 31, 32, 33]],
+                         ['BT1', 'Dongle', 'Menu', 'Reserved 26', 'Profile +', 'Profile -', 'Stat Next', 'Stat Prev'])
+
     def test_zip_uses_captured_bytes_and_checks_contents(self):
         files = {'source/file.txt': b'captured'}
         data = zip_bytes(files)

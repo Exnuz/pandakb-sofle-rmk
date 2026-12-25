@@ -1,6 +1,17 @@
 //! Shared local display preferences and the public menu schema.
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering::Relaxed};
-pub const VERSION: u16 = 0x0808;
+pub const VERSION: u16 = 0x0905;
+pub static DEBOUNCE: AtomicU8 = AtomicU8::new(0);
+pub fn debounce_ms(default: u16) -> u16 {
+    match DEBOUNCE.load(Relaxed) {
+        1 => 5,
+        2 => 12,
+        3 => 16,
+        _ => default,
+    }
+}
+pub static RGB_TIMEOUT: AtomicU8 = AtomicU8::new(0);
+pub static GEAR: AtomicU8 = AtomicU8::new(0);
 pub static RIGHT_VERSION: AtomicU16 = AtomicU16::new(0);
 pub static RECEIVER_VERSION: AtomicU16 = AtomicU16::new(0);
 pub static RIGHT_BATTERY: AtomicU8 = AtomicU8::new(255);
@@ -43,6 +54,18 @@ pub fn menu_title(page: u8) -> &'static str {
         13 => "SLEEP",
         14 => "MENU",
         15 => "ANIM",
+        16 => "PET",
+        17 => "MENU",
+        18 => "INPUT",
+        19 => "STATS",
+        20 => "CLR XP?",
+        21 => "DFU L?",
+        22 => "LIGHT",
+        23 => "MOUSE",
+        24 => "SCROLL",
+        25 => "ZONE",
+        26 => "RGB OFF",
+        27 => "DEBOUNCE",
         _ => "",
     }
 }
@@ -53,18 +76,30 @@ pub fn lines(page: u8) -> &'static [&'static str] {
         ],
         2 => &[
             "GUIDE", "LAYER", "WAVE", "WHITE", "OFF", "BRIGHT", "SOLID", "BREATHE", "RAINBOW",
-            "PER KEY", "PROFILE", "BACK",
+            "PER KEY", "PROFILE", "MORE",
         ],
         4 => &["CANCEL", "RESET"],
         5 => &[
-            "VERSION", "BATTERY", "POWER", "DISPLAY", "TEST", "PROFILE", "SAVE", "BACK",
+            "VERSION", "BATTERY", "POWER", "DISPLAY", "TEST", "PROFILE", "SAVE", "STATS", "DFU L",
+            "BACK",
         ],
         8 => &["AUTO", "ECO", "NORMAL", "BACK"],
-        9 => &["OLED", "CONTRAST", "SLEEP", "MENU", "ANIM", "BACK"],
+        9 => &["OLED", "CONTRAST", "SLEEP", "MENU", "ANIM", "PET", "BACK"],
         11 => &["DEFAULT", "WORK", "GAMING", "NIGHT", "CUSTOM", "BACK"],
         13 => &["AUTO", "SHORT", "LONG", "NEVER", "BACK"],
         14 => &["30S", "10S", "60S", "NEVER", "BACK"],
         15 => &["NORMAL", "SLOW", "STILL", "BACK"],
+        16 => &["PLAIN", "GLASSES", "HEADSET", "CROWN", "TOP HAT", "BACK"],
+        17 => &["LINK", "LIGHT", "OLED", "POWER", "INPUT", "SYSTEM"],
+        18 => &["MOUSE", "SCROLL", "ACCEL", "WINLOCK", "DEBOUNCE", "BACK"],
+        19 => &["SPEED", "SESSION", "TOTAL", "LEVEL", "CLR XP", "BACK"],
+        20 | 21 => &["CANCEL", "CONFIRM"],
+        22 => &["RIPPLE", "ZONE", "CAPS", "LOW BAT", "SLEEP", "BACK"],
+        23 => &["SLOW", "NORMAL", "FAST", "BACK"],
+        24 => &["SLOW", "NORMAL", "FAST", "BACK"],
+        25 => &["ALL", "KEYS", "GLOW", "BACK"],
+        26 => &["AUTO", "20 SEC", "5 MIN", "NEVER", "BACK"],
+        27 => &["8 MS", "5 MS", "12 MS", "16 MS", "BACK"],
         _ => &[],
     }
 }
@@ -73,6 +108,7 @@ pub fn menu_line(page: u8, index: u8) -> &'static str {
         (5, 6) => match SAVE_STATE.load(Relaxed) {
             1 => "SAVED",
             2 => "FAILED",
+            3 => "WAIT",
             _ => "SAVE",
         },
         (9, 0) => {

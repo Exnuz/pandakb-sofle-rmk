@@ -197,9 +197,13 @@ pub fn diagnostic_key(row:u8,col:u8,pressed:bool) {
 }
 
 pub mod panda_system;
+pub mod panda_input;
 pub mod panda_ui;
 pub mod panda_lighting;
 pub mod panda_wpm;
+mod panda_stats_model;
+pub mod panda_stats_record;
+pub mod panda_stats;
 pub mod panda_maintenance;
 pub mod panda_colors;
 pub mod panda_reply;

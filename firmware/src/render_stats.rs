@@ -1,0 +1,378 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) Exnuz and contributors
+//! RC9.5 right-hand statistics and event cards, from the approved pixel layout.
+use super::{Frame, Model, SystemModel, level};
+use core::fmt::Write;
+
+fn fit(f: &mut Frame, text: &str, y: i16, largest: i16) {
+    let scale = largest.min(32 / Frame::text_width(text, 1).max(1)).max(1);
+    f.center(text, y, scale);
+}
+fn count(value: u32) -> heapless::String<16> {
+    let mut text = heapless::String::new();
+    if value <= 9_999_999 {
+        write!(text, "{}", value).ok();
+    } else {
+        write!(text, "{}M", value / 1_000_000).ok();
+    }
+    text
+}
+fn duration(seconds: u32) -> heapless::String<16> {
+    let mut text = heapless::String::new();
+    let hours = seconds / 3600;
+    let minutes = seconds / 60 % 60;
+    if hours >= 1000 {
+        write!(text, "{}H", hours).ok();
+    } else if hours > 0 {
+        write!(text, "{}H {}M", hours, minutes).ok();
+    } else {
+        write!(text, "{}M", minutes).ok();
+    }
+    text
+}
+pub(super) fn bars(history: &[u8; 30]) -> [u8; 15] {
+    core::array::from_fn(|i| history[i * 2].max(history[i * 2 + 1]))
+}
+pub(super) fn award_active(s: &SystemModel) -> bool {
+    (1..=4).contains(&s.stats.award) && s.stats.award_ms < 3500
+}
+pub(super) fn award_bar(ms: u16) -> u16 {
+    if ms >= 3500 {
+        0
+    } else {
+        (30 * (3500 - ms as u32)).div_ceil(3500) as u16
+    }
+}
+fn stamp(f: &mut Frame, rows: &[u16], width: i16, y: i16) {
+    let x = (32 - width * 2) / 2;
+    for (i, row) in rows.iter().enumerate() {
+        for j in 0..width {
+            if row & (1 << (width - 1 - j)) != 0 {
+                f.rect(x + j * 2, y + i as i16 * 2, 2, 2, true);
+            }
+        }
+    }
+}
+fn unlocked_gear(s: &SystemModel) -> u8 {
+    match s.stats.award_value {
+        1 | 20 => 1,
+        2 | 30 => 2,
+        3 | 50 => 3,
+        4 | 100 => 4,
+        _ => s.stats.gear,
+    }
+}
+fn gear_stamp(f: &mut Frame, gear: u8, y: i16) {
+    match gear {
+        1 => stamp(
+            f,
+            &[
+                0b01110001110,
+                0b11011011011,
+                0b10001110001,
+                0b10001010001,
+                0b10001010001,
+                0b01010001010,
+                0b00100000100,
+            ],
+            11,
+            y + 3,
+        ),
+        3 => stamp(
+            f,
+            &[
+                0b1000001000001,
+                0b1100011100011,
+                0b1110111110111,
+                0b1111111111111,
+                0b1111111111111,
+                0b1001001001001,
+                0b1111111111111,
+                0,
+                0b1111111111111,
+            ],
+            13,
+            y,
+        ),
+        4 => stamp(
+            f,
+            &[
+                0b0111111111110,
+                0b0110000000010,
+                0b0110000000010,
+                0b0110000000010,
+                0b0110000000010,
+                0b0111111111110,
+                0b0100000000010,
+                0b1111111111111,
+                0b1111111111111,
+            ],
+            13,
+            y,
+        ),
+        _ => stamp(
+            f,
+            &[
+                0b00011111000,
+                0b00100000100,
+                0b01000000010,
+                0b10000000001,
+                0b10100000101,
+                0b11100000111,
+                0b11100000111,
+                0b11100000111,
+                0b01100000110,
+            ],
+            11,
+            y,
+        ),
+    }
+}
+fn award(f: &mut Frame, s: &SystemModel) {
+    let age = if s.animation == 2 {
+        6
+    } else {
+        s.stats.award_ms / 100
+    };
+    let y = 31
+        + if age < 6 {
+            [4, 2, 0, -1, 0, 0][age as usize]
+        } else {
+            0
+        };
+    f.badge(
+        match s.stats.award {
+            1 => "LVL UP",
+            2 => "UNLOCK",
+            _ => "AWARD",
+        },
+        12,
+        true,
+    );
+    match s.stats.award {
+        1 => stamp(
+            f,
+            &[
+                0b00000100000,
+                0b00001110000,
+                0b00011111000,
+                0b11111111111,
+                0b01111111110,
+                0b00111111100,
+                0b00111111100,
+                0b01111011110,
+                0b01110001110,
+                0b01000000010,
+            ],
+            11,
+            y,
+        ),
+        2 => gear_stamp(f, unlocked_gear(s), y),
+        3 => stamp(
+            f,
+            &[
+                0b00111111100,
+                0b11111111111,
+                0b10111111101,
+                0b10111111101,
+                0b01111111110,
+                0b00011111000,
+                0b00001110000,
+                0b00000100000,
+                0b00001110000,
+                0b00111111100,
+            ],
+            11,
+            y,
+        ),
+        _ => stamp(
+            f,
+            &[
+                0b00111111100,
+                0b00100000100,
+                0b00111111100,
+                0b00111111000,
+                0b00111110000,
+                0b00100000000,
+                0b00100000000,
+                0b00100000000,
+                0b01110000000,
+                0b11111000000,
+            ],
+            11,
+            y,
+        ),
+    }
+    for i in 0..4 {
+        let x = if i % 2 != 0 { 28 } else { 1 };
+        let y = 28 + ((age + 7 * i) % 29) as i16;
+        f.rect(x, y, 3, 1, true);
+        f.rect(x + 1, y - 1, 1, 3, true);
+    }
+    match s.stats.award {
+        1 => {
+            fit(
+                f,
+                &count(if s.stats.award_value == 0 {
+                    level(s.stats.total)
+                } else {
+                    s.stats.award_value
+                }),
+                62,
+                4,
+            );
+            f.center("LEVEL", 91, 1);
+        }
+        2 => {
+            let gear = unlocked_gear(s);
+            f.center("NEW", 60, 1);
+            f.center(
+                match gear {
+                    1 => "GLASSES",
+                    2 => "HEADSET",
+                    3 => "CROWN",
+                    4 => "TOP HAT",
+                    _ => "GEAR",
+                },
+                72,
+                1,
+            );
+            let mut text = heapless::String::<12>::new();
+            write!(
+                text,
+                "LVL {}",
+                match gear {
+                    1 => 20,
+                    2 => 30,
+                    3 => 50,
+                    4 => 100,
+                    _ => 0,
+                }
+            )
+            .ok();
+            f.badge(&text, 88, false);
+        }
+        3 => {
+            fit(f, &count(s.stats.award_value), 62, 2);
+            f.center("WPM", 82, 1);
+            f.center("1 MIN", 94, 1);
+        }
+        _ => {
+            let (value, label, detail) = match s.stats.award_value {
+                1 => ("1K", "KEYS", "TOTAL"),
+                2 => ("1M", "KEYS", "TOTAL"),
+                3 => ("60", "WPM", "1 MIN"),
+                4 => ("100", "WPM", "1 MIN"),
+                5 => ("1", "HOUR", "ACTIVE"),
+                6 => ("100", "LEVEL", "REACHED"),
+                7 => ("BAMBOO", "PET", "LVL 5"),
+                8 => ("EMOTES", "PET", "LVL 10"),
+                _ => ("NEW", "AWARD", "RECORD"),
+            };
+            fit(f, value, 62, 2);
+            f.center(label, 84, 1);
+            f.center(detail, 96, 1);
+        }
+    }
+    f.rect(1, 109, award_bar(s.stats.award_ms) as i16, 1, true);
+}
+pub(super) fn draw(f: &mut Frame, m: &Model, s: &SystemModel) {
+    if award_active(s) {
+        award(f, s);
+        return;
+    }
+    match s.stats.page.min(3) {
+        1 | 2 => {
+            let all = s.stats.page == 2;
+            f.badge(if all { "TOTAL" } else { "SESSION" }, 12, true);
+            f.center("CHARS", 24, 1);
+            fit(f, &count(if all { s.stats.total } else { s.stats.session }),31,1);
+            f.center("KEYS", 39, 1);
+            fit(f, &count(if all { s.stats.physical } else { s.stats.session_physical }),46,1);
+            f.rect(2, 53, 28, 1, true);
+            f.center("ACTIVE", 60, 1);
+            fit(
+                f,
+                &duration(if all {
+                    s.stats.lifetime_secs
+                } else {
+                    s.stats.active_secs
+                }),
+                70,
+                1,
+            );
+            f.rect(2, 82, 28, 1, true);
+            f.center(if all { "BEST 1M" } else { "AVG WPM" }, 89, 1);
+            let number = if all {
+                s.stats.best as u32
+            } else if s.stats.active_secs == 0 {
+                0
+            } else {
+                (s.stats.session as u64 * 12 / s.stats.active_secs as u64).min(u32::MAX as u64)
+                    as u32
+            };
+            fit(f, &count(number), 100, 2);
+        }
+        3 => {
+            f.badge("LEVEL", 12, true);
+            fit(f, &count(level(s.stats.total)), 28, 4);
+            f.rect(0, 56, 32, 8, true);
+            f.rect(1, 57, 30, 6, false);
+            let progress = s.stats.total % 10000;
+            let fill = (progress * 28 / 10000) as i16;
+            if fill != 0 {
+                f.rect(2, 58, fill, 4, true);
+            }
+            let mut text = heapless::String::<16>::new();
+            write!(text, "{}/10K", progress).ok();
+            fit(f, &text, 69, 1);
+            f.center("TO NEXT", 84, 1);
+            if progress == 0 {
+                f.center("10K", 95, 2);
+            } else {
+                fit(f, &count(10000 - progress), 95, 2);
+            }
+        }
+        _ => {
+            f.center("WPM", 11, 1);
+            let mut text = heapless::String::<16>::new();
+            write!(text, "{:02}", m.wpm.min(999)).ok();
+            fit(f, &text, 20, 4);
+            f.text("60S", 0, 45, 1, true);
+            f.text("NOW", 32 - Frame::text_width("NOW", 1), 45, 1, true);
+            f.rect(13, 47, 5, 1, true);
+            f.rect(17, 46, 1, 3, true);
+            let values = bars(m.history);
+            let maximum = values.iter().copied().max().unwrap_or(0);
+            let scale = 180;
+            for (i, value) in values.iter().enumerate() {
+                let height = ((*value as u16).min(scale) * 34 + scale / 2) / scale;
+                if height > 0 {
+                    f.rect(1 + i as i16 * 2, 86 - height as i16, 1, height as i16, true);
+                }
+                if *value as u16 > scale {
+                    f.rect(i as i16 * 2, 50, 3, 1, true);
+                }
+            }
+            f.rect(0, 87, 32, 1, true);
+            text.clear();
+            write!(
+                text,
+                "AVG {}{}",
+                s.stats.avg.min(999),
+                if s.stats.avg > 999 { "+" } else { "" }
+            )
+            .ok();
+            fit(f, &text, 94, 1);
+            text.clear();
+            write!(
+                text,
+                "MAX {}{}",
+                maximum,
+                if maximum == 255 { "+" } else { "" }
+            )
+            .ok();
+            fit(f, &text, 105, 1);
+        }
+    }
+}

@@ -1,0 +1,539 @@
+//! Deterministic typing progress. Counts usages, never stores entered text.
+pub const LEVEL_KEYS: u32 = 10_000;
+pub const PAW_MS: u32 = 180;
+pub const AWARD_MS: u32 = 3500;
+pub const ACTIVE_MS: u32 = 5000;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub physical: u32,
+    pub total: u32,
+    pub lifetime_secs: u32,
+    pub best: u16,
+    pub achievements: u16,
+    pub page: u8,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    pub physical: u32,
+    pub session_physical: u32,
+    pub total: u32,
+    pub session: u32,
+    pub active_secs: u32,
+    pub lifetime_secs: u32,
+    pub best: u16,
+    pub paws: u8,
+    pub action: u8,
+    pub idle_ms: u32,
+    pub award: u8,
+    pub award_value: u32,
+    pub page: u8,
+    pub action_ms: u16,
+    pub award_ms: u16,
+    pub level: u32,
+    pub xp: u32,
+    pub xp_next: u32,
+    pub achievements: u32,
+    pub held_paws: u8,
+    pub paw_left_ms: u8,
+    pub paw_right_ms: u8,
+}
+pub fn level(total: u32) -> u32 {
+    1 + total / LEVEL_KEYS
+}
+pub fn unlocked(total: u32) -> u8 {
+    [20, 30, 50, 100]
+        .iter()
+        .filter(|threshold| level(total) >= **threshold)
+        .count() as u8
+}
+pub fn action_duration(action: u8) -> u32 {
+    match action {
+        1 => 525,
+        2 => 400,
+        3 | 4 => 500,
+        _ => 0,
+    }
+}
+pub fn achievement_label(id: u8) -> &'static str {
+    match id {
+        1 => "1K KEYS",
+        2 => "1M KEYS",
+        3 => "60 WPM",
+        4 => "100 WPM",
+        5 => "1 HOUR",
+        6 => "LV100",
+        7 => "BAMBOO",
+        8 => "EMOTES",
+        _ => "",
+    }
+}
+#[derive(Clone, Copy, Default)]
+struct Award {
+    kind: u8,
+    value: u32,
+}
+pub struct State {
+    pub progress: Progress,
+    pub session_physical: u32,
+    pub session: u32,
+    pub active_secs: u32,
+    pub revision: u32,
+    last_tick: u32,
+    last_input: u32,
+    last_text: u32,
+    has_input: bool,
+    has_text: bool,
+    active_remainder: u32,
+    held: u64,
+    paw_time: [u32; 2],
+    paw_known: u8,
+    action: u8,
+    action_at: u32,
+    minute: [u16; 61],
+    minute_sum: u32,
+    minute_slot: u8,
+    minute_remainder: u32,
+    minute_elapsed: u32,
+    award: Award,
+    award_at: u32,
+    queue: [Award; 8],
+    queue_len: u8,
+    last_speed_notice: u16,
+}
+impl State {
+    pub const fn new() -> Self {
+        Self {
+            progress: Progress {
+                physical: 0,
+                total: 0,
+                lifetime_secs: 0,
+                best: 0,
+                achievements: 0,
+                page: 0,
+            },
+            session_physical: 0,
+            session: 0,
+            active_secs: 0,
+            revision: 0,
+            last_tick: 0,
+            last_input: 0,
+            last_text: 0,
+            has_input: false,
+            has_text: false,
+            active_remainder: 0,
+            held: 0,
+            paw_time: [0; 2],
+            paw_known: 0,
+            action: 0,
+            action_at: 0,
+            minute: [0; 61],
+            minute_sum: 0,
+            minute_slot: 0,
+            minute_remainder: 0,
+            minute_elapsed: 0,
+            award: Award { kind: 0, value: 0 },
+            award_at: 0,
+            queue: [Award { kind: 0, value: 0 }; 8],
+            queue_len: 0,
+            last_speed_notice: 0,
+        }
+    }
+    pub fn restore(&mut self, progress: Progress) {
+        self.progress = Progress {
+            physical: progress.physical.saturating_add(self.session_physical),
+            total: progress.total.saturating_add(self.session),
+            lifetime_secs: progress.lifetime_secs.saturating_add(self.active_secs),
+            best: progress.best.max(self.progress.best),
+            achievements: progress.achievements | self.progress.achievements,
+            page: progress.page.min(3),
+        };
+        self.last_speed_notice = self.progress.best;
+        self.revision = self.revision.wrapping_add(1);
+    }
+    pub fn reset(&mut self, now: u32) {
+        let revision = self.revision.wrapping_add(1);
+        *self = Self::new();
+        self.last_tick = now;
+        self.revision = revision;
+    }
+    fn notify(&mut self, kind: u8, value: u32, now: u32) {
+        self.revision = self.revision.wrapping_add(1);
+        if self.award.kind == 0 {
+            self.award = Award { kind, value };
+            self.award_at = now;
+            return;
+        }
+        if kind == 3 {
+            if let Some(existing) = self.queue[..self.queue_len as usize]
+                .iter_mut()
+                .find(|award| award.kind == 3)
+            {
+                existing.value = value;
+                return;
+            }
+        }
+        if self.queue_len == 8 {
+            // Preserve level/unlock notifications over noisy record-speed notices.
+            if let Some(index) = self.queue.iter().position(|award| award.kind == 3) {
+                for i in index..7 {
+                    self.queue[i] = self.queue[i + 1];
+                }
+                self.queue_len = 7;
+            } else {
+                return;
+            }
+        }
+        self.queue[self.queue_len as usize] = Award { kind, value };
+        self.queue_len += 1;
+    }
+    fn achievements(&mut self, now: u32) {
+        let values = [
+            self.progress.total >= 1000,
+            self.progress.total >= 1_000_000,
+            self.progress.best >= 60,
+            self.progress.best >= 100,
+            self.progress.lifetime_secs >= 3600,
+            level(self.progress.total) >= 100,
+            level(self.progress.total) >= 5,
+            level(self.progress.total) >= 10,
+        ];
+        for (index, achieved) in values.into_iter().enumerate() {
+            let bit = 1 << index;
+            if achieved && self.progress.achievements & bit == 0 {
+                self.progress.achievements |= bit;
+                self.notify(4, index as u32 + 1, now);
+            }
+        }
+    }
+    pub fn advance(&mut self, now: u32) {
+        let elapsed = now.wrapping_sub(self.last_tick);
+        if self.has_text {
+            let age = self.last_tick.wrapping_sub(self.last_text);
+            let active = elapsed.min(ACTIVE_MS.saturating_sub(age));
+            let sum = self.active_remainder + active;
+            let secs = sum / 1000;
+            self.active_remainder = sum % 1000;
+            self.active_secs = self.active_secs.saturating_add(secs);
+            self.progress.lifetime_secs = self.progress.lifetime_secs.saturating_add(secs);
+            if secs != 0 {
+                self.revision = self.revision.wrapping_add(1);
+            }
+        }
+        self.last_tick = now;
+        let sum = self.minute_remainder as u64 + elapsed as u64;
+        let steps = sum / 1000;
+        self.minute_remainder = (sum % 1000) as u32;
+        self.minute_elapsed = self.minute_elapsed.saturating_add(elapsed).min(60_000);
+        if steps >= 61 {
+            self.minute.fill(0);
+            self.minute_sum = 0;
+            self.minute_slot = ((self.minute_slot as u64 + steps) % 61) as u8;
+        } else {
+            for _ in 0..steps {
+                self.minute_slot = (self.minute_slot + 1) % 61;
+                let slot = self.minute_slot as usize;
+                self.minute_sum -= self.minute[slot] as u32;
+                self.minute[slot] = 0;
+            }
+        }
+        if steps != 0 && self.minute_elapsed >= 60_000 {
+            // 60 completed seconds; the 61st bucket is the unfinished current second.
+            let wpm = ((self.minute_sum - self.minute[self.minute_slot as usize] as u32) / 5)
+                .min(u16::MAX as u32) as u16;
+            if wpm > self.progress.best {
+                self.progress.best = wpm;
+                self.revision = self.revision.wrapping_add(1);
+                if wpm >= self.last_speed_notice.saturating_add(5) {
+                    self.last_speed_notice = wpm;
+                    self.notify(3, wpm as u32, now);
+                }
+            }
+        }
+        if self.award.kind != 0 && now.wrapping_sub(self.award_at) >= AWARD_MS {
+            self.revision = self.revision.wrapping_add(1);
+            self.award = Award { kind: 0, value: 0 };
+            if self.queue_len != 0 {
+                self.award = self.queue[0];
+                for index in 1..self.queue_len as usize {
+                    self.queue[index - 1] = self.queue[index];
+                }
+                self.queue_len -= 1;
+                self.award_at = now;
+            }
+        }
+        self.achievements(now);
+    }
+    pub fn key(&mut self, row: u8, col: u8, pressed: bool, now: u32) {
+        self.advance(now);
+        if row >= 10 || col >= 6 {
+            return;
+        }
+        let bit = 1u64 << (row as usize * 6 + col as usize);
+        let was_down = self.held & bit != 0;
+        if was_down != pressed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        if pressed {
+            self.held |= bit;
+            if !was_down {
+                self.progress.physical = self.progress.physical.saturating_add(1);
+                self.session_physical = self.session_physical.saturating_add(1);
+                let side = usize::from(row >= 5);
+                self.paw_time[side] = now;
+                self.paw_known |= 1 << side;
+                self.has_input = true;
+                self.last_input = now;
+            }
+        } else {
+            self.held &= !bit;
+        }
+    }
+    pub fn encoder(&mut self, id: u8, clockwise: bool, pressed: bool, now: u32) {
+        self.advance(now);
+        if !pressed {
+            return;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        self.has_input = true;
+        self.last_input = now;
+        self.action = if clockwise { 3 } else { 4 };
+        self.action_at = now;
+        let side = usize::from(id != 0);
+        self.paw_time[side] = now;
+        self.paw_known |= 1 << side;
+    }
+    pub fn record(&mut self, usage: u8, text: bool, now: u32) {
+        self.advance(now);
+        if usage == 44 || usage == 42 {
+            self.action = if usage == 44 { 1 } else { 2 };
+            self.action_at = now;
+        }
+        if text || usage == 44 || usage == 42 {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        if !text {
+            return;
+        }
+        let previous_level = level(self.progress.total);
+        let previous_unlock = unlocked(self.progress.total);
+        self.progress.total = self.progress.total.saturating_add(1);
+        self.session = self.session.saturating_add(1);
+        let slot = self.minute_slot as usize;
+        let old = self.minute[slot];
+        self.minute[slot] = old.saturating_add(1);
+        self.minute_sum += (self.minute[slot] - old) as u32;
+        self.has_text = true;
+        self.last_text = now;
+        self.has_input = true;
+        self.last_input = now;
+        if unlocked(self.progress.total) > previous_unlock {
+            self.notify(2, unlocked(self.progress.total) as u32, now);
+        } else if level(self.progress.total) > previous_level {
+            self.notify(1, level(self.progress.total), now);
+        }
+        self.achievements(now);
+    }
+    pub fn change_page(&mut self, next: bool) {
+        self.progress.page = if next {
+            (self.progress.page + 1) % 4
+        } else {
+            (self.progress.page + 3) % 4
+        };
+        self.revision = self.revision.wrapping_add(1);
+    }
+    pub fn release_right(&mut self) {
+        self.held &= (1u64 << 30) - 1;
+        self.paw_known &= 1;
+        self.revision = self.revision.wrapping_add(1);
+    }
+    pub fn snapshot(&mut self, now: u32) -> Snapshot {
+        self.advance(now);
+        let held_paws =
+            u8::from(self.held & ((1u64 << 30) - 1) != 0) | (u8::from(self.held >> 30 != 0) << 1);
+        let age = |side: usize| {
+            if self.paw_known & (1 << side) != 0 {
+                now.wrapping_sub(self.paw_time[side]).min(255) as u8
+            } else {
+                255
+            }
+        };
+        let left = age(0);
+        let right = age(1);
+        let paws =
+            held_paws | u8::from((left as u32) < PAW_MS) | (u8::from((right as u32) < PAW_MS) << 1);
+        let action_age = now.wrapping_sub(self.action_at);
+        let action = if action_age < action_duration(self.action) {
+            self.action
+        } else {
+            0
+        };
+        let award = self.award.kind;
+        Snapshot {
+            physical: self.progress.physical,
+            session_physical: self.session_physical,
+            total: self.progress.total,
+            session: self.session,
+            active_secs: self.active_secs,
+            lifetime_secs: self.progress.lifetime_secs,
+            best: self.progress.best,
+            paws,
+            action,
+            idle_ms: if self.has_input {
+                now.wrapping_sub(self.last_input)
+            } else {
+                now
+            },
+            award,
+            award_value: if award != 0 { self.award.value } else { 0 },
+            page: self.progress.page,
+            action_ms: if action != 0 { action_age as u16 } else { 0 },
+            award_ms: if award != 0 {
+                now.wrapping_sub(self.award_at).min(u16::MAX as u32) as u16
+            } else {
+                0
+            },
+            level: level(self.progress.total),
+            xp: self.progress.total % LEVEL_KEYS,
+            xp_next: LEVEL_KEYS,
+            achievements: self.progress.achievements as u32,
+            held_paws,
+            paw_left_ms: left,
+            paw_right_ms: right,
+        }
+    }
+}
+
+/// Age a received snapshot locally; held paws stay up until the next event,
+/// while short pulses/actions/toasts expire even with no new BLE packets.
+pub fn age_snapshot(mut snapshot: Snapshot, elapsed: u32) -> Snapshot {
+    snapshot.idle_ms = snapshot.idle_ms.saturating_add(elapsed);
+    snapshot.paw_left_ms = (snapshot.paw_left_ms as u32)
+        .saturating_add(elapsed)
+        .min(255) as u8;
+    snapshot.paw_right_ms = (snapshot.paw_right_ms as u32)
+        .saturating_add(elapsed)
+        .min(255) as u8;
+    snapshot.paws = snapshot.held_paws
+        | u8::from((snapshot.paw_left_ms as u32) < PAW_MS)
+        | (u8::from((snapshot.paw_right_ms as u32) < PAW_MS) << 1);
+    if snapshot.action != 0 {
+        let age = (snapshot.action_ms as u32).saturating_add(elapsed);
+        if age >= action_duration(snapshot.action) {
+            snapshot.action = 0;
+            snapshot.action_ms = 0;
+        } else {
+            snapshot.action_ms = age as u16;
+        }
+    }
+    if snapshot.award != 0 {
+        let age = (snapshot.award_ms as u32).saturating_add(elapsed);
+        if age >= AWARD_MS {
+            snapshot.award = 0;
+            snapshot.award_value = 0;
+            snapshot.award_ms = 0;
+        } else {
+            snapshot.award_ms = age as u16;
+        }
+    }
+    snapshot
+}
+
+/// Atomic two-packet progress mirror. Incomplete/stale generations never apply.
+pub struct RemoteRx {
+    epoch: Option<u16>,
+    mask: u8,
+    snapshot: Snapshot,
+    received: u32,
+}
+impl RemoteRx {
+    pub const fn new() -> Self {
+        Self {
+            epoch: None,
+            mask: 0,
+            snapshot: Snapshot {
+                physical: 0,
+                session_physical: 0,
+                total: 0,
+                session: 0,
+                active_secs: 0,
+                lifetime_secs: 0,
+                best: 0,
+                paws: 0,
+                action: 0,
+                idle_ms: 0,
+                award: 0,
+                award_value: 0,
+                page: 0,
+                action_ms: 0,
+                award_ms: 0,
+                level: 1,
+                xp: 0,
+                xp_next: LEVEL_KEYS,
+                achievements: 0,
+                held_paws: 0,
+                paw_left_ms: 255,
+                paw_right_ms: 255,
+            },
+            received: 0,
+        }
+    }
+    fn begin(&mut self, epoch: u16) -> bool {
+        if let Some(current) = self.epoch {
+            if current != epoch {
+                if epoch.wrapping_sub(current) as i16 <= 0 {
+                    return false;
+                }
+                self.mask = 0;
+                self.epoch = Some(epoch);
+            }
+        } else {
+            self.epoch = Some(epoch);
+        }
+        true
+    }
+    pub fn core(&mut self, epoch: u16, value: Snapshot) -> Option<(Snapshot, u32)> {
+        if !self.begin(epoch) || self.mask & 1 != 0 {
+            return None;
+        }
+        self.snapshot.total = value.total;
+        self.snapshot.session = value.session;
+        self.snapshot.active_secs = value.active_secs;
+        self.snapshot.lifetime_secs = value.lifetime_secs;
+        self.snapshot.best = value.best;
+        self.snapshot.achievements = value.achievements;
+        self.snapshot.page = value.page.min(3);
+        self.snapshot.level = level(value.total);
+        self.snapshot.xp = value.total % LEVEL_KEYS;
+        self.mask |= 1;
+        self.complete()
+    }
+    pub fn live(
+        &mut self,
+        epoch: u16,
+        physical: u32,
+        session_physical: u32,
+        award: u8,
+        value: u32,
+        age: u16,
+        now: u32,
+    ) -> Option<(Snapshot, u32)> {
+        if !self.begin(epoch) || self.mask & 2 != 0 {
+            return None;
+        }
+        self.snapshot.physical = physical;
+        self.snapshot.session_physical = session_physical;
+        self.snapshot.award = if (1..=4).contains(&award) && (age as u32) < AWARD_MS {
+            award
+        } else {
+            0
+        };
+        self.snapshot.award_value = if self.snapshot.award != 0 { value } else { 0 };
+        self.snapshot.award_ms = if self.snapshot.award != 0 { age } else { 0 };
+        self.received = now;
+        self.mask |= 2;
+        self.complete()
+    }
+    fn complete(&self) -> Option<(Snapshot, u32)> {
+        (self.mask == 3).then_some((self.snapshot, self.received))
+    }
+}

@@ -1,0 +1,635 @@
+//! Standalone tests/preview of the actual RC9.5 renderer, without USB/BLE devices.
+#![allow(dead_code)]
+pub mod types {
+    pub use rmk_types::{ble, connection};
+}
+#[path = "../src/display_update.rs"]
+mod display_update;
+#[path = "../src/pixel_font.rs"]
+mod pixel_font;
+#[path = "../src/render.rs"]
+mod render;
+#[path = "../../rmk-ui-core/rmk/src/panda_system.rs"]
+mod system;
+use render::{Frame, Model, Stats, SystemModel, frame_key};
+
+fn model(history: &[u8; 30]) -> Model<'_> {
+    Model {
+        wpm: 54,
+        layer: 0,
+        mods: 0,
+        leds: 0,
+        battery: Some(84),
+        usb: false,
+        mode: 0,
+        link: 2,
+        page: 0,
+        selection: 0,
+        brightness: 20,
+        history,
+    }
+}
+fn settings() -> SystemModel {
+    SystemModel {
+        stats: Stats {
+            physical: 352408,
+            session_physical: 2896,
+            total: 299950,
+            session: 2640,
+            active_secs: 720,
+            lifetime_secs: 31320,
+            best: 100,
+            avg: 44,
+            ..Stats::default()
+        },
+        ..SystemModel::default()
+    }
+}
+fn pixel(f: &Frame, x: usize, y: usize) -> bool {
+    f.pixels[y / 8 * 32 + x] & (1 << (y % 8)) != 0
+}
+fn region(f: &Frame, x: usize, y: usize, w: usize, h: usize) -> Vec<bool> {
+    (y..y + h)
+        .flat_map(|yy| (x..x + w).map(move |xx| pixel(f, xx, yy)))
+        .collect()
+}
+
+#[test]
+fn layout_header_footer_and_physical_orientation() {
+    let h = [40; 30];
+    let m = model(&h);
+    let s = settings();
+    let base = Frame::draw_with_system(true, &m, &s, 0);
+    for mods in [0, 0x11, 0x22, 0x33] {
+        for gear in 0..5 {
+            for action in 0..5 {
+                let mut current = s;
+                current.stats.total = 999950;
+                current.stats.gear = gear;
+                current.stats.action = action;
+                current.stats.action_ms = 225;
+                let mut mm = model(&h);
+                mm.mods = mods;
+                let f = Frame::draw_with_system(true, &mm, &current, 900);
+                assert_eq!(region(&base, 0, 0, 32, 7), region(&f, 0, 0, 32, 7));
+                assert_eq!(region(&base, 0, 117, 32, 11), region(&f, 0, 117, 32, 11));
+                let hw = f.hardware();
+                for y in 0..128 {
+                    for x in 0..32 {
+                        assert_eq!(
+                            pixel(&f, x, y),
+                            hw[x / 8 * 128 + 127 - y] & (1 << (x % 8)) != 0
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let mut combined = settings();
+    combined.stats.total = 137;
+    combined.stats.idle_ms = 5500;
+    combined.stats.action = 1;
+    combined.stats.action_ms = 225;
+    let mut shifted = model(&h);
+    shifted.mods = 0x22;
+    assert_eq!(
+        region(&base, 0, 0, 32, 8),
+        region(
+            &Frame::draw_with_system(true, &shifted, &combined, 0),
+            0,
+            0,
+            32,
+            8
+        )
+    );
+}
+#[test]
+fn paws_follow_only_physical_side_not_wpm_or_modifiers() {
+    let h = [0; 30];
+    let mut m = model(&h);
+    m.wpm = 0;
+    let mut s = settings();
+    s.animation = 2;
+    let plain = Frame::draw_with_system(true, &m, &s, 0);
+    s.stats.paws = 1;
+    let left = Frame::draw_with_system(true, &m, &s, 0);
+    assert_ne!(region(&plain, 0, 37, 16, 19), region(&left, 0, 37, 16, 19));
+    assert_eq!(
+        region(&plain, 17, 37, 15, 19),
+        region(&left, 17, 37, 15, 19)
+    );
+    s.stats.paws = 2;
+    let right = Frame::draw_with_system(true, &m, &s, 0);
+    assert_ne!(
+        region(&plain, 17, 37, 15, 19),
+        region(&right, 17, 37, 15, 19)
+    );
+    assert_eq!(region(&plain, 0, 37, 16, 19), region(&right, 0, 37, 16, 19));
+    s.stats.paws = 0;
+    m.wpm = 200;
+    let fast = Frame::draw_with_system(true, &m, &s, 0);
+    assert_eq!(region(&plain, 0, 37, 32, 19), region(&fast, 0, 37, 32, 19));
+}
+#[test]
+fn accessories_unlock_exactly_at_their_levels_and_have_distinct_pixels() {
+    let h = [0; 30];
+    let m = model(&h);
+    let mut s = settings();
+    s.animation = 2;
+    s.stats.total = 999950;
+    let mut frames = Vec::new();
+    for gear in 0..5 {
+        s.stats.gear = gear;
+        let f = Frame::draw_with_system(true, &m, &s, 0);
+        assert!(!frames.contains(&f.pixels));
+        frames.push(f.pixels);
+    }
+    for (gear, threshold) in [(1, 190000), (2, 290000), (3, 490000), (4, 990000)] {
+        assert!(!render::gear_unlocked(gear, threshold - 1));
+        assert!(render::gear_unlocked(gear, threshold));
+    }
+    s.stats.total = 0;
+    s.stats.gear = 4;
+    assert_eq!(Frame::draw_with_system(true, &m, &s, 0).pixels, frames[0]);
+}
+#[test]
+fn menus_have_no_panda_and_keep_the_six_row_window() {
+    let h = [0; 30];
+    let mut m = model(&h);
+    m.page = 17;
+    let mut s = settings();
+    s.title = system::menu_title(17);
+    s.lines = core::array::from_fn(|i| system::menu_line(17, i as u8));
+    let plain = Frame::draw_with_system(true, &m, &s, 0);
+    s.stats = Stats {
+        total: 999950,
+        gear: 4,
+        paws: 3,
+        action: 1,
+        action_ms: 225,
+        award: 1,
+        award_value: 100,
+        award_ms: 700,
+        link_ms: 500,
+        idle_ms: 65000,
+        ..Stats::default()
+    };
+    assert_eq!(
+        plain.pixels,
+        Frame::draw_with_system(true, &m, &s, 800).pixels
+    );
+    assert_eq!(
+        frame_key(true, &m, &settings(), 0),
+        frame_key(
+            true,
+            &m,
+            &SystemModel {
+                stats: s.stats,
+                ..settings()
+            },
+            800
+        )
+    );
+    for count in 1..=12 {
+        for selected in 0..count {
+            let (a, b) = render::menu_window(count, selected as u8);
+            assert!(a <= selected && selected < b && b - a <= 6 && b <= count);
+        }
+    }
+}
+#[test]
+fn fixed_graph_has_overflow_marker_and_an_independent_mean() {
+    let mut h = [180; 30];
+    let m = model(&h);
+    let s = settings();
+    let base = Frame::draw_with_system(false, &m, &s, 0);
+    h[29] = 220;
+    let high = Frame::draw_with_system(false, &model(&h), &s, 0);
+    assert_ne!(region(&base, 28, 50, 4, 1), region(&high, 28, 50, 4, 1));
+    assert_eq!(region(&base, 29, 52, 1, 34), region(&high, 29, 52, 1, 34));
+    let different = Frame::draw_with_system(
+        false,
+        &model(&h),
+        &SystemModel {
+            stats: Stats { avg: 12, ..s.stats },
+            ..s
+        },
+        0,
+    );
+    assert_ne!(
+        region(&high, 0, 94, 32, 5),
+        region(&different, 0, 94, 32, 5)
+    );
+    assert_eq!(
+        region(&high, 0, 50, 32, 38),
+        region(&different, 0, 50, 32, 38)
+    );
+    assert_eq!(render::graph_scale(&h, 999), 180);
+}
+#[test]
+fn history_mean_excludes_empty_startup_and_uses_samples_not_bucket_peaks() {
+    let mut h = display_update::History::new();
+    assert_eq!(h.average(), 0);
+    h.update(0, 100);
+    assert_eq!(h.average(), 100);
+    h.update(500, 250);
+    assert_eq!(h.average(), 100);
+    h.update(1000, 0);
+    assert_eq!(h.average(), 50);
+    let mut rolling = display_update::History::new();
+    for sec in 0..=61 {
+        rolling.update(sec * 1000, sec as u16);
+    }
+    assert_eq!(rolling.average(), 31);
+    rolling.update(120000, 80);
+    assert_eq!(rolling.average(), 70);
+    rolling.update(121000, 81);
+    assert_eq!(rolling.average(), 80);
+}
+#[test]
+fn no_whole_screen_shift_in_any_power_policy() {
+    for mode in 0..3 {
+        for timeout in 0..4 {
+            for time in [0, 30000, 60000, 120000, 300000, 900000, u32::MAX] {
+                let p = display_update::power_plan(
+                    display_update::PowerSettings {
+                        mode,
+                        timeout,
+                        contrast: 95,
+                        display: true,
+                        animation: 0,
+                    },
+                    time,
+                    0,
+                    false,
+                    0,
+                    20,
+                );
+                assert_eq!(p.shift, (0, 0));
+            }
+        }
+    }
+}
+#[test]
+fn all_menu_pages_and_idle_gesture_boundaries_have_safe_cache_keys() {
+    let h = [40; 30];
+    let mut m = model(&h);
+    for page in 1..=26 {
+        m.page = page;
+        let s = SystemModel {
+            title: system::menu_title(page),
+            lines: core::array::from_fn(|i| system::menu_line(page, i as u8)),
+            ..settings()
+        };
+        for selection in 0..12 {
+            m.selection = selection;
+            let mut previous = None;
+            for tick in [0, 100, 350, 600, 1000] {
+                let key = frame_key(true, &m, &s, tick);
+                let frame = Frame::draw_with_system(true, &m, &s, tick);
+                if let Some((old, pixels)) = &previous {
+                    if *old == key {
+                        assert_eq!(*pixels, frame.pixels);
+                    }
+                }
+                previous = Some((key, frame.pixels));
+            }
+        }
+    }
+    m.page = 0;
+    for animation in 0..3 {
+        for total in [0, 41000, 100000] {
+            let mut previous = None;
+            for idle_ms in [
+                0, 1, 4999, 5000, 5001, 5199, 5200, 6999, 7000, 9999, 10000, 29999, 30000, 59999,
+                60000, 65000,
+            ] {
+                let s = SystemModel {
+                    animation,
+                    stats: Stats {
+                        total,
+                        idle_ms,
+                        ..settings().stats
+                    },
+                    ..settings()
+                };
+                let key = frame_key(true, &m, &s, 100);
+                let frame = Frame::draw_with_system(true, &m, &s, 100);
+                if let Some((old, pixels)) = &previous {
+                    if *old == key {
+                        assert_eq!(*pixels, frame.pixels);
+                    }
+                }
+                previous = Some((key, frame.pixels));
+            }
+        }
+    }
+}
+#[test]
+fn cache_hit_always_means_identical_pixels_across_age_boundaries() {
+    let h = [70; 30];
+    let mut m = model(&h);
+    let ages = [
+        0, 1, 50, 74, 75, 99, 100, 149, 150, 199, 200, 224, 225, 399, 400, 524, 525, 999, 1000,
+        1799, 1800, 1999, 2000, 3499, 3500,
+    ];
+    for left in [true, false] {
+        for page in 0..4 {
+            for action in 0..5 {
+                for award in 0..5 {
+                    let mut last = None;
+                    for age in ages {
+                        let mut s = settings();
+                        s.stats.page = page;
+                        s.stats.action = action;
+                        s.stats.action_ms = age;
+                        s.stats.award = award;
+                        s.stats.award_value = 2;
+                        s.stats.award_ms = age;
+                        s.stats.link_ms = age;
+                        s.stats.idle_ms = 5000 + age as u32;
+                        m.page = 0;
+                        let key = frame_key(left, &m, &s, age as u64);
+                        let frame = Frame::draw_with_system(left, &m, &s, age as u64);
+                        if let Some((old_key, old_frame)) = &last {
+                            if *old_key == key {
+                                assert_eq!(*old_frame, frame.pixels);
+                            }
+                        }
+                        last = Some((key, frame.pixels));
+                    }
+                }
+            }
+        }
+    }
+    let s = settings();
+    let mut nearby = s;
+    nearby.stats.idle_ms = 1;
+    assert_eq!(frame_key(true, &m, &s, 0), frame_key(true, &m, &nearby, 0));
+}
+#[test]
+fn award_cards_are_distinct_and_end_at_3500ms() {
+    let h = [0; 30];
+    let m = model(&h);
+    let mut s = settings();
+    let regular = Frame::draw_with_system(false, &m, &s, 0);
+    let mut cards = Vec::new();
+    for award in 1..5 {
+        s.stats.award = award;
+        s.stats.award_value = if award == 1 {
+            30
+        } else if award == 2 {
+            2
+        } else if award == 3 {
+            100
+        } else {
+            7
+        };
+        s.stats.award_ms = 700;
+        let f = Frame::draw_with_system(false, &m, &s, 0);
+        assert!(!cards.contains(&f.pixels));
+        cards.push(f.pixels);
+        assert_eq!(region(&regular, 0, 0, 32, 7), region(&f, 0, 0, 32, 7));
+        assert_eq!(region(&regular, 0, 117, 32, 11), region(&f, 0, 117, 32, 11));
+        s.stats.award_ms = 3500;
+        assert_eq!(
+            Frame::draw_with_system(false, &m, &s, 0).pixels,
+            regular.pixels
+        );
+    }
+}
+
+fn svg(f: &Frame) -> String {
+    let mut out = String::from(
+        "<svg viewBox='0 0 32 128' xmlns='http://www.w3.org/2000/svg' shape-rendering='crispEdges'><rect width='32' height='128' fill='#030609'/><g fill='#edfbff'>",
+    );
+    for y in 0..128 {
+        let mut x = 0;
+        while x < 32 {
+            if !pixel(f, x, y) {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < 32 && pixel(f, x, y) {
+                x += 1;
+            }
+            out.push_str(&format!(
+                "<rect x='{start}' y='{y}' width='{}' height='1'/>",
+                x - start
+            ));
+        }
+    }
+    out.push_str("</g></svg>");
+    out
+}
+#[test]
+fn export_actual_framebuffer_preview() {
+    let Ok(path) = std::env::var("PANDA_RC95_PREVIEW") else {
+        return;
+    };
+    let h = core::array::from_fn(|i| {
+        [16, 24, 33, 55, 74, 60, 30, 18, 26, 37, 48, 66, 92, 76, 54][i / 2]
+    });
+    let mut examples: Vec<(&str, SystemModel, u8, u8, u8, u64)> = Vec::new();
+    let base = settings();
+    examples.push(("Home / speed", base, 0, 0, 0, 100));
+    for (gear, label) in [
+        (1, "Glasses · L20"),
+        (2, "Headset · L30"),
+        (3, "Crown · L50"),
+        (4, "Top hat · L100"),
+    ] {
+        examples.push((
+            label,
+            SystemModel {
+                stats: Stats {
+                    gear,
+                    total: 999950,
+                    ..base.stats
+                },
+                ..base
+            },
+            0,
+            0,
+            0,
+            100,
+        ));
+    }
+    for (paws, label) in [
+        (1, "Physical left paw"),
+        (2, "Physical right paw"),
+        (3, "Both paws"),
+    ] {
+        examples.push((
+            label,
+            SystemModel {
+                stats: Stats { paws, ..base.stats },
+                ..base
+            },
+            0,
+            0,
+            0,
+            100,
+        ));
+    }
+    for (mods, label) in [
+        (0x11, "Ctrl · hiding"),
+        (0x22, "Shift · ears"),
+        (0x33, "Ctrl + Shift"),
+    ] {
+        examples.push((label, base, mods, 0, 0, 100));
+    }
+    examples.push(("Caps", base, 0, 2, 0, 100));
+    for (action, label) in [
+        (1, "Space · jump"),
+        (2, "Backspace · shake"),
+        (3, "Encoder left"),
+        (4, "Encoder right"),
+    ] {
+        examples.push((
+            label,
+            SystemModel {
+                stats: Stats {
+                    action,
+                    action_ms: 225,
+                    ..base.stats
+                },
+                ..base
+            },
+            0,
+            0,
+            0,
+            100,
+        ));
+    }
+    for (total, label) in [
+        (0, "Yawn"),
+        (137, "Stretch"),
+        (274, "Scratch ear"),
+        (41000, "Bamboo · L5"),
+        (100000, "Emotes · L10"),
+    ] {
+        examples.push((
+            label,
+            SystemModel {
+                stats: Stats {
+                    idle_ms: 5500,
+                    total,
+                    ..base.stats
+                },
+                ..base
+            },
+            0,
+            0,
+            0,
+            100,
+        ));
+    }
+    examples.push((
+        "Connected · wave",
+        SystemModel {
+            stats: Stats {
+                link_ms: 500,
+                ..base.stats
+            },
+            ..base
+        },
+        0,
+        0,
+        0,
+        100,
+    ));
+    examples.push((
+        "Sleeping",
+        SystemModel {
+            stats: Stats {
+                idle_ms: 65000,
+                ..base.stats
+            },
+            ..base
+        },
+        0,
+        0,
+        0,
+        100,
+    ));
+    for (page, label) in [(1, "Session"), (2, "Lifetime"), (3, "Level progress")] {
+        examples.push((
+            label,
+            SystemModel {
+                stats: Stats { page, ..base.stats },
+                ..base
+            },
+            0,
+            0,
+            0,
+            100,
+        ));
+    }
+    for (award, value, label) in [
+        (1, 30, "Level up"),
+        (2, 2, "Unlock headset"),
+        (3, 100, "Minute speed award"),
+        (4, 7, "Bamboo achievement"),
+    ] {
+        examples.push((
+            label,
+            SystemModel {
+                stats: Stats {
+                    award,
+                    award_value: value,
+                    award_ms: 700,
+                    ..base.stats
+                },
+                ..base
+            },
+            0,
+            0,
+            0,
+            100,
+        ));
+    }
+    for (page, label) in [
+        (17, "Main menu · no panda"),
+        (2, "RGB menu · MORE"),
+        (6, "Versions"),
+        (7, "Batteries"),
+        (10, "Key test"),
+    ] {
+        let s = SystemModel {
+            title: system::menu_title(page),
+            lines: core::array::from_fn(|i| system::menu_line(page, i as u8)),
+            test_count: 60,
+            test_row: 9,
+            test_col: 5,
+            ..base
+        };
+        examples.push((label, s, 0, 0, page, 100));
+    }
+    let mut html = String::from(
+        "<!doctype html><meta charset='utf-8'><title>RC9.5 actual framebuffer preview</title><style>body{background:#121720;color:#e8f1fa;font:14px system-ui;margin:28px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}.card{background:#1d2633;border-radius:12px;padding:12px}.pair{display:flex;gap:22px;justify-content:center}svg{width:96px;height:384px;border:6px solid #060a10;image-rendering:pixelated}h2{font-size:14px}</style><h1>RC9.5 · actual Rust framebuffer</h1><p>Original approved panda layout. Fixed 0–180 WPM / 15 × 4-second bars. Logical 32×128 view; hardware rotation is tested separately. No hardware connected.</p><div class='grid'>",
+    );
+    for (label, s, mods, leds, page, tick) in examples {
+        let mut m = model(&h);
+        m.mods = mods;
+        m.leds = leds;
+        m.page = page;
+        m.selection = if page == 2 { 11 } else { 0 };
+        let l = Frame::draw_with_system(true, &m, &s, tick);
+        m.page = 0;
+        m.battery = Some(76);
+        let r = Frame::draw_with_system(false, &m, &s, tick);
+        html.push_str(&format!(
+            "<section class='card'><h2>{label}</h2><div class='pair'>{}{}</div></section>",
+            svg(&l),
+            svg(&r)
+        ));
+    }
+    html.push_str("</div>");
+    let path = std::path::Path::new(&path);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, html).unwrap();
+}

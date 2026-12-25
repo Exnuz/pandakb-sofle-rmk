@@ -27,6 +27,7 @@ static OVERRIDES: embassy_sync::blocking_mutex::Mutex<crate::RawMutex, Cell<[Rul
 
 enum SaveKind {
     Lighting,
+    Stats,
     Override { index: usize, rule: Rule },
 }
 
@@ -130,10 +131,21 @@ pub async fn share(flash: Flash) -> SharedFlash {
         });
     }
     READY.store(true, Relaxed);
+    crate::panda_stats::restore(&mut f).await;
     f
 }
 pub async fn save() -> bool {
     request(SaveKind::Lighting).await
+}
+pub async fn save_stats() -> bool {
+    request(SaveKind::Stats).await
+}
+pub(crate) async fn autosave_stats() -> bool {
+    crate::panda_stats::checkpoint(
+        &mut SharedFlash,
+        embassy_time::Instant::now().as_millis() as u32,
+    )
+    .await
 }
 
 pub fn with_overrides<T>(f: impl FnOnce(&[Rule; COUNT]) -> T) -> T {
@@ -165,7 +177,12 @@ async fn request(kind: SaveKind) -> bool {
 
 pub(crate) async fn commit(request: SaveRequest) {
     let result = match request.kind {
-        SaveKind::Lighting => write_lighting().await,
+        SaveKind::Lighting => {
+            let lighting = write_lighting().await;
+            let stats = autosave_stats().await;
+            lighting && stats
+        }
+        SaveKind::Stats => autosave_stats().await,
         SaveKind::Override { index, rule } => {
             let mut rules = with_overrides(|table| *table);
             rules[index] = rule;

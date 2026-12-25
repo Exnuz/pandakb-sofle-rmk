@@ -609,6 +609,16 @@
       "name": "Profile -",
       "title": "Profile -",
       "shortName": "Profile -"
+    },
+    {
+      "name": "Stat Next",
+      "title": "Next statistics page",
+      "shortName": "STAT NEXT"
+    },
+    {
+      "name": "Stat Prev",
+      "title": "Previous statistics page",
+      "shortName": "STAT PREV"
     }
   ],
   "rgb_matrix": {

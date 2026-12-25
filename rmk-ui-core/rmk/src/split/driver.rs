@@ -28,9 +28,20 @@ struct PandaSync {
     palette: Option<[u8; PALETTE_BYTES]>,
     part: u8,
     modern: bool,
+    stats_peer: bool,
+    lighting_peer: bool,
+    lighting_settings: Option<[u8; 2]>,
+    pending_lighting: Option<SplitMessage>,
+    stats_key: Option<[u32; 10]>,
+    stats_epoch: u16,
+    stats_due: Instant,
+    stats_refresh: Instant,
+    pending_stats_core: Option<SplitMessage>,
+    pending_stats_live: Option<SplitMessage>,
     tx: super::panda_sync::PaletteTx,
-    palette_key: Option<(u32, u8, u8, u64)>,
+    palette_key: Option<(u32, u32, u8, u8, u64, u8, u8, u8)>,
     blink: bool,
+    palette_active: bool,
     system: Option<[u8; 6]>,
     last_activity: u32,
     test: Option<[u8; 4]>,
@@ -51,9 +62,20 @@ impl PandaSync {
             palette: None,
             part: PALETTE_PARTS,
             modern: false,
+            stats_peer: false,
+            lighting_peer: false,
+            lighting_settings: None,
+            pending_lighting: None,
+            stats_key: None,
+            stats_epoch: 0,
+            stats_due: Instant::now(),
+            stats_refresh: Instant::now(),
+            pending_stats_core: None,
+            pending_stats_live: None,
             tx: super::panda_sync::PaletteTx::new(),
             palette_key: None,
             blink: false,
+            palette_active: false,
             system: None,
             last_activity: 0,
             test: None,
@@ -66,7 +88,10 @@ impl PandaSync {
     }
 
     fn hello(&mut self, capabilities: u8) {
-        if capabilities & super::panda_sync::CAPABILITIES == super::panda_sync::CAPABILITIES
+        self.stats_peer = capabilities & super::panda_sync::STATS_CAPABILITY != 0;
+        self.lighting_peer = capabilities & super::panda_sync::LIGHTING_CAPABILITY != 0;
+        if capabilities & super::panda_sync::BASE_CAPABILITIES
+            == super::panda_sync::BASE_CAPABILITIES
             && !self.modern
         {
             self.modern = true;
@@ -104,13 +129,17 @@ impl PandaSync {
                 return SplitMessage::PandaKeyColors((start / 3) as u8, bytes);
             }
             let wait_for_palette = self.modern
-                && !self.tx.confirmed()
+                && !self.palette_active
+                && !(self.tx.confirmed()
+                    && self.palette.as_ref().is_some_and(|p| self.tx.matches(p)))
                 && matches!(
                     self.pending_settings,
-                    Some(SplitMessage::PandaUiSettings { mode: 8, .. })
+                    Some(SplitMessage::PandaUiSettings { mode: 8 | 9, .. })
                 );
             if !wait_for_palette {
                 if let Some(settings) = self.pending_settings.take() {
+                    self.palette_active =
+                        matches!(settings, SplitMessage::PandaUiSettings { mode: 8 | 9, .. });
                     return settings;
                 }
             }
@@ -122,6 +151,15 @@ impl PandaSync {
             }
             if let Some(test) = self.pending_test.take() {
                 return test;
+            }
+            if let Some(settings) = self.pending_lighting.take() {
+                return settings;
+            }
+            if let Some(stats) = self.pending_stats_core.take() {
+                return stats;
+            }
+            if let Some(stats) = self.pending_stats_live.take() {
+                return stats;
             }
 
             self.ticker.next().await;
@@ -153,9 +191,16 @@ impl PandaSync {
             );
             let ([mode, brightness, layer, mods, leds, hue, sat, speed], wpm) = settings;
             if refresh || self.settings != Some(settings) {
+                if self.settings.is_none_or(|old| old.0[0] != mode) {
+                    self.palette_active = false;
+                }
                 self.settings = Some(settings);
                 self.pending_settings = Some(SplitMessage::PandaUiSettings {
-                    mode,
+                    mode: if mode == 9 && !self.lighting_peer {
+                        8
+                    } else {
+                        mode
+                    },
                     brightness,
                     layer,
                     mods,
@@ -166,11 +211,11 @@ impl PandaSync {
                     speed,
                 });
             }
-            if mode == 8 {
+            if mode == 8 || mode == 9 {
                 let revision = crate::panda_colors::REVISION.load(Relaxed);
                 if self
                     .palette_key
-                    .is_none_or(|key| key.0 != revision || key.1 != layer)
+                    .is_none_or(|key| key.0 != revision || key.2 != layer)
                 {
                     self.blink = (36..72).any(|led| {
                         crate::panda_colors::FLAGS[layer.min(7) as usize * 72 + led].load(Relaxed)
@@ -180,24 +225,43 @@ impl PandaSync {
                 }
                 let key = (
                     revision,
+                    if mode == 9 {
+                        lighting::REACTIVE_REVISION.load(Relaxed)
+                    } else {
+                        0
+                    },
                     layer,
                     leds,
-                    if self.blink { now.as_millis() / 800 } else { 0 },
+                    if mode == 9 {
+                        if lighting::reactive_active(now.as_millis()) {
+                            now.as_millis() / 30
+                        } else {
+                            0
+                        }
+                    } else if self.blink {
+                        now.as_millis() / 800
+                    } else {
+                        0
+                    },
+                    mode,
+                    hue,
+                    sat,
                 );
                 if self.palette_key != Some(key) || (!self.modern && refresh) {
                     self.palette_key = Some(key);
                     let mut palette = [0; PALETTE_BYTES];
                     for (index, rgb) in palette.chunks_exact_mut(3).enumerate() {
-                        rgb.copy_from_slice(&crate::panda_colors::color(
+                        rgb.copy_from_slice(&lighting::raw_color(
+                            mode,
                             layer,
-                            36 + index,
                             now.as_millis(),
+                            36 + index,
                         ));
                     }
                     if self.palette != Some(palette) || (!self.modern && refresh) {
                         self.palette = Some(palette);
                         if self.modern {
-                            self.tx.update(palette);
+                            self.tx.offer(palette);
                         } else {
                             self.part = 0;
                         }
@@ -209,9 +273,16 @@ impl PandaSync {
                 self.tx.clear();
             }
             if self.modern {
+                if let Some(palette) = self.palette {
+                    self.tx.offer(palette);
+                }
+            }
+            if self.modern {
                 use crate::panda_system as system;
                 let flags = u8::from(system::DISPLAY.load(Relaxed))
-                    | (u8::from(system::TEST.load(Relaxed)) << 1);
+                    | (u8::from(system::TEST.load(Relaxed)) << 1)
+                    | (system::RGB_TIMEOUT.load(Relaxed).min(3) << 4)
+                    | (system::DEBOUNCE.load(Relaxed).min(3) << 6);
                 let values = [
                     system::POWER.load(Relaxed),
                     system::TIMEOUT.load(Relaxed),
@@ -262,6 +333,60 @@ impl PandaSync {
                 } else {
                     self.test = None;
                     self.pending_test = None;
+                }
+                if self.lighting_peer {
+                    let values = [
+                        lighting::ZONE.load(Relaxed),
+                        u8::from(lighting::CAPS_INDICATOR.load(Relaxed))
+                            | (u8::from(lighting::LOW_BATTERY.load(Relaxed)) << 1),
+                    ];
+                    if heartbeat || self.lighting_settings != Some(values) {
+                        self.lighting_settings = Some(values);
+                        self.pending_lighting = Some(SplitMessage::PandaLightingSettings {
+                            zone: values[0],
+                            flags: values[1],
+                        });
+                    }
+                }
+                if self.stats_peer && now >= self.stats_due {
+                    self.stats_due = now + Duration::from_millis(100);
+                    let snapshot = crate::panda_stats::snapshot(now.as_millis() as u32);
+                    let key = [
+                        snapshot.total,
+                        snapshot.session,
+                        snapshot.active_secs,
+                        snapshot.lifetime_secs,
+                        snapshot.best as u32,
+                        snapshot.achievements,
+                        snapshot.page as u32,
+                        snapshot.physical,
+                        snapshot.award as u32,
+                        snapshot.award_value,
+                    ];
+                    if self.stats_key != Some(key) || now >= self.stats_refresh {
+                        self.stats_key = Some(key);
+                        self.stats_refresh = now + Duration::from_secs(1);
+                        self.stats_epoch = self.stats_epoch.wrapping_add(1);
+                        let epoch = self.stats_epoch;
+                        self.pending_stats_core = Some(SplitMessage::PandaStatsCore {
+                            epoch,
+                            total: snapshot.total,
+                            session: snapshot.session,
+                            active_secs: snapshot.active_secs,
+                            lifetime_secs: snapshot.lifetime_secs,
+                            best: snapshot.best,
+                            achievements: snapshot.achievements as u16,
+                            page: snapshot.page,
+                        });
+                        self.pending_stats_live = Some(SplitMessage::PandaStatsLive {
+                            epoch,
+                            physical: snapshot.physical,
+                            session_physical: snapshot.session_physical,
+                            award: snapshot.award,
+                            award_value: snapshot.award_value,
+                            award_ms: snapshot.award_ms,
+                        });
+                    }
                 }
             }
         }
@@ -364,6 +489,7 @@ fn update_slot(id: usize, f: impl FnOnce(&mut PeripheralSlot)) -> bool {
 pub(crate) fn set_peripheral_connected(id: usize, connected: bool) {
     crate::DIAGNOSTIC_SPLIT.store(connected, core::sync::atomic::Ordering::Relaxed);
     if id == 0 && !connected {
+        crate::panda_stats::right_disconnected();
         crate::panda_system::RIGHT_VERSION.store(0, Relaxed);
         crate::panda_system::RIGHT_BATTERY.store(255, Relaxed);
     }
