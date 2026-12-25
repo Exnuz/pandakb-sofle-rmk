@@ -180,7 +180,7 @@ export class Colors {
       if (layers[1] !== 8) throw new Error('Expected 8 firmware layers');
       const capability = await this.transport.exchange([2, 0xac], r => r[0] === 2 && r[1] === 0xac);
       const expected = [80, 67, 79, 76, 1, this.platform === 'qmk' ? 1 : 2, this.platform === 'qmk' ? 0 : 1, 8, 72, 1];
-      if (!expected.every((v, i) => capability[i + 2] === v)) throw new Error('Firmware needs Panda Colors capabilities v1. Install the matching prepared firmware.');
+      if (!expected.every((v, i) => capability[i + 2] === v)) throw new Error('Firmware needs color capabilities v1. Install the matching supported firmware.');
       this.colorTargetRole = capability[8] === 0 ? 'hardware-handed-qmk' : 'left-central';
       this.capability = { version: 1, layers: 8, ledsPerLayer: 72, ledMap: profile.map, flagWrite: this.platform === 'qmk' ? 'single' : 'chunked' };
       const snapshot = await this.readPalette();

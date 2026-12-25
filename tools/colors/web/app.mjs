@@ -168,7 +168,7 @@ $('export').onclick = () => {
   if (busy) return;
   pendingExportSnapshot = null;
   try {
-    download(project, `pandakb-${project.platform}-colors.json`); pendingExportSnapshot = JSON.stringify(project);
+    download(project, `keyboard-${project.platform}-colors.json`); pendingExportSnapshot = JSON.stringify(project);
     message('Project download started. Check the file in Downloads, then choose Confirm downloaded backup. The warning remains until you confirm.');
   } catch (error) { message(`Could not start the project download: ${error.message}. Your project remains in the editor.`); }
   render();
@@ -177,11 +177,11 @@ $('confirm-export').onclick = () => {
   if (busy || pendingExportSnapshot === null || pendingExportSnapshot !== JSON.stringify(project)) return;
   protectedSnapshot = pendingExportSnapshot; pendingExportSnapshot = null; render(); message('Downloaded backup confirmed for this project. Keep the file in a safe location.');
 };
-$('backup').onclick = () => download(backup, `pandakb-${backup.platform}-connection-backup.json`);
+$('backup').onclick = () => download(backup, `keyboard-${backup.platform}-connection-backup.json`);
 $('export-report').onclick = () => {
   if (busy) return;
   renderDiagnostics(); if (!lastDiagnostics) return;
-  download(lastDiagnostics, `pandakb-${project.platform}-operation-report.json`);
+  download(lastDiagnostics, `keyboard-${project.platform}-operation-report.json`);
   message('Operation report export started. This report does not include your palette or protect unexported project changes.');
 };
 $('import').onclick = () => { $('file').value = ''; $('file').click(); };

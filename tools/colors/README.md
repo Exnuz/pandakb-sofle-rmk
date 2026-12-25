@@ -1,9 +1,9 @@
-# PandaKB Colors
+# Keyboard Colors
 
 Version **0.2 local** is a local development candidate, not a hardware-verified
 release. Browser interaction and physical keyboard acceptance are still required.
 
-Independently authored WebHID editor for the existing PandaKB color protocol.
+Independently authored WebHID editor for supported keyboard color profiles.
 Original frontend and tools are MIT licensed. Board coordinate metadata retains
 GPL-2.0-or-later terms separately, with attribution in NOTICE.md. No code, HTML, decompressor or
 other assets from kolbenhans/qmk-webgui are included. Firmware retains its own
