@@ -1,0 +1,10 @@
+{
+  "package": "btuuid-0.1.1",
+  "declared_license": "MIT OR Apache-2.0",
+  "selected_license": "Apache-2.0",
+  "authors": [
+    "Embassy project contributors"
+  ],
+  "repository": "https://github.com/embassy-rs/btuuid",
+  "basis": "Published crate Cargo license declaration; packaged README and manifest retained. Standalone license file absent in the audited upstream tree."
+}

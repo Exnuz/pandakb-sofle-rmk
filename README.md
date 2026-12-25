@@ -1,10 +1,17 @@
 # PandaKB Sofle RMK
 
+UI RC8.3 uses MIT for the original application, with the Nordic components
+retaining their separate terms. The complete binary package includes all
+license notices. See [license scope](LICENSE-SCOPE.md) and
+[reviewed decision](docs/RC8.3-LICENSE-DECISION.md).
+
+
 UI RC8.2 replaces Luna and the QMK layer artwork with original Panda Face
 sprites and geometric tiles. Their source is `firmware/generate_assets.py`,
 with MIT terms in licenses/ORIGINAL-ASSETS-MIT.txt.
-The [source provenance analysis](docs/RC8.2-PROVENANCE.md) records the remaining
-GPL application declarations and the owner-reported shared-power result.
+The [historical RC8.2 analysis](docs/RC8.2-PROVENANCE.md) records the earlier
+GPL investigation and the owner-reported shared-power result. RC8.3 resolves
+the original application licensing as described above.
 
 UI RC8.1 release preparation adds read-only color capabilities for the independent
 PandaKB Colors editor. RP2040/Vial-QMK is a separate package. Existing UI RC8
@@ -49,9 +56,9 @@ Run `python tools/test_build_provenance.py` to check this safeguard.
 
 | Board | Firmware |
 | --- | --- |
-| Left half | `PandaKB_Sofle_LEFT_UI_RC8_2.uf2` |
-| Right half | `PandaKB_Sofle_RIGHT_UI_RC8_2.uf2` |
-| USB receiver | `PandaKB_Sofle_RECEIVER_UI_RC8_2.uf2` |
+| Left half | `PandaKB_Sofle_LEFT_UI_RC8_3.uf2` |
+| Right half | `PandaKB_Sofle_RIGHT_UI_RC8_3.uf2` |
+| USB receiver | `PandaKB_Sofle_RECEIVER_UI_RC8_3.uf2` |
 
 1. Back up your layout in Vial using **File → Save current layout**.
 2. Connect each board individually and double-press Reset to open the `NICENANO` drive.
@@ -60,8 +67,8 @@ Run `python tools/test_build_provenance.py` to check this safeguard.
 From RC7, update LEFT to get Key Overrides. From RC4–RC6, update both halves. From RC3 or earlier, update all 3 boards.
 
 For the independent editor through a receiver, update LEFT and RECEIVER to
-RC8.1. Prior RC8 binaries lack the new capabilities response. Binary publication
-is gated by [licensing issue 1](https://github.com/Exnuz/pandakb-sofle-rmk/issues/1).
+RC8.1. Prior RC8 binaries lack the new capabilities response. Binary publication uses the reviewed mixed-license bundle described in
+[licensing](docs/LICENSING.md).
 The existing release/verification.json describes the older RC8 binaries.
 New manifests are generated in build/uf2 and mark hardware acceptance pending.
 
@@ -74,3 +81,10 @@ Install `hidapi` with `python -m pip install hidapi` for the USB tools.
 - `cargo run --locked --manifest-path firmware/tests/Cargo.toml` runs the firmware logic tests on the host.
 
 See [RC8 verification](release/verification.json) and [third-party notices](THIRD_PARTY_NOTICES.md).
+
+## Package a GitHub prerelease
+
+After a successful build, run `python tools/package_release.py`. Publish both
+ZIP files and SHA256SUMS from build/release. Keep the license/notice files
+inside the firmware ZIP. The manifest explicitly records pending hardware
+acceptance. Source-only historical tags keep their prior licenses.

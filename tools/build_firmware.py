@@ -7,13 +7,14 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
 APP_START = 0x1000
 APP_END = 0xE0000
 UF2_FAMILY = 0xADA52840
-RELEASE = "UI_RC8_2"
+RELEASE = "UI_RC8_3"
 
 
 def source_hash(root):
@@ -94,6 +95,11 @@ def main():
     if rust_version.split()[1] != "1.99.1":
         raise SystemExit("This candidate requires Rust 1.99.1. Install/select that compiler before building.")
     target = args.target_dir.resolve()
+    subprocess.run([sys.executable, str(ROOT / 'tools/license_inventory.py')], check=True)
+    license_path = ROOT / 'build/license-inventory.json'
+    license_report = json.loads(license_path.read_text(encoding='utf-8'))
+    if license_report['packages_without_license_evidence']:
+        raise ValueError('Unresolved dependency licensing')
     env = {**os.environ, "CARGO_TARGET_DIR": str(target)}
     jobs = [
         ("0x5aca212f", [("left", "LEFT"), ("right", "RIGHT")]),
@@ -131,7 +137,7 @@ def main():
             data = bytes(memory.get(address, 255) for address in range(APP_START, max(memory) + 1))
             if struct.pack("<I", int(build_hash, 16)) not in data:
                 raise ValueError(f"Unexpected storage build hash for {role}")
-            if role != "RECEIVER" and b"RC8.2" not in data:
+            if role != "RECEIVER" and b"RC8.3" not in data:
                 raise ValueError(f"Unexpected display version for {role}")
             uf2 = make_uf2(memory)
             out = args.out / f"PandaKB_Sofle_{role}_{RELEASE}.uf2"
@@ -142,7 +148,9 @@ def main():
     manifest = {"release": RELEASE, "platform": "nrf52840-rmk", "source_tree_sha256": source,
                 "elf_sha256": stamp['elf_sha256'],
                 "compiler": rust_version, "roles": ["LEFT", "RIGHT", "RECEIVER"], "color_capabilities": 1,
-                "hardware_tested": False, "binary_publication_gate": "https://github.com/Exnuz/pandakb-sofle-rmk/issues/1",
+                "hardware_tested": False, "licensing": "MIT application with separately licensed Nordic components",
+                "license_inventory_sha256": hashlib.sha256(license_path.read_bytes()).hexdigest(),
+                "notice_bundle_sha256": license_report['notice_bundle_sha256'],
                 "artifacts": artifacts}
     (args.out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
     (args.out / 'SHA256SUMS').write_text(''.join(f"{a['sha256']}  {a['file']}\n" for a in artifacts), encoding='ascii')

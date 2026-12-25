@@ -1,13 +1,13 @@
 [package]
 name = "pandakb-sofle-rmk-diag"
 version = "0.2.0"
-authors = ["Haobo Gu <haobogu@outlook.com>"]
+authors = ["Exnuz", "Haobo Gu <haobogu@outlook.com>"]
 description = "Keyboard firmware written in Rust"
-homepage = "https://github.com/rmk-rs/rmk"
-repository = "https://github.com/rmk-rs/rmk"
+homepage = "https://github.com/Exnuz/pandakb-sofle-rmk"
+repository = "https://github.com/Exnuz/pandakb-sofle-rmk"
 readme = "../README.md"
 edition = "2024"
-license = "GPL-2.0-or-later"
+license = "MIT"
 
 [dependencies]
 embedded-graphics = "0.8"

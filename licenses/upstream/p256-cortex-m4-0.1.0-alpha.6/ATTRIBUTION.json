@@ -1,0 +1,10 @@
+{
+  "package": "p256-cortex-m4-0.1.0-alpha.6",
+  "declared_license": "MIT",
+  "selected_license": "MIT",
+  "authors": [
+    "Nicolas Stalder <n@stalder.io>"
+  ],
+  "repository": "https://github.com/ycrypto/p256-cortex-m4",
+  "basis": "Published crate Cargo license declaration; packaged README and manifest retained. Standalone license file absent in the audited upstream tree."
+}

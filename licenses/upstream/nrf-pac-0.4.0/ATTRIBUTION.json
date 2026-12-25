@@ -1,0 +1,8 @@
+{
+  "package": "nrf-pac-0.4.0",
+  "declared_license": "BSD-3-Clause",
+  "selected_license": "BSD-3-Clause",
+  "authors": [],
+  "repository": "https://github.com/embassy-rs/nrf-pac",
+  "basis": "Published crate Cargo license declaration; packaged README and manifest retained. Standalone license file absent in the audited upstream tree."
+}

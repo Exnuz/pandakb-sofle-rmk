@@ -1,67 +1,45 @@
-# Release licensing decisions
+# Licensing resolution for UI RC8.3
 
-RC8.2 update. The user authorized replacing Luna. The current assets.rs
-contains newly drawn Panda Face frames and original geometric layer tiles,
-generated from the included Python source under MIT. This replaces both Luna
-and BASE/RAISE/LOWER/ADJUST QMK artwork in this variant. Earlier descriptions
-below are historical review context. render.rs and ui.rs still carry GPL
-headers, so application licensing remains under review.
+The reviewed nRF application now uses MIT for its original project code. The
+owner authorized replacing Luna and resolving licensing for binary releases.
+The old GPL declaration was introduced in this project with the imported OLED
+artwork. That artwork and QMK layer bitmaps have been replaced by original
+assets. Public creation-history evidence for render.rs, ui.rs, the font,
+lighting, colors and override modules is recorded with the source audit.
 
-## Existing source
+This change applies to the project's original contributions. RMK example and
+library copyrights remain preserved. QMK/Vial firmware is a separate platform
+and keeps GPL. Historical releases remain available under their original terms.
 
-The application currently declares GPL-2.0-or-later. RMK's retained code stays
-MIT OR Apache-2.0. QMK-derived Luna/layer graphics are GPL-derived material,
-with HellSingCoder attribution in assets.rs. The independent color editor and
-new original build helpers are MIT. This is a component distinction, not a
-blanket change to existing firmware licensing.
+Nordic's own license explicitly permits redistribution subject to its listed
+conditions. It restricts use to Nordic ICs and imposes terms on its binary
+components. The MIT application accepts combination with separately licensed
+components. The resulting UF2 is therefore distributed with both sets of
+terms, with the full Nordic text and ARM/MPSL attribution. It is not labelled
+as wholly MIT or wholly open-source.
 
-GPL headers also appear in `firmware/src/render.rs` and `firmware/src/ui.rs`.
-Their provenance and contribution ownership must be reviewed together with
-assets.rs before considering a different application license. Replacing only
-the sprite arrays would leave those declarations and their provenance unresolved.
-
-## Linked nRF firmware gate
-
-Nordic's license permits source/binary redistribution subject to its conditions.
-It also restricts use to Nordic ICs and prohibits reverse engineering of its
-binary components. The GPL application and these terms need compatibility
-resolution for the complete linked UF2. Attaching GPL and Nordic texts alone
-does not establish that resolution. No final legal determination is claimed.
-
-The wrappers' MIT/Apache licenses are distinct from the Nordic/ARM libraries.
-The upstream binding project documents this distinction.
+The Rust wrapper project's explanation confirms the distinction between its
+MIT/Apache wrappers and the Nordic/ARM libraries.
 https://github.com/alexmoon/nrf-sdc#license
 
-For a release decision collect the dependency inventory, linked component
-provenance and permissions. Possible approaches are explicit rightsholder
-permission, a confirmed compatible stack, or original assets with a review of
-all remaining GPL-derived implementation. Each requires verification. Keep the
-working GPL source variant and visual reference available during that decision.
+The build checks the resolved target/build dependency graph, rejects GPL
+license declarations or unreviewed missing declarations, and bundles the
+available crate license files. Missing published standalone files are covered
+by pinned upstream license texts or explicitly recorded published Cargo/README
+license declarations and matching terms. The latter records preserve package
+authorship and the reason a supplement was needed. This is a source and
+license-distribution audit, not an independent legal opinion or a radio/hardware
+certification.
 
-Track the evidence and decision in issue 1.
-https://github.com/Exnuz/pandakb-sofle-rmk/issues/1
+Each binary bundle must include LICENSE, LICENSE-SCOPE.md, BINARY-LICENSE.txt,
+THIRD_PARTY_NOTICES.md, the Nordic/MPSL texts, THIRD-PARTY-LICENSES.zip,
+license-inventory.json, firmware manifest and SHA256SUMS. The build binds the
+inventory and license-bundle hashes into the manifest.
 
-## Editor
+## Итог
 
-The previous qmk-webgui revision has no established redistribution license in
-the audited tree. Its firmware module declares GPL separately. The independent
-editor is authored from the documented firmware packets and bundles no old
-HTML or XZ runtime. Its MIT license applies to its original files only.
-Its separate board-map JSON retains the firmware data's GPL-2.0-or-later terms,
-with notices and the license text included in the editor package.
-https://github.com/Exnuz/pandakb-sofle-rmk/issues/2
-
-## Inventory
-
-Run `python tools/license_inventory.py`. It records the resolved target graph,
-including build dependencies, with Cargo.lock hash and package declarations.
-This detects missing declarations and records versions. It does not replace
-review of embedded third-party binaries, license files or actual linked symbols.
-
-## Решение для публикации
-
-Исходные лицензии QMK, Vial, RMK и зависимостей сохраняются. Собственный
-редактор и новые оригинальные утилиты имеют MIT. Для связанного nRF UF2 остаётся
-вопрос совместимости GPL-материалов и условий Nordic. Требуется документированное
-основание распространения полного образа. Замена строки license в Cargo.toml
-не решает этот вопрос. Обсуждение и критерии собраны в задачах GitHub выше.
+Для нашего оригинального nRF-приложения оформлена MIT. Условия Nordic остаются
+отдельными и прилагаются к готовому образу. Вариант предназначен для nRF52840
+Nordic. Старые GPL-версии, QMK и данные отдельного редактора сохраняют свои
+лицензии. Перед публикацией проверяются состав комплекта и контрольные суммы.
+Аппаратная приёмка отдельно обозначается в manifest.

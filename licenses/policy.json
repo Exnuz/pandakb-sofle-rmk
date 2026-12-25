@@ -1,0 +1,26 @@
+{
+  "allowed_declarations": [
+    "(Apache-2.0 OR MIT) AND BSD-3-Clause",
+    "(MIT OR Apache-2.0) AND Unicode-3.0",
+    "0BSD OR MIT OR Apache-2.0",
+    "Apache-2.0",
+    "Apache-2.0 / MIT",
+    "Apache-2.0 OR MIT",
+    "Apache-2.0/MIT",
+    "BSD-2-Clause OR Apache-2.0 OR MIT",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MIT OR Apache-2.0",
+    "MIT OR Zlib OR Apache-2.0",
+    "MIT/Apache-2.0",
+    "Unlicense OR MIT",
+    "Zlib",
+    "Zlib OR Apache-2.0 OR MIT"
+  ],
+  "custom_binary_packages": {
+    "nrf-sdc-sys-0.3.0": "LicenseRef-Nordic-5-Clause with bundled Nordic/ARM notices",
+    "nrf-mpsl-sys-0.3.0": "LicenseRef-Nordic-5-Clause with bundled Nordic/ARM notices"
+  }
+}

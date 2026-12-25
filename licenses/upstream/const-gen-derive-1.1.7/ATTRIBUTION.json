@@ -1,0 +1,10 @@
+{
+  "package": "const-gen-derive-1.1.7",
+  "declared_license": "MIT OR Apache-2.0",
+  "selected_license": "Apache-2.0",
+  "authors": [
+    "Griffin O'Neill <gsoneill1003@gmail.com>"
+  ],
+  "repository": "https://github.com/Eolu/const-gen-derive",
+  "basis": "Published crate Cargo license declaration; packaged README and manifest retained. Standalone license file absent in the audited upstream tree."
+}
