@@ -8,6 +8,11 @@ with HellSingCoder attribution in assets.rs. The independent color editor and
 new original build helpers are MIT. This is a component distinction, not a
 blanket change to existing firmware licensing.
 
+GPL headers also appear in `firmware/src/render.rs` and `firmware/src/ui.rs`.
+Their provenance and contribution ownership must be reviewed together with
+assets.rs before considering a different application license. Replacing only
+the sprite arrays would leave those declarations and their provenance unresolved.
+
 ## Linked nRF firmware gate
 
 Nordic's license permits source/binary redistribution subject to its conditions.
@@ -35,6 +40,8 @@ The previous qmk-webgui revision has no established redistribution license in
 the audited tree. Its firmware module declares GPL separately. The independent
 editor is authored from the documented firmware packets and bundles no old
 HTML or XZ runtime. Its MIT license applies to its original files only.
+Its separate board-map JSON retains the firmware data's GPL-2.0-or-later terms,
+with notices and the license text included in the editor package.
 https://github.com/Exnuz/pandakb-sofle-rmk/issues/2
 
 ## Inventory
