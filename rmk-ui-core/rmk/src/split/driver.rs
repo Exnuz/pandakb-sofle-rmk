@@ -29,10 +29,12 @@ struct PandaSync {
     part: u8,
     modern: bool,
     stats_peer: bool,
+    extended: bool,
+    pending_extra: Option<SplitMessage>,
     lighting_peer: bool,
     lighting_settings: Option<[u8; 2]>,
     pending_lighting: Option<SplitMessage>,
-    stats_key: Option<[u32; 10]>,
+    stats_key: Option<[u32; 12]>,
     stats_epoch: u16,
     stats_due: Instant,
     stats_refresh: Instant,
@@ -63,6 +65,8 @@ impl PandaSync {
             part: PALETTE_PARTS,
             modern: false,
             stats_peer: false,
+            extended: false,
+            pending_extra: None,
             lighting_peer: false,
             lighting_settings: None,
             pending_lighting: None,
@@ -87,7 +91,8 @@ impl PandaSync {
         }
     }
 
-    fn hello(&mut self, capabilities: u8) {
+    fn hello(&mut self, capabilities: u8, version: u16) {
+        self.extended = version >= 0x0909;
         self.tx
             .enable_delta(capabilities & super::panda_sync::DELTA_CAPABILITY != 0);
         self.stats_peer = capabilities & super::panda_sync::STATS_CAPABILITY != 0;
@@ -165,6 +170,9 @@ impl PandaSync {
                 return stats;
             }
 
+            if let Some(extra) = self.pending_extra.take() {
+                return extra;
+            }
             let activity = crate::panda_system::LAST_ACTIVITY.load(Relaxed);
             let delay = super::panda_sync::poll_period_ms(
                 Instant::now().as_millis() as u32,
@@ -290,6 +298,10 @@ impl PandaSync {
             if self.modern {
                 if let Some(palette) = self.palette {
                     self.tx.offer(palette);
+                    crate::panda_colors::set_sync(
+                        self.tx.confirmed() && self.tx.matches(&palette),
+                        self.palette_key.map(|key| (key.0, key.2, key.5)),
+                    );
                     if !self.tx.confirmed() {
                         self.poll_at = self.poll_at.min(now + Duration::from_millis(20));
                     }
@@ -385,6 +397,16 @@ impl PandaSync {
                         snapshot.physical,
                         snapshot.award as u32,
                         snapshot.award_value,
+                        if snapshot.page == 5 {
+                            snapshot.combo
+                        } else {
+                            0
+                        },
+                        if snapshot.page == 1 {
+                            snapshot.session_best as u32
+                        } else {
+                            0
+                        },
                     ];
                     if self.stats_key != Some(key) || now >= self.stats_refresh {
                         self.stats_key = Some(key);
@@ -404,8 +426,22 @@ impl PandaSync {
                             lifetime_secs: snapshot.lifetime_secs,
                             best: snapshot.best,
                             achievements: snapshot.achievements as u16,
-                            page: snapshot.page,
+                            page: if self.extended {
+                                snapshot.page
+                            } else {
+                                snapshot.page.min(3)
+                            },
                         });
+                        if self.extended && matches!(snapshot.page, 1 | 4 | 5) {
+                            self.pending_extra = Some(SplitMessage::PandaStatsExtra {
+                                epoch,
+                                left_keys: snapshot.left_keys,
+                                right_keys: snapshot.right_keys,
+                                combo: snapshot.combo,
+                                combo_best: snapshot.combo_best,
+                                session_best: snapshot.session_best,
+                            });
+                        }
                         self.pending_stats_live = Some(SplitMessage::PandaStatsLive {
                             epoch,
                             physical: snapshot.physical,
@@ -518,6 +554,7 @@ pub(crate) fn set_peripheral_connected(id: usize, connected: bool) {
     crate::DIAGNOSTIC_SPLIT.store(connected, core::sync::atomic::Ordering::Relaxed);
     if id == 0 && !connected {
         crate::panda_stats::right_disconnected();
+        crate::panda_colors::set_sync(false, None);
         crate::panda_system::RIGHT_VERSION.store(0, Relaxed);
         crate::panda_system::RIGHT_BATTERY.store(255, Relaxed);
     }
@@ -760,7 +797,7 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                             crate::panda_system::RIGHT_VERSION.store(version, Relaxed);
                         }
                         allow_wake = capabilities & super::panda_sync::WAKE_CAPABILITY != 0;
-                        panda_sync.hello(capabilities);
+                        panda_sync.hello(capabilities, version);
                     }
                     Ok(SplitMessage::PandaWakeTap { id }) => {
                         // Never combine a replay with a held modifier, layer or menu.

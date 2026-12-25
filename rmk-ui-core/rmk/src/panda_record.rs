@@ -41,8 +41,7 @@ pub const LIGHTING: Format = Format {
 pub fn lighting_tail(buf: &[u8; PAGE]) -> Option<&[u8; LIGHTING_TAIL_DATA]> {
     let tail = &buf[LIGHTING_TAIL_START..PAGE - 4];
     let data: &[u8; LIGHTING_TAIL_DATA] = tail[..LIGHTING_TAIL_DATA].try_into().unwrap();
-    (matches!(data[30] & 0xf8, 0xa8 | 0xb0 | 0xb8 | 0xc0 | 0xc8)
-        && data[30] & 7 < 5
+    ((0xa8..=0xfc).contains(&data[30])
         && crc(data) == u32::from_le_bytes(tail[LIGHTING_TAIL_DATA..].try_into().unwrap()))
     .then_some(data)
 }
@@ -129,6 +128,21 @@ impl Format {
         buf: &mut [u8; PAGE],
         snapshot: impl FnOnce(&mut [u8; PAGE]),
     ) -> bool {
+        self.commit_checked(f, base, old, buf, |page| {
+            snapshot(page);
+            true
+        })
+        .await
+    }
+    #[cfg(feature = "storage")]
+    pub async fn commit_checked<F: embedded_storage_async::nor_flash::NorFlash>(
+        self,
+        f: &mut F,
+        base: u32,
+        old: &mut [u8; PAGE],
+        buf: &mut [u8; PAGE],
+        snapshot: impl FnOnce(&mut [u8; PAGE]) -> bool,
+    ) -> bool {
         if f.read(base, old).await.is_err() || f.read(base + PAGE as u32, buf).await.is_err() {
             return false;
         }
@@ -143,7 +157,9 @@ impl Format {
             *old = *buf;
         }
         buf.fill(255);
-        snapshot(buf);
+        if !snapshot(buf) {
+            return false;
+        }
         self.seal(buf, sequence);
         if (a.is_some() || b.is_some()) && old[16..self.body_end()] == buf[16..self.body_end()] {
             return true;

@@ -42,10 +42,103 @@ impl RemotePalette {
         }
     }
 }
+use crate::{panda_lighting as light, panda_system as sys, panda_ui as ui};
+static ACK: AtomicU32 = AtomicU32::new(0);
+static ACK_LAYER: AtomicU8 = AtomicU8::new(255);
+pub fn invalidate() {
+    ACK_LAYER.store(255, Relaxed);
+    REVISION.fetch_add(1, Relaxed);
+}
+pub fn set_sync(ok: bool, key: Option<(u32, u8, u8)>) {
+    if let Some((revision, layer, mode)) = key.filter(|_| ok) {
+        ACK.store(revision, Relaxed);
+        ACK_LAYER.store(layer | (mode << 4), Relaxed);
+    } else {
+        ACK_LAYER.store(255, Relaxed);
+    }
+}
+fn preferences() -> [u8; 8] {
+    [
+        ui::RGB.load(Relaxed),
+        ui::BRIGHT.load(Relaxed),
+        light::HUE.load(Relaxed),
+        light::SAT.load(Relaxed),
+        light::SPEED.load(Relaxed),
+        light::ZONE.load(Relaxed),
+        u8::from(light::CAPS_INDICATOR.load(Relaxed))
+            | (u8::from(light::LOW_BATTERY.load(Relaxed)) << 1),
+        sys::RGB_TIMEOUT.load(Relaxed),
+    ]
+}
+fn digest(layer: usize) -> u32 {
+    let mut bytes = [0; 504];
+    for (dest, src) in bytes.iter_mut().zip(
+        BASE[layer * 216..][..216]
+            .iter()
+            .chain(&BLINK[layer * 216..][..216])
+            .chain(&FLAGS[layer * 72..][..72]),
+    ) {
+        *dest = src.load(Relaxed);
+    }
+    crate::panda_record::crc(&bytes)
+}
 pub fn packet(req: &[u8; 32], reply: &mut [u8; 32]) -> bool {
     if req[0] == 2 && req[1] == 0xac {
         reply.fill(0);
         reply[..12].copy_from_slice(&[2, 0xac, b'P', b'C', b'O', b'L', 1, 2, 1, 8, 72, 1]);
+        reply[12..14].copy_from_slice(&[0x99, 1]);
+        return true;
+    }
+    if req[0] == 2 && matches!(req[1], 0xad..=0xb0) {
+        *reply = *req;
+        let revision = REVISION.load(Relaxed);
+        match req[1] {
+            0xad => {
+                reply[2..].fill(0);
+                let right = sys::RIGHT_VERSION.load(Relaxed);
+                let layer = ui::LAYER.load(Relaxed).min(7);
+                let prefs = preferences();
+                reply[2..4].copy_from_slice(&sys::VERSION.to_le_bytes());
+                reply[4..6].copy_from_slice(&right.to_le_bytes());
+                reply[6..8].copy_from_slice(&sys::RECEIVER_VERSION.load(Relaxed).to_le_bytes());
+                reply[8] = if right == 0 {
+                    0
+                } else if !matches!(prefs[0], 8 | 9) {
+                    3
+                } else if ACK_LAYER.load(Relaxed) == (layer | (prefs[0] << 4))
+                    && ACK.load(Relaxed) == revision
+                {
+                    2
+                } else {
+                    1
+                };
+                reply[9..17].copy_from_slice(&prefs);
+                reply[17] = light::PROFILE.load(Relaxed);
+                reply[18] = layer;
+                reply[19..23].copy_from_slice(&revision.to_le_bytes());
+            }
+            0xae if req[2] < 8 => {
+                reply[3..].fill(0);
+                reply[3..7].copy_from_slice(&digest(req[2] as usize).to_le_bytes());
+                reply[7..11].copy_from_slice(&revision.to_le_bytes());
+            }
+            0xaf if req[2] < 10 && req[3] <= 100 && req[7] <= 2 && req[8] <= 3 && req[9] <= 3 => {
+                if req[2..10] != preferences() {
+                    light::set_mode(req[2]);
+                    ui::BRIGHT.store(req[3], Relaxed);
+                    light::HUE.store(req[4], Relaxed);
+                    light::SAT.store(req[5], Relaxed);
+                    light::SPEED.store(req[6], Relaxed);
+                    light::ZONE.store(req[7], Relaxed);
+                    light::CAPS_INDICATOR.store(req[8] & 1 != 0, Relaxed);
+                    light::LOW_BATTERY.store(req[8] & 2 != 0, Relaxed);
+                    sys::RGB_TIMEOUT.store(req[9], Relaxed);
+                    sys::mark_dirty();
+                    light::wake();
+                }
+            }
+            _ => reply[0] = 255,
+        }
         return true;
     }
     if req[0] != 2 || !(0xa4..=0xab).contains(&req[1]) {
@@ -86,7 +179,7 @@ pub fn packet(req: &[u8; 32], reply: &mut [u8; 32]) -> bool {
         }
     }
     if changed {
-        REVISION.fetch_add(1, Relaxed);
+        sys::mark_dirty();
         crate::panda_lighting::wake();
     }
     true

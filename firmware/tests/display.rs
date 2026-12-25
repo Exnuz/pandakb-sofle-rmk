@@ -684,7 +684,7 @@ fn verify_presentation() {
     // A cache hit must always imply identical pixels, including scrolling and
     // link blink. Exercise the actual renderer, not a separately mocked layout.
     for left in [true, false] {
-        for page in 0..=29 {
+        for page in 0..=30 {
             for animation in 0..3 {
                 for selection in 0..12 {
                     m.page = page;
@@ -722,6 +722,61 @@ fn verify_presentation() {
     assert_eq!(render::graph_scale(&[255; 30], 999), 180);
     assert_eq!(render::graph_scale(&zero, 0), 180);
     println!(
-        "PASS RC9.7 presentation: 8 distinct layers; 29 menu pages with scrolling and cache/pixel equivalence; peak WPM buckets/fixed scale; USB/battery/eco sleep, menu wake, phase stability, right disconnect fade and static RGB/OLED keys"
+        "PASS RC9.9 presentation: 8 distinct layers; 30 menu pages with scrolling and cache/pixel equivalence; peak WPM buckets/fixed scale; USB/battery/eco sleep, menu wake, phase stability, right disconnect fade and static RGB/OLED keys"
     );
+}
+
+#[test]
+fn version_page_does_not_wait_for_an_unused_dongle() {
+    let mut s = super::render::SystemModel::default();
+    s.right_version = s.version;
+    assert_eq!(super::render::version_status(&s, 4), "OK");
+    assert_eq!(super::render::version_status(&s, 1), "OK");
+    assert_eq!(super::render::version_status(&s, 0), "WAIT");
+    s.receiver_version = s.version;
+    assert_eq!(super::render::version_status(&s, 0), "OK");
+    s.receiver_version = s.version.wrapping_sub(1);
+    assert_eq!(super::render::version_status(&s, 0), "DIFF");
+    assert_eq!(super::render::version_status(&s, 4), "OK");
+    s.right_version = 0;
+    assert_eq!(super::render::version_status(&s, 4), "WAIT");
+}
+
+#[test]
+fn menu_saved_and_dirty_status_survive_connection_footer() {
+    let history = [0; 30];
+    let mut m = model(&history);
+    m.page = 17;
+    let base = super::render::SystemModel::default();
+    let plain = super::render::Frame::draw_with_system(true, &m, &base, 3000);
+    let dirty = super::render::Frame::draw_with_system(
+        true,
+        &m,
+        &super::render::SystemModel {
+            dirty: true,
+            ..base
+        },
+        3000,
+    );
+    let saved = super::render::Frame::draw_with_system(
+        true,
+        &m,
+        &super::render::SystemModel {
+            saved: true,
+            ..base
+        },
+        3000,
+    );
+    let footer = |f: &super::render::Frame| {
+        let mut bits = Vec::new();
+        for y in 117..126 {
+            for x in 0..32 {
+                bits.push(f.pixels[(y / 8) * 32 + x] & (1 << (y % 8)) != 0);
+            }
+        }
+        bits
+    };
+    assert_ne!(footer(&plain), footer(&dirty));
+    assert_ne!(footer(&plain), footer(&saved));
+    assert_ne!(footer(&dirty), footer(&saved));
 }

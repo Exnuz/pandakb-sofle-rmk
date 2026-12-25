@@ -1,6 +1,6 @@
 //! Shared local display preferences and the public menu schema.
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering::Relaxed};
-pub const VERSION: u16 = 0x0907;
+pub const VERSION: u16 = 0x0909;
 pub static DEBOUNCE: AtomicU8 = AtomicU8::new(0);
 pub fn debounce_ms(default: u16) -> u16 {
     match DEBOUNCE.load(Relaxed) {
@@ -11,6 +11,29 @@ pub fn debounce_ms(default: u16) -> u16 {
     }
 }
 pub static RGB_TIMEOUT: AtomicU8 = AtomicU8::new(0);
+pub static GESTURE_RATE: AtomicU8 = AtomicU8::new(0);
+pub static DIRTY: AtomicBool = AtomicBool::new(false);
+pub static SAVED: AtomicBool = AtomicBool::new(false);
+pub fn settings_revision() -> u32 {
+    crate::panda_colors::REVISION.load(Relaxed)
+}
+pub fn mark_saved_if(revision: u32) -> bool {
+    if settings_revision() == revision {
+        mark_saved();
+        true
+    } else {
+        false
+    }
+}
+pub fn mark_dirty() {
+    crate::panda_colors::invalidate();
+    DIRTY.store(true, Relaxed);
+    SAVED.store(false, Relaxed);
+}
+pub fn mark_saved() {
+    DIRTY.store(false, Relaxed);
+    SAVED.store(true, Relaxed);
+}
 pub static GEAR: AtomicU8 = AtomicU8::new(0);
 pub static RIGHT_VERSION: AtomicU16 = AtomicU16::new(0);
 pub static RECEIVER_VERSION: AtomicU16 = AtomicU16::new(0);
@@ -68,6 +91,7 @@ pub fn menu_title(page: u8) -> &'static str {
         27 => "DEBOUNCE",
         28 => "CLR R?",
         29 => "XP LOG",
+        30 => "GESTURES",
         _ => "",
     }
 }
@@ -78,7 +102,7 @@ pub fn lines(page: u8) -> &'static [&'static str] {
         ],
         2 => &[
             "GUIDE", "LAYER", "WAVE", "WHITE", "OFF", "BRIGHT", "SOLID", "BREATHE", "RAINBOW",
-            "PER KEY", "PROFILE", "MORE",
+            "PER KEY", "PROFILE", "MORE", "BACK",
         ],
         4 => &["CANCEL", "RESET"],
         5 => &[
@@ -86,15 +110,19 @@ pub fn lines(page: u8) -> &'static [&'static str] {
             "XP LOG", "BACK",
         ],
         8 => &["AUTO", "ECO", "NORMAL", "BACK"],
-        9 => &["OLED", "CONTRAST", "SLEEP", "MENU", "ANIM", "PET", "BACK"],
+        9 => &[
+            "OLED", "CONTRAST", "SLEEP", "MENU", "ANIM", "PET", "GESTURE", "BACK",
+        ],
         11 => &["DEFAULT", "WORK", "GAMING", "NIGHT", "CUSTOM", "BACK"],
         13 => &["AUTO", "SHORT", "LONG", "NEVER", "BACK"],
         14 => &["30S", "10S", "60S", "NEVER", "BACK"],
         15 => &["NORMAL", "SLOW", "STILL", "BACK"],
         16 => &["PLAIN", "GLASSES", "HEADSET", "CROWN", "TOP HAT", "BACK"],
-        17 => &["LINK", "LIGHT", "OLED", "POWER", "INPUT", "SYSTEM"],
+        17 => &["LINK", "LIGHT", "OLED", "POWER", "INPUT", "SYSTEM", "BACK"],
         18 => &["MOUSE", "SCROLL", "ACCEL", "WINLOCK", "DEBOUNCE", "BACK"],
-        19 => &["SPEED", "SESSION", "TOTAL", "LEVEL", "CLR XP", "BACK"],
+        19 => &[
+            "SPEED", "SESSION", "TOTAL", "LEVEL", "HANDS", "COMBO", "AWARDS", "CLR XP", "BACK",
+        ],
         20 | 21 | 28 => &["CANCEL", "CONFIRM"],
         22 => &["RIPPLE", "ZONE", "CAPS", "LOW BAT", "SLEEP", "BACK"],
         23 => &["SLOW", "NORMAL", "FAST", "BACK"],
@@ -102,6 +130,7 @@ pub fn lines(page: u8) -> &'static [&'static str] {
         25 => &["ALL", "KEYS", "GLOW", "BACK"],
         26 => &["AUTO", "20 SEC", "5 MIN", "NEVER", "BACK"],
         27 => &["8 MS", "5 MS", "12 MS", "16 MS", "BACK"],
+        30 => &["NORMAL", "RARE", "OFTEN", "OFF", "BACK"],
         _ => &[],
     }
 }
@@ -113,6 +142,7 @@ pub fn menu_line(page: u8, index: u8) -> &'static str {
             3 => "WAIT",
             4 => "XP FAIL",
             5 => "CFG FAIL",
+            6 => "CHANGED",
             _ => "SAVE",
         },
         (9, 0) => {

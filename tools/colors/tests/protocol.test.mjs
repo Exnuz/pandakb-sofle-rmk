@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { profiles, newProject, validateProject, Transport, Colors, changedBlocks } from '../web/protocol.mjs';
+import { profiles, newProject, validateProject, Transport, Colors, changedBlocks, layerDigest } from '../web/protocol.mjs';
 
 class Device extends EventTarget {
   constructor(platform) {
@@ -496,3 +496,53 @@ for (const platform of ['qmk', 'rmk']) {
     await colors.save(project);
   });
 }
+
+
+class ExtendedDevice extends Device {
+ constructor(){super('rmk');this.revision=7;this.prefs=[8,20,0,255,128,0,0,0];this.persisted=0;}
+ emit(reply){const event=new Event('inputreport');event.data=new DataView(reply.buffer);this.dispatchEvent(event);}
+ async sendReport(id,request){
+  const command=request[1];
+  if(![0xac,0xad,0xae,0xaf,0xb0].includes(command))return super.sendReport(id,request);
+  this.requests.push(Array.from(request));const r=request.slice(),view=new DataView(r.buffer);
+  if(command===0xac)r.set([2,0xac,80,67,79,76,1,2,1,8,72,1,0x99,1]);
+  if(command===0xad){view.setUint16(2,0x0909,true);view.setUint16(4,0x0908,true);r[8]=2;r.set(this.prefs,9);r[17]=3;r[18]=1;view.setUint32(19,this.revision,true);}
+  if(command===0xae){if(this.rejectDigest)r[0]=255;else{view.setUint32(3,layerDigest(this.project.layers[request[2]]),true);view.setUint32(7,this.revision,true);if(this.changeRevision)this.revision++;}}
+  if(command===0xaf){this.prefs=Array.from(request.slice(2,10));this.revision++;}
+  if(command===0xb0){if(view.getUint32(2,true)!==this.revision||this.rejectCommit)r[0]=255;else this.persisted++;}
+  this.emit(r);
+ }
+}
+test('extended status/preview are capability gated and fast Save checks all8 hashes before revision commit',async()=>{
+ assert.equal(layerDigest(newProject('rmk').layers[0]),0xb9f17f74); // independent Python zlib CRC32 fixture
+ const device=new ExtendedDevice(),colors=new Colors(new Transport(device),'rmk');await colors.identify();
+ assert.equal(colors.capability.extended,1);assert.equal(colors.statusSnapshot.versions.right,0x0908);assert.equal(colors.statusSnapshot.rightSync,2);
+ const project=newProject('rmk');await colors.preview(project);device.requests.length=0;await colors.save(project);
+ assert.deepEqual(device.requests.map(r=>r[1]),[...Array(8).fill(0xae),0xb0]);assert.equal(device.persisted,1);assert.equal(colors.getDiagnostics().lastOperation.verification,'all-layer-digests-and-revision');
+ const preferences={mode:3,brightness:91,hue:19,saturation:22,speed:45,zone:2,flags:3,timeout:1};await colors.previewPreferences(preferences);assert.deepEqual(colors.statusSnapshot.preferences,preferences);
+ const old=new Colors(new Transport(new Device('rmk')),'rmk');await old.identify();await assert.rejects(old.refreshStatus(),/extended/);
+});
+test('extended Save digest mismatch, mid-read revision change and rejected B0 never retry or send A6',async()=>{
+ for(const failure of ['palette','revision','commit']){
+  const device=new ExtendedDevice(),colors=new Colors(new Transport(device),'rmk');await colors.identify();const project=newProject('rmk');await colors.preview(project);
+  if(failure==='palette')device.project.layers[7][71].flags=1;if(failure==='revision')device.changeRevision=true;if(failure==='commit')device.rejectCommit=true;
+  device.requests.length=0;await assert.rejects(colors.save(project));assert.equal(device.persisted,0);assert.equal(colors.verified,false);assert.equal(device.requests.filter(r=>r[1]===0xb0).length,failure==='commit'?1:0);assert.ok(device.requests.every(r=>r[1]!==0xa6));
+ }
+});
+test('unsupported extended digest falls back to full readback before ordinary A6',async()=>{
+ const device=new ExtendedDevice(),colors=new Colors(new Transport(device),'rmk');await colors.identify();const p=newProject('rmk');await colors.preview(p);device.rejectDigest=true;device.requests.length=0;await colors.save(p);
+ assert.equal(device.requests.length,154);assert.equal(device.requests[0][1],0xae);assert.equal(device.requests.at(-1)[1],0xa6);assert.ok(device.requests.slice(1,-1).every(r=>[0xa7,0xa9,0xab].includes(r[1])));
+});
+
+
+test('Save with expected preferences rejects menu changes before saving and guards status-to-digest revision',async()=>{
+ for(const failure of ['preferences','after-status','none']){
+  const device=new ExtendedDevice(),colors=new Colors(new Transport(device),'rmk');await colors.identify();const project=newProject('rmk');await colors.preview(project);
+  const expected=structuredClone(colors.statusSnapshot.preferences);
+  if(failure==='preferences')device.prefs[1]=99;
+  if(failure==='after-status'){const send=device.sendReport.bind(device);device.sendReport=async(id,request)=>{await send(id,request);if(request[1]===0xad)device.revision++;};}
+  device.requests.length=0;
+  if(failure==='none'){await colors.save(project,expected);assert.equal(device.requests.length,10);assert.equal(device.persisted,1);}
+  else{await assert.rejects(colors.save(project,expected),/preferences changed|revision changed/);assert.equal(device.persisted,0);assert.ok(device.requests.every(r=>![0xb0,0xa6].includes(r[1])));}
+ }
+});

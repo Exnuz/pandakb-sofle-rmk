@@ -61,20 +61,46 @@ pub(super) fn pose(m: &Model, s: &SystemModel, tick: u64) -> Pose {
     let paws = s.stats.paws & 3;
     let mut gesture = 0;
     let mut gesture_phase = 0;
-    if m.link == 2 && s.stats.link_ms > 0 && s.stats.link_ms < 1800 {
+    if s.stats.lost_ms < 2000 {
+        gesture = 7;
+        gesture_phase = if still {
+            0
+        } else {
+            (s.stats.lost_ms / 200) as u8
+        };
+    } else if s.stats.charging && s.stats.charge_ms < 2400 {
+        gesture = 8;
+        gesture_phase = if still {
+            0
+        } else {
+            (s.stats.charge_ms / 200) as u8
+        };
+    } else if s.stats.record_ms < 2400 {
+        gesture = 9;
+        gesture_phase = if still {
+            0
+        } else {
+            (s.stats.record_ms / 150) as u8
+        };
+    } else if m.link == 2 && s.stats.link_ms > 0 && s.stats.link_ms < 1800 {
         gesture = 6;
         gesture_phase = if still {
             0
         } else {
             (s.stats.link_ms / 180) as u8
         };
-    } else if !still && !sleep && s.stats.idle_ms >= 5000 {
-        let age = s.stats.idle_ms % 20000;
+    } else if !still && !sleep && s.stats.idle_ms >= 5000 && s.stats.gesture_rate != 3 {
+        let period = match s.stats.gesture_rate {
+            1 => 60000,
+            2 => 10000,
+            _ => 20000,
+        };
+        let age = s.stats.idle_ms % period;
         if (5000..7000).contains(&age) {
             let count =
                 3 + u32::from(level(s.stats.total) >= 5) + u32::from(level(s.stats.total) >= 10);
             gesture = 1
-                + ((s.stats.total / 137 ^ (s.stats.idle_ms / 20000).wrapping_mul(17)) % count)
+                + ((s.stats.total / 137 ^ (s.stats.idle_ms / period).wrapping_mul(17)) % count)
                     as u8;
             gesture_phase = ((age - 5000) / 200) as u8;
         }
@@ -99,9 +125,9 @@ pub(super) fn pose(m: &Model, s: &SystemModel, tick: u64) -> Pose {
         hide,
         ears,
         sleep,
-        blink: sleep || t % 31 == 28,
+        blink: sleep || t % 31 == 28 || gesture == 8 && gesture_phase % 4 == 0,
         caps: m.leds & 2 != 0,
-        surprised: s.stats.action == 2 && s.stats.action_ms < 400,
+        surprised: s.stats.action == 2 && s.stats.action_ms < 400 || gesture == 7,
         look,
         paws,
         gear: if gear_unlocked(s.stats.gear, s.stats.total) {
@@ -110,7 +136,11 @@ pub(super) fn pose(m: &Model, s: &SystemModel, tick: u64) -> Pose {
             0
         },
         z: if sleep { (t / 5 % 2) as u8 } else { 0 },
-        celebration,
+        celebration: if gesture == 9 {
+            gesture_phase + 1
+        } else {
+            celebration
+        },
         gesture,
         gesture_phase,
     }
@@ -332,7 +362,7 @@ pub(super) fn draw(f: &mut Frame, p: Pose) {
         let down = paws & (1 << i) != 0;
         let (px, py) = if down {
             (9 + i * 14, 51)
-        } else if p.gesture == 6 && i == 1 {
+        } else if matches!(p.gesture, 6 | 9) && i == 1 {
             (27, 39 + [-2, 0, 2, 0][p.gesture_phase as usize % 4])
         } else if p.gesture == 3 && i == 1 {
             (26, y - 7 + (p.gesture_phase as i16 % 2) * 2)
@@ -353,8 +383,41 @@ pub(super) fn draw(f: &mut Frame, p: Pose) {
             f.rect(px + 6, 48, 1, 2, true);
         }
     }
+    if p.gesture == 7 {
+        f.text("?", 27, 12 + (p.gesture_phase % 2) as i16, 1, true);
+    }
+    if p.gesture == 8 && p.gesture_phase % 2 == 0 {
+        bitmap(f, &[0b00110, 0b01100, 0b11111, 0b00110, 0b01100], 5, 26, 12);
+    }
+    if caps {
+        f.line(x - 9, y - 4, x - 3, y - 2);
+        f.line(x + 3, y - 2, x + 9, y - 4);
+    }
     if sleep {
         f.text("Z", 27, 12 + p.z as i16, 1, true);
     }
     f.pixels[..32].copy_from_slice(&header);
+}
+
+/// Menu preview uses the same original drawing and never changes equipped gear.
+pub(super) fn preview(f: &mut Frame, gear: u8, _tick: u64) {
+    let p = Pose {
+        x: 16,
+        y: 28,
+        jump: 0,
+        gear: gear.min(4),
+        ..Pose::default()
+    };
+    let mut image = Frame::new();
+    draw(&mut image, p);
+    // Keep menu title/rule above and choice/status below the shared drawing.
+    for y in 8..56usize {
+        for x in 0..32usize {
+            f.px(
+                x as i16,
+                (y + 18) as i16,
+                image.pixels[y / 8 * 32 + x] & (1 << (y % 8)) != 0,
+            );
+        }
+    }
 }

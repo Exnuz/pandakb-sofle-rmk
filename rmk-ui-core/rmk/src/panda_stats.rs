@@ -7,6 +7,9 @@ use core::{
 };
 use embassy_sync::{blocking_mutex::Mutex, signal::Signal};
 const EMPTY: Progress = Progress {
+    left_keys: 0,
+    right_keys: 0,
+    gesture_rate: 0,
     physical: 0,
     total: 0,
     lifetime_secs: 0,
@@ -36,10 +39,17 @@ pub(crate) static CHECKPOINT: Signal<crate::RawMutex, ()> = Signal::new();
 fn now() -> u32 {
     embassy_time::Instant::now().as_millis() as u32
 }
+pub fn set_gesture_rate(value: u8) {
+    let value = value.min(3);
+    crate::panda_system::GESTURE_RATE.store(value, Relaxed);
+    STATE.lock(|s| s.borrow_mut().progress.gesture_rate = value);
+    changed(now());
+}
 pub fn set_primary(primary: bool) {
     PRIMARY.store(primary, Relaxed);
     if primary && LOADED.load(Relaxed) && !APPLIED.swap(true, Relaxed) {
         let progress = STORED.lock(|value| value.get());
+        crate::panda_system::GESTURE_RATE.store(progress.gesture_rate, Relaxed);
         STATE.lock(|state| state.borrow_mut().restore(progress));
     }
 }
@@ -178,6 +188,7 @@ pub async fn restore<F: embedded_storage_async::nor_flash::ReadNorFlash>(flash: 
     STORED.lock(|stored| stored.set(progress));
     LOADED.store(true, Relaxed);
     if PRIMARY.load(Relaxed) && !APPLIED.swap(true, Relaxed) {
+        crate::panda_system::GESTURE_RATE.store(progress.gesture_rate, Relaxed);
         STATE.lock(|state| state.borrow_mut().restore(progress));
     }
     true

@@ -22,6 +22,11 @@ def main():
     for command in commands:
         print('Running: ' + ' '.join(command), flush=True)
         subprocess.run(command, cwd=ROOT, check=True)
+    vectors = subprocess.check_output([
+        'cargo', '+1.99.1', 'run', '--locked', '--manifest-path', 'firmware/tests/Cargo.toml',
+        '--bin', 'verify', '--', '--rgb-vectors',
+    ], cwd=ROOT)
+    subprocess.run(['node', 'tools/check_rgb_vectors.mjs'], cwd=ROOT, input=vectors, check=True)
     print('Software checks passed. Hardware and browser/HID acceptance are separate.')
 
 

@@ -1,7 +1,7 @@
 # Keyboard Colors
 
-Version **0.2 local** is a local development candidate, not a hardware-verified
-release. Browser interaction and physical keyboard acceptance are still required.
+Version **0.3 local** accompanies RC9.9. Offline editing was smoke-tested in
+Chrome. Physical keyboard and WebHID acceptance are still required.
 
 Independently authored WebHID editor for supported keyboard color profiles.
 Original frontend and tools are MIT licensed. Board coordinate metadata retains
@@ -91,8 +91,11 @@ LEDs, while QMK's existing A8 command writes one flag. A one-primary-block
 edit uses 154 requests including full readback and activation. A complete
 replacement uses 305 requests on nRF or 857 on QMK. Fast preview of one RGB
 block uses 3 requests (write, matching read, activation); an unchanged preview
-always uses one activation exchange so WHITE or another externally selected effect returns to Per-key. Save uses 152 reads
-followed by A6 only if every field matches. These are protocol-test
+always uses one activation exchange so WHITE or another externally selected effect returns to Per-key. On legacy firmware Save uses 152 reads
+followed by A6 only if every field matches. Extended nRF firmware uses one
+status read, 8 layer CRC32 checks and a revision-guarded commit (10 requests
+from the UI). Unsupported digest reads fall back to complete readback. A
+digest, preference or revision mismatch aborts without a flash-write request. These are protocol-test
 counts, not measured hardware latency. Vial must stay closed because the
 shared legacy HID interface has no transaction identifiers.
 
@@ -129,3 +132,48 @@ Browser controls and real HID still require acceptance on hardware. Tests use th
 actual app entry and event handlers with a simulated DOM/browser storage, and the
 actual transport/protocol against a simulated device. No connected hardware is
 used by these tests.
+
+
+## Local editor 0.3 / RC9.8–9.9
+
+These additions are tested in the offline editor and protocol mocks; physical
+USB/RIGHT delivery and flash persistence still require hardware checks.
+
+- Save up to 8 named projects per firmware profile in this browser. Named saves
+  include the palette and local active RGB preferences. Local drafts continue
+  to recover **palette only**; export a complete RGB profile to retain preferences.
+  A corrupt library is preserved, and quota failures keep existing projects.
+- Undo/Redo retains up to 30 changes in the current editor session, including
+  imported RGB preferences. Ctrl/Cmd+Z and Ctrl/Cmd+Y or Shift+Z work outside
+  input fields. A new edit clears Redo. Session history is not persisted.
+- Select keys, underglow, left or right half. Copy includes RGB, blink and flags;
+  one copied LED can fill any selection, otherwise selection sizes must match.
+  Paste pairs LEDs by ascending firmware index. Mirror copies to the opposite
+  half in the Panda72 map; selecting both halves swaps the selected counterparts.
+- Gradients use physical X/Y coordinates and affect primary color only. Blink
+  and flags remain unchanged. The last 10 primary/gradient colors are available
+  for this session; every RGB channel retains all 256 values.
+- Extended nRF firmware advertises status/preferences/digest support. Refresh
+  status shows reported LEFT/RIGHT/receiver versions and RIGHT palette ACK state;
+  it does not claim that pixels were physically illuminated. RGB preferences can
+  be previewed in RAM without flash writes. Palette Preview activates Per-key;
+  preview preferences afterwards when importing another intended effect.
+- **Complete RGB profile** JSON contains 8 palette layers and the active RGB
+  preferences (mode, brightness, hue, saturation, speed, zone, indicators, timeout).
+  It excludes Vial `.vil`, other RGB slots, keyboard settings, typing statistics
+  and wireless bonds. Import is local and undoable. Apply colors, then preview
+  preferences explicitly. QMK/older nRF only apply palettes; imported preferences
+  remain local metadata, their controls are read-only while unsupported, and
+  they never block palette Save or count as saved by that operation.
+- Fast Save verifies every layer digest against the captured palette and checks
+  expected active preferences. A single revision must hold from status through
+  all layer checks and the B0 commit. A rejected commit is never retried. Older
+  firmware retains the full-readback A6 path, with its documented non-atomic
+  behavior under independent writers. Keep Vial closed during USB operations.
+
+Проекты: до 8 на каждый тип прошивки, история Undo/Redo: до 30 изменений за
+сеанс. Копирование включает RGB, мигание и флаги; градиент меняет только основной
+цвет. Полный RGB-профиль не содержит раскладку Vial и остальные слоты RGB.
+Импорт ничего не записывает в клавиатуру. Новые настройки режима доступны только
+при явно объявленной поддержке nRF; старые прошивки продолжают работать через
+полную проверку палитры. После сохранения проверьте результат выключением питания.

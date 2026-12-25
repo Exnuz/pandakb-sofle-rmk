@@ -62,7 +62,29 @@ pub fn timeout() {
         open(0);
     }
 }
+const HISTORY_LEN: usize = 8;
+static HISTORY: [AtomicU16; HISTORY_LEN] = [const { AtomicU16::new(0) }; HISTORY_LEN];
+static HISTORY_DEPTH: AtomicU8 = AtomicU8::new(0);
 fn open(page: u8) {
+    let current = PAGE.load(Relaxed);
+    if page == 0 {
+        HISTORY_DEPTH.store(0, Relaxed);
+    } else if current != 0 && current != page {
+        let depth = HISTORY_DEPTH.load(Relaxed) as usize;
+        if depth == HISTORY_LEN {
+            for i in 1..HISTORY_LEN {
+                HISTORY[i - 1].store(HISTORY[i].load(Relaxed), Relaxed);
+            }
+        }
+        HISTORY[depth.min(HISTORY_LEN - 1)].store(
+            u16::from_be_bytes([current, SELECTION.load(Relaxed)]),
+            Relaxed,
+        );
+        HISTORY_DEPTH.store((depth + 1).min(HISTORY_LEN) as u8, Relaxed);
+    }
+    show(page, None);
+}
+fn show(page: u8, restore: Option<u8>) {
     if page == 10 {
         for item in &TEST_SEEN {
             item.store(0, Relaxed);
@@ -96,31 +118,134 @@ fn open(page: u8) {
         25 => light::ZONE.load(Relaxed),
         26 => sys::RGB_TIMEOUT.load(Relaxed),
         27 => sys::DEBOUNCE.load(Relaxed),
+        19 => crate::panda_stats::snapshot(now()).page.min(6),
+        30 => sys::GESTURE_RATE.load(Relaxed),
         _ => 0,
     };
-    SELECTION.store(selected, Relaxed);
+    SELECTION.store(restore.unwrap_or(selected), Relaxed);
     PAGE.store(page, Relaxed);
     touch();
 }
 fn back() {
-    open(match PAGE.load(Relaxed) {
-        1 | 2 | 5 | 18 => 17,
-        4 => 1,
-        16 => 9,
-        19 | 21 | 29 => 5,
-        20 => 19,
-        22 => 2,
-        23 | 24 | 27 => 18,
-        25 | 26 => 22,
-        3 => 2,
-        6..=9 | 11 => 5,
-        12..=15 => 9,
-        _ => 0,
-    });
+    let depth = HISTORY_DEPTH.load(Relaxed);
+    if depth > 0 {
+        HISTORY_DEPTH.store(depth - 1, Relaxed);
+        let [page, choice] = HISTORY[(depth - 1) as usize].load(Relaxed).to_be_bytes();
+        show(page, Some(choice));
+        return;
+    }
+    let (parent, selection) = match PAGE.load(Relaxed) {
+        1 => (17, 0),
+        2 => (17, 1),
+        5 => (17, 5),
+        18 => (17, 4),
+        4 => (1, 6),
+        16 | 30 => (9, 5),
+        19 | 21 | 29 => (5, 7),
+        20 => (19, 7),
+        22 => (2, 11),
+        23 | 24 | 27 => (18, 0),
+        25 | 26 => (22, 1),
+        3 => (2, 5),
+        8 => (17, 3),
+        9 => (17, 2),
+        6 | 7 | 10 | 11 => (5, 0),
+        12..=15 => (9, 0),
+        _ => (0, 0),
+    };
+    show(parent, Some(selection));
+}
+fn settings_fingerprint() -> [u8; 24] {
+    [
+        RGB.load(Relaxed),
+        BRIGHT.load(Relaxed),
+        light::HUE.load(Relaxed),
+        light::SAT.load(Relaxed),
+        light::SPEED.load(Relaxed),
+        light::PROFILE.load(Relaxed),
+        sys::POWER.load(Relaxed),
+        sys::TIMEOUT.load(Relaxed),
+        sys::MENU_TIMEOUT.load(Relaxed),
+        sys::CONTRAST.load(Relaxed),
+        u8::from(sys::DISPLAY.load(Relaxed)),
+        sys::ANIMATION.load(Relaxed),
+        sys::GEAR.load(Relaxed),
+        sys::GESTURE_RATE.load(Relaxed),
+        sys::RGB_TIMEOUT.load(Relaxed),
+        sys::DEBOUNCE.load(Relaxed),
+        crate::panda_input::GEAR.load(Relaxed),
+        crate::panda_input::SCROLL.load(Relaxed),
+        u8::from(crate::panda_input::ACCEL.load(Relaxed)),
+        u8::from(crate::panda_input::WIN_LOCK.load(Relaxed)),
+        light::ZONE.load(Relaxed),
+        u8::from(light::CAPS_INDICATOR.load(Relaxed)),
+        u8::from(light::LOW_BATTERY.load(Relaxed)),
+        0,
+    ]
+}
+pub fn menu_current_mask(page: u8) -> u16 {
+    let choice = match page {
+        1 => {
+            let c = connection();
+            match c.decide_active().unwrap_or(c.preferred) {
+                crate::types::connection::ConnectionType::Usb => 4,
+                _ => {
+                    if c.ble.profile == crate::ble::profile::DONGLE_PROFILE {
+                        0
+                    } else {
+                        c.ble.profile.min(2) + 1
+                    }
+                }
+            }
+        }
+        2 => match RGB.load(Relaxed) {
+            0..=4 => RGB.load(Relaxed),
+            5..=8 => RGB.load(Relaxed) + 1,
+            _ => 255,
+        },
+        8 => sys::POWER.load(Relaxed),
+        11 => light::PROFILE.load(Relaxed),
+        13 => sys::TIMEOUT.load(Relaxed),
+        14 => sys::MENU_TIMEOUT.load(Relaxed),
+        15 => sys::ANIMATION.load(Relaxed),
+        16 => sys::GEAR.load(Relaxed),
+        19 => crate::panda_stats::snapshot(now()).page.min(6),
+        23 => crate::panda_input::GEAR.load(Relaxed),
+        24 => crate::panda_input::SCROLL.load(Relaxed),
+        25 => light::ZONE.load(Relaxed),
+        26 => sys::RGB_TIMEOUT.load(Relaxed),
+        27 => sys::DEBOUNCE.load(Relaxed),
+        30 => sys::GESTURE_RATE.load(Relaxed),
+        _ => 255,
+    };
+    let mut mask = if choice < 16 { 1u16 << choice } else { 0 };
+    if page == 9 && sys::DISPLAY.load(Relaxed) {
+        mask |= 1;
+    }
+    if page == 18 {
+        if crate::panda_input::ACCEL.load(Relaxed) {
+            mask |= 1 << 2;
+        }
+        if crate::panda_input::WIN_LOCK.load(Relaxed) {
+            mask |= 1 << 3;
+        }
+    }
+    if page == 22 {
+        if RGB.load(Relaxed) == 9 {
+            mask |= 1;
+        }
+        if light::CAPS_INDICATOR.load(Relaxed) {
+            mask |= 1 << 2;
+        }
+        if light::LOW_BATTERY.load(Relaxed) {
+            mask |= 1 << 3;
+        }
+    }
+    mask
 }
 pub fn menu_line(page: u8, index: u8) -> &'static str {
     match (page, index) {
-        (19, 4) => match crate::panda_stats::SAVE_STATE.load(Relaxed) {
+        (19, 7) => match crate::panda_stats::SAVE_STATE.load(Relaxed) {
             1 => "WAIT",
             3 => "FAILED",
             _ => "CLR XP",
@@ -171,6 +296,7 @@ fn contrast(next: bool) {
     );
 }
 pub async fn command(id: u8) {
+    let before = settings_fingerprint();
     touch();
     match id {
         5 => open(4),
@@ -201,17 +327,23 @@ pub async fn command(id: u8) {
         }
         _ => {}
     }
+    if before != settings_fingerprint() {
+        sys::mark_dirty();
+    }
 }
+
 pub fn rotate(next: bool) {
     touch();
     let page = PAGE.load(Relaxed);
     sys::SAVE_STATE.store(0, Relaxed);
     if page == 3 {
         light::adjust_brightness(next);
+        sys::mark_dirty();
         return;
     }
     if page == 12 {
         contrast(next);
+        sys::mark_dirty();
         return;
     }
     let count = sys::lines(page).len() as u8;
@@ -237,6 +369,7 @@ async fn prefer(transport: crate::types::connection::ConnectionType) {
         .await;
 }
 pub async fn select() {
+    let before = settings_fingerprint();
     use crate::{
         ble::profile::BleProfileAction, channel::BLE_PROFILE_CHANNEL,
         types::connection::ConnectionType,
@@ -295,14 +428,24 @@ pub async fn select() {
             0..=5 => open(choice + 6),
             6 => {
                 sys::SAVE_STATE.store(3, Relaxed);
+                let revision = sys::settings_revision();
                 let settings = crate::panda_persist::save().await;
                 let stats = crate::panda_persist::save_stats().await;
+                if settings && stats {
+                    sys::mark_saved_if(revision);
+                } else {
+                    sys::SAVED.store(false, Relaxed);
+                }
                 sys::SAVE_STATE.store(
-                    match (settings, stats) {
-                        (true, true) => 1,
-                        (false, false) => 2,
-                        (true, false) => 4,
-                        (false, true) => 5,
+                    if settings && sys::settings_revision() != revision {
+                        6
+                    } else {
+                        match (settings, stats) {
+                            (true, true) => 1,
+                            (false, false) => 2,
+                            (true, false) => 4,
+                            (false, true) => 5,
+                        }
                     },
                     Relaxed,
                 );
@@ -325,6 +468,7 @@ pub async fn select() {
             }
             1..=4 => open(choice + 11),
             5 => open(16),
+            6 => open(30),
             _ => back(),
         },
         11 => {
@@ -379,14 +523,14 @@ pub async fn select() {
             _ => back(),
         },
         19 => match choice {
-            0..=3 => {
-                let current = crate::panda_stats::snapshot(now()).page.min(3);
-                for _ in 0..((choice + 4 - current) % 4) {
+            0..=6 => {
+                let current = crate::panda_stats::snapshot(now()).page.min(6);
+                for _ in 0..((choice + 7 - current) % 7) {
                     crate::panda_stats::change_page(true);
                 }
                 open(0);
             }
-            4 => match crate::panda_stats::SAVE_STATE.load(Relaxed) {
+            7 => match crate::panda_stats::SAVE_STATE.load(Relaxed) {
                 1 => {}
                 3 => {
                     crate::panda_persist::save_stats().await;
@@ -442,6 +586,12 @@ pub async fn select() {
             }
             back();
         }
+        30 => {
+            if choice < 4 {
+                crate::panda_stats::set_gesture_rate(choice);
+            }
+            back();
+        }
         page @ 23..=25 => {
             if choice < 3 {
                 match page {
@@ -454,6 +604,9 @@ pub async fn select() {
             back();
         }
         _ => back(),
+    }
+    if before != settings_fingerprint() {
+        sys::mark_dirty();
     }
 }
 /// Keep releases on the same path as their presses, even across a timeout.

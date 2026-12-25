@@ -153,12 +153,15 @@ mod panda_stats {
         LEVEL_GEAR.load(Relaxed)
     }
     pub fn change_page(next: bool) {
-        PAGE.store((PAGE.load(Relaxed) + if next { 1 } else { 3 }) % 4, Relaxed);
+        PAGE.store((PAGE.load(Relaxed) + if next { 1 } else { 6 }) % 7, Relaxed);
     }
     pub fn snapshot(_: u32) -> Snapshot {
         Snapshot {
             page: PAGE.load(Relaxed),
         }
+    }
+    pub fn set_gesture_rate(value: u8) {
+        super::panda_system::GESTURE_RATE.store(value.min(3), Relaxed);
     }
     pub fn reset() {
         LEVEL_GEAR.store(0, Relaxed);
@@ -245,6 +248,10 @@ fn image(path: &str, f: &render::Frame) {
     std::fs::write(path, bytes).unwrap();
 }
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--rgb-vectors") {
+        rc4::vectors();
+        return;
+    }
     assert_eq!(
         pixel_font::glyph('.'),
         (1, [0, 0, 0, 0, 1]),

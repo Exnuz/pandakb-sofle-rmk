@@ -134,6 +134,21 @@ fn system_model(page: u8, eco: bool, now: u32, avg: u16) -> render::SystemModel 
     render::SystemModel {
         stats: render::Stats {
             link_ms: 0,
+            session_best: v.session_best,
+            left_keys: v.left_keys,
+            right_keys: v.right_keys,
+            combo: v.combo,
+            combo_best: v.combo_best,
+            achievements: v.achievements as u16,
+            gesture_rate: system::GESTURE_RATE.load(Relaxed),
+            charging: false,
+            charge_ms: u32::MAX,
+            lost_ms: u32::MAX,
+            record_ms: if v.award == 3 {
+                v.award_ms as u32
+            } else {
+                u32::MAX
+            },
             avg,
             physical: v.physical,
             session_physical: v.session_physical,
@@ -179,9 +194,12 @@ fn system_model(page: u8, eco: bool, now: u32, avg: u16) -> render::SystemModel 
         test_col: system::TEST_COL.load(Relaxed),
         test_encoder: system::TEST_ENCODER.load(Relaxed),
         split_connected: env!("CARGO_BIN_NAME") == "left" || rmk::DIAGNOSTIC_SPLIT.load(Relaxed),
+        current: state::menu_current_mask(page),
+        dirty: system::DIRTY.load(Relaxed),
+        saved: system::SAVED.load(Relaxed),
         title: system::menu_title(page),
         lines: if page == 0 {
-            [""; 12]
+            [""; 16]
         } else {
             core::array::from_fn(|index| state::menu_line(page, index as u8))
         },
@@ -350,6 +368,9 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
     let mut history = display_update::History::new();
     let mut smooth = display_update::SmoothWpm::new();
     let mut previous_key = None;
+    let mut connected = false;
+    let mut lost_at = None;
+    let mut power_at = None;
     let mut wave = transition::Greeting::default();
     let mut panel_on = false;
     let mut panel_contrast = None;
@@ -415,6 +436,26 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
             history: &live_history,
         };
         let link_ms = wave.age(now, left && !splash && link == 2);
+        if connected && link != 2 {
+            lost_at = Some(now);
+        }
+        connected = link == 2;
+        if connected {
+            lost_at = None;
+        }
+        let charging = state::usb_powered()
+            || matches!(
+                state::battery(),
+                BatteryStatus::Available {
+                    charge_state: types::battery::ChargeState::Charging,
+                    ..
+                }
+            );
+        if charging {
+            power_at.get_or_insert(now);
+        } else {
+            power_at = None;
+        }
         if !plan.awake {
             if panel_on {
                 if command(&mut i2c, &[0xAE]).await {
@@ -445,6 +486,12 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
                 history.average(),
             );
             system.stats.link_ms = link_ms;
+            system.stats.charging = charging;
+            system.stats.charge_ms = power_at.map_or(u32::MAX, |at| now.wrapping_sub(at));
+            system.stats.lost_ms = lost_at.map_or(u32::MAX, |at| now.wrapping_sub(at));
+            if system.stats.lost_ms > 3000 {
+                lost_at = None;
+            }
             let key = if splash {
                 UiKey::Boot(left)
             } else {
@@ -453,7 +500,7 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
             if previous_key != Some(key) || !initialized {
                 let frame = if splash {
                     let mut f = render::Frame::new();
-                    f.center("RC9.7", 36, 1);
+                    f.center("RC9.9", 36, 1);
                     f.center(if left { "LEFT" } else { "RIGHT" }, 52, 1);
                     f.hardware()
                 } else {

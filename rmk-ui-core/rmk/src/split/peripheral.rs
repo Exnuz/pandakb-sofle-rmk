@@ -194,7 +194,12 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                             }
                         }
                         match split_message {
-                            SplitMessage::PandaHello { capabilities, .. } => {
+                            SplitMessage::PandaHello {
+                                capabilities,
+                                version,
+                            } => {
+                                stats_rx.extended = version >= 0x0909
+                                    && capabilities & super::panda_sync::STATS_CAPABILITY != 0;
                                 palette_rx.enable_delta(
                                     capabilities & super::panda_sync::DELTA_CAPABILITY != 0,
                                 );
@@ -290,6 +295,25 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                                     ..Default::default()
                                 };
                                 if let Some((snapshot, time)) = stats_rx.core(epoch, core) {
+                                    crate::panda_stats::receive(snapshot, time);
+                                }
+                            }
+                            SplitMessage::PandaStatsExtra {
+                                epoch,
+                                left_keys,
+                                right_keys,
+                                combo,
+                                combo_best,
+                                session_best,
+                            } if modern => {
+                                if let Some((snapshot, time)) = stats_rx.extra(
+                                    epoch,
+                                    left_keys,
+                                    right_keys,
+                                    combo,
+                                    combo_best,
+                                    session_best,
+                                ) {
                                     crate::panda_stats::receive(snapshot, time);
                                 }
                             }

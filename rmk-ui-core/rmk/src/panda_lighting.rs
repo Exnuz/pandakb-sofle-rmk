@@ -126,6 +126,9 @@ pub fn profile(index: u8) -> bool {
         install_profile(PROFILES[index as usize].read());
     }
     PROFILE.store(index, Relaxed);
+    if old != index {
+        crate::panda_system::mark_dirty();
+    }
     wake();
     true
 }
@@ -300,6 +303,9 @@ pub fn adjust_brightness(increase: bool) {
             .find(|level| *level < value)
             .unwrap_or(0)
     };
+    if next != value {
+        crate::panda_system::mark_dirty();
+    }
     BRIGHT.store(next, Relaxed);
     wake();
 }
@@ -356,6 +362,9 @@ pub fn set_mode(mode: u8) {
     wake();
     let mode = mode.min(MODE_COUNT - 1);
     let old = RGB.swap(mode, Relaxed);
+    if mode != old {
+        crate::panda_system::mark_dirty();
+    }
     // OFF/ON and Vial's repeated GUIDE writes (e.g. brightness edits) are
     // transparent to the effect that GUIDE temporarily replaced.
     if mode == 0 && old != 0 && !(old == 4 && LAST_ON.load(Relaxed) == 0) {
@@ -401,6 +410,7 @@ pub fn step(next: bool) {
 pub fn action(a: LightAction) {
     wake();
     use LightAction::*;
+    let before = capture_profile();
     match a {
         BacklightOn => {
             if RGB.load(Relaxed) == 4 {
@@ -453,6 +463,9 @@ pub fn action(a: LightAction) {
         RgbModeSwirl => set_mode(2),
         _ => {}
     }
+    if before != capture_profile() {
+        crate::panda_system::mark_dirty();
+    }
 }
 /// Handle the exact 32-byte packets used by Vial 0.7.5. Unsupported writes return 0xff.
 pub fn packet(request: &[u8; 32], reply: &mut [u8; 32]) {
@@ -483,6 +496,7 @@ pub fn packet(request: &[u8; 32], reply: &mut [u8; 32]) {
             }
         }
         (0x07, 0x41) => {
+            let before = capture_profile();
             wake();
             let mode = u16::from_le_bytes([request[2], request[3]]);
             let mapped = match mode {
@@ -513,6 +527,9 @@ pub fn packet(request: &[u8; 32], reply: &mut [u8; 32]) {
                 SAT.store(request[6], Relaxed);
             }
             BRIGHT.store(((request[7] as u16 * 100 + 127) / 255) as u8, Relaxed);
+            if before != capture_profile() {
+                crate::panda_system::mark_dirty();
+            }
         }
         // Persistence is handled by the dedicated asynchronous Save path; never
         // acknowledge it from this synchronous packet handler.

@@ -16,6 +16,9 @@ impl Instant {
 mod journal;
 #[path = "../../rmk-ui-core/rmk/src/panda_stats.rs"]
 mod panda_stats;
+mod panda_system {
+    pub static GESTURE_RATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+}
 #[path = "../../rmk-ui-core/rmk/src/panda_stats_model.rs"]
 mod panda_stats_model;
 #[path = "../../rmk-ui-core/rmk/src/panda_wpm.rs"]
@@ -128,6 +131,9 @@ fn progress(n: u32) -> Progress {
         best: 80,
         achievements: 7,
         page: 2,
+        left_keys: n,
+        right_keys: 0,
+        gesture_rate: 0,
     }
 }
 #[test]
@@ -306,7 +312,7 @@ fn journal_roundtrip_crc_marker_and_version() {
     let p = progress(u32::MAX);
     let bytes = journal::encode(p, u32::MAX);
     assert_eq!(journal::decode(&bytes), Some((u32::MAX, p)));
-    for index in 0..36 {
+    for index in 0..44 {
         let mut broken = bytes;
         broken[index] ^= 1;
         assert_eq!(journal::decode(&broken), None, "{index}");
@@ -317,7 +323,7 @@ fn journal_roundtrip_crc_marker_and_version() {
 }
 #[test]
 fn journal_power_loss_at_every_initial_commit_byte() {
-    for cut in 0..4137 {
+    for cut in 0..4145 {
         let mut flash = Flash::new();
         flash.budget = cut;
         let _ = block_on(journal::append(&mut flash, progress(1)));
@@ -340,7 +346,9 @@ fn interrupted_recycle_never_erases_latest_commit() {
     for n in 1..=128 {
         assert!(block_on(journal::append(&mut base, progress(n))).unwrap());
     }
-    for cut in [0, 1, 100, 2048, 4095, 4096, 4097, 4131, 4132, 4135, 4136] {
+    for cut in [
+        0, 1, 100, 2048, 4095, 4096, 4097, 4131, 4132, 4135, 4136, 4139, 4140, 4143, 4144,
+    ] {
         let mut flash = base.clone();
         flash.budget = cut;
         let _ = block_on(journal::append(&mut flash, progress(129)));
@@ -460,4 +468,85 @@ fn runtime_primary_restore_manual_save_reset_and_remote_mirror() {
     );
     let v = panda_stats::snapshot(4000);
     assert_eq!((v.total, v.physical, v.award), (50, 70, 0));
+}
+
+#[test]
+fn progress_v1_migrates_without_inventing_hands() {
+    let mut p = progress(80);
+    p.left_keys = 0;
+    let mut data = journal::encode(p, 34);
+    data[8..12].copy_from_slice(&20u32.to_le_bytes());
+    data[29] = 1;
+    data[36..44].fill(255);
+    let crc = panda_record::crc(&[&data[4..12], &data[16..36]].concat());
+    data[12..16].copy_from_slice(&crc.to_le_bytes());
+    assert_eq!(journal::decode(&data), Some((34, p)));
+    let mut s = State::new();
+    s.key(1, 1, true, 1);
+    s.key(1, 1, true, 2);
+    s.restore(p);
+    s.key(5, 2, true, 3);
+    s.progress.gesture_rate = 3;
+    s.progress.page = 6;
+    let v = s.snapshot(4);
+    assert_eq!(
+        (v.left_keys, v.right_keys, v.physical),
+        (1, 1, p.physical + 2)
+    );
+    assert_eq!(
+        journal::decode(&journal::encode(s.progress, 35)),
+        Some((35, s.progress))
+    );
+    s.change_page(true);
+    assert_eq!(s.progress.page, 0);
+    s.change_page(false);
+    assert_eq!(s.progress.page, 6);
+    s.reset(10);
+    assert_eq!(s.progress.gesture_rate, 3);
+}
+#[test]
+fn session_records_and_exact_combo_boundary() {
+    let mut s = State::new();
+    s.progress.best = 120;
+    for n in 1..=50 {
+        s.record(4, true, n);
+    }
+    s.record(42, false, 1000);
+    assert_eq!(s.snapshot(5049).combo, 50);
+    let v = s.snapshot(5050);
+    assert_eq!((v.combo, v.combo_best), (0, 50));
+    let v = s.snapshot(60000);
+    assert_eq!((v.session_best, v.best), (10, 120));
+}
+#[test]
+fn three_part_pages_require_same_epoch_and_allow_reordering() {
+    for page in [1, 4, 5] {
+        let mut rx = RemoteRx::new();
+        rx.extended = true;
+        let core = Snapshot {
+            page,
+            ..Snapshot::default()
+        };
+        assert!(rx.live(65535, 42, 12, 0, 0, 0, 8).is_none());
+        assert!(rx.core(65535, core).is_none());
+        assert!(rx.extra(0, 13, 29, 77, 88, 60).is_none());
+        assert!(rx.extra(65535, 4, 4, 4, 4, 4).is_none());
+        assert!(rx.core(0, core).is_none());
+        let (v, t) = rx.live(0, 42, 12, 0, 0, 0, 9).unwrap();
+        assert_eq!(
+            (
+                v.page,
+                v.combo,
+                v.combo_best,
+                v.session_best,
+                v.left_keys,
+                v.right_keys,
+                t
+            ),
+            (page, 77, 88, 60, 13, 29, 9)
+        );
+        assert!(rx.extra(0, 1, 1, 1, 1, 1).is_none());
+        assert!(rx.core(1, Snapshot::default()).is_none());
+        assert_eq!(rx.live(1, 42, 12, 0, 0, 0, 10).unwrap().0.combo, 0);
+    }
 }

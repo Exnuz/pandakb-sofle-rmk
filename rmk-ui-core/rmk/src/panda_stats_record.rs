@@ -7,7 +7,7 @@ pub const PAGES: usize = 4;
 pub const RECORD: usize = 128;
 pub const PER_PAGE: usize = PAGE / RECORD;
 pub const SLOTS: usize = PER_PAGE * PAGES;
-const BODY: usize = 36;
+const BODY: usize = 44;
 const _: () = core::assert!(BASE as usize + PAGES * PAGE == 0xE0000);
 #[repr(align(4))]
 struct Buffer([u8; RECORD]);
@@ -18,22 +18,25 @@ pub struct Located {
     pub progress: Progress,
 }
 fn checksum(data: &[u8; RECORD]) -> u32 {
-    let mut covered = [0; 28];
+    let end = if data[29] == 1 { 36 } else { BODY };
+    let mut covered = [0; BODY - 8];
     covered[..8].copy_from_slice(&data[4..12]);
-    covered[8..].copy_from_slice(&data[16..BODY]);
-    crate::panda_record::crc(&covered)
+    covered[8..end - 8].copy_from_slice(&data[16..end]);
+    crate::panda_record::crc(&covered[..end - 8])
 }
 pub fn encode(progress: Progress, sequence: u32) -> [u8; RECORD] {
     let mut data = [255; RECORD];
     data[..4].copy_from_slice(b"PKS1");
     data[4..8].copy_from_slice(&sequence.to_le_bytes());
-    data[8..12].copy_from_slice(&20u32.to_le_bytes());
+    data[8..12].copy_from_slice(&28u32.to_le_bytes());
     data[16..20].copy_from_slice(&progress.total.to_le_bytes());
     data[20..24].copy_from_slice(&progress.lifetime_secs.to_le_bytes());
     data[24..26].copy_from_slice(&progress.best.to_le_bytes());
     data[26..28].copy_from_slice(&progress.achievements.to_le_bytes());
-    data[28] = progress.page.min(3);
-    data[29..32].copy_from_slice(&[1, 0, 0]);
+    data[28] = progress.page.min(6);
+    data[29..32].copy_from_slice(&[2, progress.gesture_rate.min(3), 0]);
+    data[36..40].copy_from_slice(&progress.left_keys.to_le_bytes());
+    data[40..44].copy_from_slice(&progress.right_keys.to_le_bytes());
     data[32..36].copy_from_slice(&progress.physical.to_le_bytes());
     let crc = checksum(&data);
     data[12..16].copy_from_slice(&crc.to_le_bytes());
@@ -41,11 +44,14 @@ pub fn encode(progress: Progress, sequence: u32) -> [u8; RECORD] {
     data
 }
 pub fn decode(data: &[u8; RECORD]) -> Option<(u32, Progress)> {
+    let legacy = data[29] == 1;
     if data[..4] != *b"PKS1"
-        || data[8..12] != 20u32.to_le_bytes()
+        || data[8..12] != (if legacy { 20u32 } else { 28 }).to_le_bytes()
         || data[RECORD - 4..] != [0; 4]
-        || data[28] > 3
-        || data[29..32] != [1, 0, 0]
+        || data[28] > if legacy { 3 } else { 6 }
+        || !(legacy || data[29] == 2)
+        || data[30] > if legacy { 0 } else { 3 }
+        || data[31] != 0
         || u32::from_le_bytes(data[12..16].try_into().unwrap()) != checksum(data)
     {
         return None;
@@ -59,6 +65,17 @@ pub fn decode(data: &[u8; RECORD]) -> Option<(u32, Progress)> {
             best: u16::from_le_bytes(data[24..26].try_into().unwrap()),
             achievements: u16::from_le_bytes(data[26..28].try_into().unwrap()),
             page: data[28],
+            gesture_rate: data[30],
+            left_keys: if legacy {
+                0
+            } else {
+                u32::from_le_bytes(data[36..40].try_into().unwrap())
+            },
+            right_keys: if legacy {
+                0
+            } else {
+                u32::from_le_bytes(data[40..44].try_into().unwrap())
+            },
         },
     ))
 }

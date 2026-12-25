@@ -48,3 +48,43 @@ Platform 1 is QMK and 2 is RMK. Role 0 means hardware-handed QMK and 1 means
 RMK LEFT central, including requests forwarded by RECEIVER. Byte 6 is the
 capabilities version. Byte 11 is the color storage/wire schema identifier.
 All remaining bytes are zero. Legacy echo responses fail this check.
+
+
+## Extended nRF interface (marker version 1)
+
+AC bytes 0–11 stay unchanged. Bytes 12=99h, 13=01h advertise this extension;
+only the nRF profile enables it. Absence of the marker retains legacy behavior.
+All integers below are unsigned little-endian. No automatic HID reconnection,
+background writes, effect preview or flash-save retry is performed.
+
+| Request | Successful reply |
+| --- | --- |
+| `02 AD` | bytes 2–3 LEFT version, 4–5 RIGHT version, 6–7 receiver version (0 unknown); byte 8 RIGHT sync (0 offline, 1 waiting, 2 palette ACK, 3 not applicable); bytes 9–16 active preferences; 17 read-only RGB slot; 18 active layer; 19–22 revision |
+| `02 AE layer` | echo bytes 0–2; bytes 3–6 CRC32 IEEE; 7–10 revision |
+| `02 AF mode brightness hue saturation speed zone flags timeout` | complete padded request echo; changes RAM only |
+| `02 B0 revision[4]` | echo first 6 bytes only after a successful revision-guarded persistent RGB save |
+
+Preferences limits: mode 0–9, brightness 0–100, hue/saturation/speed 0–255,
+zone 0 all / 1 keys / 2 underglow; flags bit 0 Caps and bit 1 low battery;
+timeout 0 auto / 1 20 seconds / 2 5 minutes / 3 never. RGB slot is informational;
+this interface does not switch slots. Versions are firmware-reported numbers,
+not identity proof or hardware-test evidence.
+
+Each AE hash covers exactly 504 bytes for its layer: 216 primary RGB bytes
+(LED index order), 216 blink RGB bytes, then 72 flag bytes. CRC32 IEEE uses
+reflected polynomial EDB88320h, initial FFFFFFFFh, final XOR FFFFFFFFh.
+The default project layer (216 bytes 20h, then 288 zero bytes) hashes B9F17F74h.
+
+The UI passes its expected preferences to Save. It reads AD and compares all
+8 preferences, verifies every AE digest against the captured project, requires
+the same revision in AD and every AE, then sends B0 with that revision. This
+uses 10 exchanges; palette-only API calls without expected preferences use 9.
+A mismatch, timeout or rejected B0 aborts with no retry. If an advertised AE
+is explicitly rejected, fallback performs full palette readback and rechecks
+expected preferences before ordinary A6. Legacy/unadvertised interfaces use
+152 full-readback requests then A6; this fallback cannot provide B0 atomicity
+against independent clients or local menu writes.
+
+Diagnostic exports include reported versions, sync state, roles, active slot,
+layer, revision and timing counters. They omit RGB preferences, palette data,
+key events, USB serial numbers and raw HID reports.

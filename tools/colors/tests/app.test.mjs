@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { Colors, newProject } from '../web/protocol.mjs';
+import {profileBundle} from '../web/editor.mjs';
 import { draftKey } from '../web/drafts.mjs';
 
 let instance = 0;
@@ -47,8 +48,10 @@ async function createApp(t, initial = newProject('qmk'), applying, options = {})
     requestDevice: async () => [device],
     addEventListener: (name, callback) => listeners.set(name, callback),
   } }, configurable: true });
-  const previous = Object.fromEntries(['identify', 'apply', 'preview', 'save', 'getDiagnostics'].map(name => [name, Colors.prototype[name]]));
-  Colors.prototype.identify = async () => { calls.identifying++; await options.identifying?.promise; return structuredClone(initial); };
+  const previous = Object.fromEntries(['identify', 'apply', 'preview', 'save', 'getDiagnostics', 'previewPreferences', 'refreshStatus'].map(name => [name, Colors.prototype[name]]));
+  Colors.prototype.identify = async function() { calls.identifying++; await options.identifying?.promise; if(options.extended){this.capability={extended:1};this.statusSnapshot={versions:{left:0x0909,right:0x0908,receiver:0},rightSync:2,profile:0,activeLayer:0,preferences:{mode:8,brightness:20,hue:0,saturation:255,speed:128,zone:0,flags:0,timeout:0}};}return structuredClone(initial); };
+  Colors.prototype.previewPreferences=async function(prefs){calls.preferences=structuredClone(prefs);this.statusSnapshot.preferences=structuredClone(prefs);return structuredClone(this.statusSnapshot);};
+  Colors.prototype.refreshStatus=async function(){return structuredClone(this.statusSnapshot);};
   Colors.prototype.apply = async value => { calls.applied.push(structuredClone(value)); await applying?.promise; };
   Colors.prototype.preview = async value => { calls.previewed.push(structuredClone(value)); await applying?.promise; };
   Colors.prototype.save = async value => { calls.saved.push(structuredClone(value)); };
@@ -448,4 +451,51 @@ test('unreadable draft replacement requires consent and no-op paint preserves ve
   elements.get('color').value='#010203'; elements.get('paint').onclick();
   assert.equal(dialogs.messages.length,1); assert.match(dialogs.messages[0],/unreadable or newer-version/);
   assert.deepEqual(JSON.parse(storage.getItem(draftKey('qmk'))).project.layers[0][7].rgb,[1,2,3]);
+});
+
+
+test('named projects, Undo/Redo shortcuts and underglow selections use real handlers offline',async t=>{
+ const {elements,listeners,calls}=await createApp(t);
+ elements.get('select-under').onclick();assert.equal(elements.get('selection').textContent,'14 selected');
+ elements.get('color').value='#010203';elements.get('paint').onclick();
+ elements.get('project-name').value='Night';elements.get('project-save').onclick();assert.equal(elements.get('project-list').value,'Night');
+ elements.get('color').value='#aabbcc';elements.get('paint').onclick();
+ let prevented=0;listeners.get('keydown')({key:'z',ctrlKey:true,target:{tagName:'INPUT'},preventDefault(){prevented++;}});assert.equal(prevented,0);
+ listeners.get('keydown')({key:'z',ctrlKey:true,target:{tagName:'BUTTON'},preventDefault(){prevented++;}});assert.equal(prevented,1);
+ assert.equal(elements.get('leds').children[1].children[0].style.backgroundColor,'rgb(1,2,3)');
+ listeners.get('keydown')({key:'y',ctrlKey:true,preventDefault(){}});assert.equal(elements.get('leds').children[1].children[0].style.backgroundColor,'rgb(170,187,204)');
+ elements.get('project-open').onclick();assert.equal(elements.get('leds').children[1].children[0].style.backgroundColor,'rgb(1,2,3)');assert.equal(elements.get('undo').disabled,false);
+ assert.equal(calls.applied.length,0);assert.equal(calls.saved.length,0);
+ elements.get('select-left').onclick();assert.equal(elements.get('selection').textContent,'36 selected');elements.get('select-keys').onclick();assert.equal(elements.get('selection').textContent,'58 selected');
+});
+test('selection clipboard, mirror, gradient and recent colors preserve undoable local state',async t=>{
+ const {elements,storage}=await createApp(t);
+ elements.get('leds').children[0].children[0].onclick();elements.get('color').value='#0102fe';elements.get('paint').onclick();
+ elements.get('copy-leds').onclick();elements.get('mirror-leds').onclick();
+ let p=JSON.parse(storage.getItem(draftKey('qmk'))).project;assert.deepEqual(p.layers[0][43].rgb,[1,2,254]);
+ elements.get('select-under').onclick();elements.get('paste-leds').onclick();p=JSON.parse(storage.getItem(draftKey('qmk'))).project;assert.deepEqual(p.layers[0][0].rgb,[1,2,254]);assert.deepEqual(p.layers[0][36].rgb,[1,2,254]);
+ elements.get('color').value='#000001';elements.get('gradient-end').value='#fefdfc';elements.get('gradient-axis').value='x';elements.get('gradient').onclick();assert.ok(elements.get('recent-colors').children.length>=2);
+ elements.get('undo').onclick();assert.equal(elements.get('leds').children[1].children[0].style.backgroundColor,'rgb(1,2,254)');elements.get('redo').onclick();assert.equal(elements.get('redo').disabled,true);
+});
+test('full RGB profile preferences import is local, guarded, undoable and survives connect until explicitly previewed',async t=>{
+ const {elements,calls,listeners}=await createApp(t,newProject('rmk'),undefined,{extended:true});
+ elements.get('platform').value='rmk';elements.get('platform').onchange();
+ const prefs={mode:3,brightness:77,hue:19,saturation:23,speed:45,zone:2,flags:3,timeout:1};
+ const bundle=profileBundle(newProject('rmk'),prefs);elements.get('file').files=[{text:async()=>JSON.stringify(bundle)}];await elements.get('file').onchange();
+ assert.equal(elements.get('pref-brightness').value,'77');assert.equal(calls.applied.length,0);assert.equal(calls.preferences,undefined);
+ let warned=false;listeners.get('beforeunload')({preventDefault(){warned=true;}});assert.equal(warned,true);
+ await elements.get('connect').onclick();assert.equal(elements.get('pref-brightness').value,'77');await elements.get('preview').onclick();assert.equal(elements.get('save').disabled,true);
+ await elements.get('preview-preferences').onclick();assert.deepEqual(calls.preferences,prefs);assert.equal(elements.get('save').disabled,false);await elements.get('save').onclick();
+ warned=false;listeners.get('beforeunload')({preventDefault(){warned=true;}});assert.equal(warned,false);
+ assert.match(elements.get('firmware-status').textContent,/RIGHT 9.8/);assert.match(elements.get('firmware-status').textContent,/acknowledged/);
+ elements.get('pref-brightness').value='45';elements.get('pref-brightness').onchange();assert.equal(elements.get('save').disabled,true);elements.get('undo').onclick();assert.equal(elements.get('pref-brightness').value,'77');
+});
+
+
+test('legacy QMK can save palettes after profile import without falsely protecting unsupported preferences',async t=>{
+ const {elements,calls,listeners}=await createApp(t);
+ const preferences={mode:3,brightness:77,hue:19,saturation:23,speed:45,zone:2,flags:3,timeout:1};
+ const value=profileBundle(newProject('qmk'),preferences);elements.get('file').files=[{text:async()=>JSON.stringify(value)}];await elements.get('file').onchange();
+ await elements.get('connect').onclick();await elements.get('preview').onclick();assert.equal(elements.get('save').disabled,false);assert.equal(elements.get('preview-preferences').disabled,true);assert.equal(elements.get('pref-mode').disabled,true);
+ await elements.get('save').onclick();assert.equal(calls.saved.length,1);let warned=false;listeners.get('beforeunload')({preventDefault(){warned=true;}});assert.equal(warned,true);
 });

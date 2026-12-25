@@ -12,8 +12,19 @@ mod companion;
 #[path = "render_stats.rs"]
 mod statistics;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stats {
+    pub left_keys: u32,
+    pub right_keys: u32,
+    pub gesture_rate: u8,
+    pub session_best: u16,
+    pub combo: u32,
+    pub combo_best: u32,
+    pub achievements: u16,
+    pub charging: bool,
+    pub charge_ms: u32,
+    pub lost_ms: u32,
+    pub record_ms: u32,
     pub physical: u32,
     pub session_physical: u32,
     pub total: u32,
@@ -32,6 +43,41 @@ pub struct Stats {
     pub link_ms: u16,
     pub page: u8,
     pub gear: u8,
+}
+impl Default for Stats {
+    fn default() -> Self {
+        Self {
+            left_keys: Default::default(),
+            right_keys: Default::default(),
+            gesture_rate: Default::default(),
+            session_best: Default::default(),
+            combo: Default::default(),
+            combo_best: Default::default(),
+            achievements: Default::default(),
+            charging: Default::default(),
+            charge_ms: Default::default(),
+            lost_ms: u32::MAX,
+            record_ms: u32::MAX,
+            physical: Default::default(),
+            session_physical: Default::default(),
+            total: Default::default(),
+            session: Default::default(),
+            active_secs: Default::default(),
+            lifetime_secs: Default::default(),
+            best: Default::default(),
+            avg: Default::default(),
+            paws: Default::default(),
+            action: Default::default(),
+            action_ms: Default::default(),
+            idle_ms: Default::default(),
+            award: Default::default(),
+            award_value: Default::default(),
+            award_ms: Default::default(),
+            link_ms: Default::default(),
+            page: Default::default(),
+            gear: Default::default(),
+        }
+    }
 }
 pub fn level(total: u32) -> u32 {
     1 + total / 10_000
@@ -98,7 +144,10 @@ pub struct SystemModel {
     pub test_encoder: u8,
     pub split_connected: bool,
     pub title: &'static str,
-    pub lines: [&'static str; 12],
+    pub lines: [&'static str; 16],
+    pub current: u16,
+    pub dirty: bool,
+    pub saved: bool,
 }
 impl Default for SystemModel {
     fn default() -> Self {
@@ -122,8 +171,23 @@ impl Default for SystemModel {
             test_encoder: 255,
             split_connected: true,
             title: "",
-            lines: [""; 12],
+            lines: [""; 16],
+            current: 0,
+            dirty: false,
+            saved: false,
         }
+    }
+}
+/// A dongle is required only when that transport is selected. Unknown is never a mismatch.
+pub fn version_status(s: &SystemModel, mode: u8) -> &'static str {
+    if (s.right_version != 0 && s.right_version != s.version)
+        || (mode == 0 && s.receiver_version != 0 && s.receiver_version != s.version)
+    {
+        "DIFF"
+    } else if s.right_version == 0 || (mode == 0 && s.receiver_version == 0) {
+        "WAIT"
+    } else {
+        "OK"
     }
 }
 pub fn versions_differ(s: &SystemModel) -> bool {
@@ -169,7 +233,7 @@ fn choices<'a>(page: u8, s: &'a SystemModel) -> &'a [&'static str] {
             .lines
             .iter()
             .position(|line| line.is_empty())
-            .unwrap_or(12);
+            .unwrap_or(s.lines.len());
         return &s.lines[..count];
     }
     super::system::lines(page)
@@ -183,8 +247,11 @@ pub fn frame_key(left: bool, m: &Model, s: &SystemModel, tick: u64) -> FrameKey 
     let selected = items.get(m.selection as usize).copied().unwrap_or("");
     let mut significant = *s;
     significant.stats = Stats::default();
+    if m.page == 16 {
+        significant.stats.total = s.stats.total;
+    }
     let award = m.page == 0 && !left && statistics::award_active(s);
-    let speed = m.page == 0 && !left && !award && s.stats.page.min(3) == 0;
+    let speed = m.page == 0 && !left && !award && s.stats.page.min(6) == 0;
     if m.page == 0 && !left {
         if award {
             significant.stats.award = s.stats.award;
@@ -192,10 +259,11 @@ pub fn frame_key(left: bool, m: &Model, s: &SystemModel, tick: u64) -> FrameKey 
             significant.stats.total = s.stats.total;
             significant.stats.gear = s.stats.gear;
         } else {
-            significant.stats.page = s.stats.page.min(3);
-            match s.stats.page.min(3) {
+            significant.stats.page = s.stats.page.min(6);
+            match s.stats.page.min(6) {
                 0 => significant.stats.avg = s.stats.avg,
                 1 => {
+                    significant.stats.session_best = s.stats.session_best;
                     significant.stats.session_physical = s.stats.session_physical;
                     significant.stats.session = s.stats.session;
                     significant.stats.active_secs = s.stats.active_secs;
@@ -206,6 +274,15 @@ pub fn frame_key(left: bool, m: &Model, s: &SystemModel, tick: u64) -> FrameKey 
                     significant.stats.lifetime_secs = s.stats.lifetime_secs;
                     significant.stats.best = s.stats.best;
                 }
+                4 => {
+                    significant.stats.left_keys = s.stats.left_keys;
+                    significant.stats.right_keys = s.stats.right_keys;
+                }
+                5 => {
+                    significant.stats.combo = s.stats.combo;
+                    significant.stats.combo_best = s.stats.combo_best;
+                }
+                6 => significant.stats.achievements = s.stats.achievements,
                 _ => significant.stats.total = s.stats.total,
             }
         }
@@ -508,6 +585,25 @@ impl Frame {
         self.center(title, 15, 1);
         self.rect(2, 24, 28, 1, true);
         match m.page {
+            16 => {
+                let selected = m.selection.min(5);
+                if selected < 5 {
+                    companion::preview(self, selected, tick);
+                }
+                self.center(super::system::lines(16)[selected as usize], 78, 1);
+                if selected < 5 && !gear_unlocked(selected, s.stats.total) {
+                    let mut text = heapless::String::<12>::new();
+                    let needed = [0, 20, 30, 50, 100][selected as usize];
+                    write!(text, "LVL {}", needed).ok();
+                    self.center(&text, 94, 1);
+                } else if s.current & (1 << selected) != 0 {
+                    self.center("WORN", 94, 1);
+                } else if selected < 5 {
+                    self.center("SELECT", 94, 1);
+                }
+                self.center("TURN", 108, 1);
+                return;
+            }
             29 => {
                 for (i, label) in ["WRITES", "ERRORS"].iter().enumerate() {
                     let y = 38 + i as i16 * 36;
@@ -535,18 +631,8 @@ impl Frame {
                 self.version_row("L", s.version, 44);
                 self.version_row("R", s.right_version, 58);
                 self.version_row("DG", s.receiver_version, 72);
-                let mismatch = versions_differ(s);
-                self.badge(
-                    if mismatch {
-                        "DIFF"
-                    } else if s.right_version != 0 && s.receiver_version != 0 {
-                        "OK"
-                    } else {
-                        "WAIT"
-                    },
-                    89,
-                    mismatch,
-                );
+                let status = version_status(s, m.mode);
+                self.badge(status, 89, status == "DIFF");
                 self.center("BACK", 110, 1);
                 return;
             }
@@ -607,6 +693,9 @@ impl Frame {
                 m.selection as usize == first + index,
                 tick,
             );
+            if s.current & (1 << (first + index)) != 0 {
+                self.rect(0, 33 + index as i16 * 12, 1, 3, true);
+            }
         }
         let mut position = heapless::String::<8>::new();
         write!(
@@ -642,6 +731,10 @@ impl Frame {
         }
         if !left && !s.split_connected {
             f.badge("NO LEFT", 117, false);
+        } else if m.page != 0 && s.dirty {
+            f.badge("UNSAVED", 117, true);
+        } else if m.page != 0 && s.saved {
+            f.badge("SAVED", 117, true);
         } else {
             f.connection(m, tick);
         }

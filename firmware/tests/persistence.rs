@@ -53,6 +53,56 @@ impl NorFlash for Memory {
     }
 }
 fn tail_records() {
+    // Exercise the real encoder, flash writer, CRC reader and decoder together.
+    let mut baseline = [0; 34];
+    panda_lighting::snapshot_profiles(&mut baseline);
+    for marker in 0u8..=255 {
+        let mut data = baseline;
+        data[30] = marker;
+        let mut raw = [255; 4096];
+        panda_record::seal_lighting_tail(&mut raw, &data);
+        assert_eq!(
+            panda_record::lighting_tail(&raw).is_some(),
+            (0xa8..=0xfc).contains(&marker)
+        );
+    }
+    for packed in 0..80u8 {
+        use core::sync::atomic::Ordering::Relaxed;
+        assert!(panda_lighting::profile(packed % 5));
+        panda_system::RGB_TIMEOUT.store(packed / 5 % 4, Relaxed);
+        panda_system::DEBOUNCE.store(packed / 20, Relaxed);
+        let mut data = [0; 34];
+        panda_lighting::snapshot_profiles(&mut data);
+        assert_eq!(data[30], 0xad + packed);
+        let mut flash = Memory {
+            bytes: vec![255; 8192],
+            writes: 0,
+            erases: 0,
+            fail: None,
+        };
+        let format = panda_record::LIGHTING;
+        assert!(block_on(format.commit(
+            &mut flash,
+            0,
+            &mut [255; 4096],
+            &mut [255; 4096],
+            |page| panda_record::seal_lighting_tail(page, &data)
+        )));
+        let page = format
+            .latest(
+                flash.bytes[..4096].try_into().unwrap(),
+                flash.bytes[4096..].try_into().unwrap(),
+            )
+            .unwrap();
+        assert!(panda_lighting::restore_profiles(&baseline));
+        assert!(panda_lighting::restore_profiles(
+            panda_record::lighting_tail(page).unwrap()
+        ));
+        let mut restored = [0; 34];
+        panda_lighting::snapshot_profiles(&mut restored);
+        assert_eq!(restored, data);
+    }
+    assert!(panda_lighting::restore_profiles(&baseline));
     for old in 0..80 {
         for live in 0..80 {
             let mut original = [0x80; 34];
@@ -87,6 +137,14 @@ fn tail_records() {
         page[16..16 + panda_record::PAYLOAD].fill(17);
         panda_record::seal_lighting_tail(page, &state);
     };
+    assert!(!block_on(format.commit_checked(
+        &mut flash,
+        0,
+        &mut a,
+        &mut b,
+        |_| false
+    )));
+    assert_eq!((flash.erases, flash.writes), (0, 0));
     assert!(block_on(
         format.commit(&mut flash, 0, &mut a, &mut b, snapshot)
     ));

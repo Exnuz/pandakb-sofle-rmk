@@ -259,8 +259,8 @@ fn award(f: &mut Frame, s: &SystemModel) {
         }
         _ => {
             let (value, label, detail) = match s.stats.award_value {
-                1 => ("1K", "KEYS", "TOTAL"),
-                2 => ("1M", "KEYS", "TOTAL"),
+                1 => ("1K", "CHARS", "TOTAL"),
+                2 => ("1M", "CHARS", "TOTAL"),
                 3 => ("60", "WPM", "1 MIN"),
                 4 => ("100", "WPM", "1 MIN"),
                 5 => ("1", "HOUR", "ACTIVE"),
@@ -281,14 +281,28 @@ pub(super) fn draw(f: &mut Frame, m: &Model, s: &SystemModel) {
         award(f, s);
         return;
     }
-    match s.stats.page.min(3) {
+    match s.stats.page.min(6) {
         1 | 2 => {
             let all = s.stats.page == 2;
             f.badge(if all { "TOTAL" } else { "SESSION" }, 12, true);
             f.center("CHARS", 24, 1);
-            fit(f, &count(if all { s.stats.total } else { s.stats.session }),31,1);
+            fit(
+                f,
+                &count(if all { s.stats.total } else { s.stats.session }),
+                31,
+                1,
+            );
             f.center("KEYS", 39, 1);
-            fit(f, &count(if all { s.stats.physical } else { s.stats.session_physical }),46,1);
+            fit(
+                f,
+                &count(if all {
+                    s.stats.physical
+                } else {
+                    s.stats.session_physical
+                }),
+                46,
+                1,
+            );
             f.rect(2, 53, 28, 1, true);
             f.center("ACTIVE", 60, 1);
             fit(
@@ -302,7 +316,11 @@ pub(super) fn draw(f: &mut Frame, m: &Model, s: &SystemModel) {
                 1,
             );
             f.rect(2, 82, 28, 1, true);
-            f.center(if all { "BEST 1M" } else { "AVG WPM" }, 89, 1);
+            f.center(
+                if all { "BEST 1M" } else { "AVG WPM" },
+                if all { 89 } else { 86 },
+                1,
+            );
             let number = if all {
                 s.stats.best as u32
             } else if s.stats.active_secs == 0 {
@@ -311,7 +329,71 @@ pub(super) fn draw(f: &mut Frame, m: &Model, s: &SystemModel) {
                 (s.stats.session as u64 * 12 / s.stats.active_secs as u64).min(u32::MAX as u64)
                     as u32
             };
-            fit(f, &count(number), 100, 2);
+            fit(
+                f,
+                &count(number),
+                if all { 100 } else { 94 },
+                if all { 2 } else { 1 },
+            );
+            if !all {
+                f.center("BEST 1M", 103, 1);
+                fit(f, &count(s.stats.session_best as u32), 110, 1);
+            }
+        }
+        4 => {
+            f.badge("HANDS", 12, true);
+            f.center("LEFT", 26, 1);
+            fit(f, &count(s.stats.left_keys), 35, 2);
+            f.center("RIGHT", 53, 1);
+            fit(f, &count(s.stats.right_keys), 62, 2);
+            let sum = s.stats.left_keys as u64 + s.stats.right_keys as u64;
+            let left = if sum == 0 {
+                0
+            } else {
+                (s.stats.left_keys as u64 * 100 / sum) as u32
+            };
+            f.rect(1, 82, 30, 7, true);
+            f.rect(2, 83, 28, 5, false);
+            if sum != 0 {
+                f.rect(2, 83, (left * 28 / 100) as i16, 5, true);
+            }
+            f.center("L / R", 94, 1);
+            let mut text = heapless::String::<16>::new();
+            if sum == 0 {
+                text.push_str("-- / --").ok();
+            } else {
+                write!(text, "{} / {}", left, 100 - left).ok();
+            }
+            fit(f, &text, 105, 1);
+        }
+        5 => {
+            f.badge("COMBO", 12, true);
+            f.center("CHARS", 26, 1);
+            fit(f, &count(s.stats.combo), 38, 3);
+            f.rect(2, 66, 28, 1, true);
+            f.center("BEST", 77, 1);
+            fit(f, &count(s.stats.combo_best), 88, 2);
+            f.center("SESSION", 108, 1);
+        }
+        6 => {
+            f.badge("AWARDS", 12, true);
+            for (i, label) in [
+                "1K CHR", "1M CHR", "60 WPM", "100WPM", "1 HOUR", "LV 100", "BAMBOO", "EMOTES",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let y = 26 + i as i16 * 10;
+                let on = s.stats.achievements & (1 << i) != 0;
+                f.rect(0, y + 1, 4, 4, true);
+                if !on {
+                    f.rect(1, y + 2, 2, 2, false);
+                }
+                f.text(label, 6, y, 1, true);
+            }
+            let mut text = heapless::String::<16>::new();
+            write!(text, "{} / 8", (s.stats.achievements & 255).count_ones()).ok();
+            f.center(&text, 109, 1);
         }
         3 => {
             f.badge("LEVEL", 12, true);

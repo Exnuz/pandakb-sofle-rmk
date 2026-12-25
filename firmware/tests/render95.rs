@@ -1,5 +1,11 @@
-//! Standalone tests/preview of the actual RC9.7 renderer, without USB/BLE devices.
+//! Standalone tests/preview of the actual RC9.9 renderer, without USB/BLE devices.
 #![allow(dead_code)]
+pub mod panda_colors {
+    pub static REVISION: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    pub fn invalidate() {
+        REVISION.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
 pub mod types {
     pub use rmk_types::{ble, connection};
 }
@@ -39,6 +45,14 @@ fn settings() -> SystemModel {
             active_secs: 720,
             lifetime_secs: 31320,
             best: 100,
+            session_best: 72,
+            left_keys: 190000,
+            right_keys: 162408,
+            combo: 42,
+            combo_best: 81,
+            achievements: 0b10110101,
+            lost_ms: u32::MAX,
+            record_ms: u32::MAX,
             avg: 44,
             ..Stats::default()
         },
@@ -274,7 +288,7 @@ fn no_whole_screen_shift_in_any_power_policy() {
 fn all_menu_pages_and_idle_gesture_boundaries_have_safe_cache_keys() {
     let h = [40; 30];
     let mut m = model(&h);
-    for page in 1..=29 {
+    for page in 1..=30 {
         m.page = page;
         let s = SystemModel {
             title: system::menu_title(page),
@@ -334,7 +348,7 @@ fn cache_hit_always_means_identical_pixels_across_age_boundaries() {
         1799, 1800, 1999, 2000, 3499, 3500,
     ];
     for left in [true, false] {
-        for page in 0..4 {
+        for page in 0..7 {
             for action in 0..5 {
                 for award in 0..5 {
                     let mut last = None;
@@ -540,6 +554,22 @@ fn export_actual_framebuffer_preview() {
         0,
         100,
     ));
+    for (event, label) in [
+        (0, "Connection lost"),
+        (1, "Charging"),
+        (2, "Session record"),
+    ] {
+        let mut current = base;
+        match event {
+            0 => current.stats.lost_ms = 400,
+            1 => {
+                current.stats.charging = true;
+                current.stats.charge_ms = 400;
+            }
+            _ => current.stats.record_ms = 400,
+        }
+        examples.push((label, current, 0, 0, 0, 100));
+    }
     examples.push((
         "Sleeping",
         SystemModel {
@@ -554,7 +584,14 @@ fn export_actual_framebuffer_preview() {
         0,
         100,
     ));
-    for (page, label) in [(1, "Session"), (2, "Lifetime"), (3, "Level progress")] {
+    for (page, label) in [
+        (1, "Session"),
+        (2, "Lifetime"),
+        (3, "Level progress"),
+        (4, "Hands / lifetime"),
+        (5, "Combo / session"),
+        (6, "Awards / earned"),
+    ] {
         examples.push((
             label,
             SystemModel {
@@ -591,6 +628,8 @@ fn export_actual_framebuffer_preview() {
         ));
     }
     for (page, label) in [
+        (16, "PET preview / locked accessory"),
+        (30, "Gesture frequency"),
         (17, "Main menu · no panda"),
         (2, "RGB menu · MORE"),
         (6, "Versions"),
@@ -608,14 +647,20 @@ fn export_actual_framebuffer_preview() {
         examples.push((label, s, 0, 0, page, 100));
     }
     let mut html = String::from(
-        "<!doctype html><meta charset='utf-8'><title>RC9.7 actual framebuffer preview</title><style>body{background:#121720;color:#e8f1fa;font:14px system-ui;margin:28px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}.card{background:#1d2633;border-radius:12px;padding:12px}.pair{display:flex;gap:22px;justify-content:center}svg{width:96px;height:384px;border:6px solid #060a10;image-rendering:pixelated}h2{font-size:14px}</style><h1>RC9.7 · actual Rust framebuffer</h1><p>Original approved panda layout. Fixed 0–180 WPM / 15 × 4-second bars. Logical 32×128 view; hardware rotation is tested separately. No hardware connected.</p><div class='grid'>",
+        "<!doctype html><meta charset='utf-8'><title>RC9.9 actual framebuffer preview</title><style>body{background:#121720;color:#e8f1fa;font:14px system-ui;margin:28px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}.card{background:#1d2633;border-radius:12px;padding:12px}.pair{display:flex;gap:22px;justify-content:center}svg{width:96px;height:384px;border:6px solid #060a10;image-rendering:pixelated}h2{font-size:14px}</style><h1>RC9.9 · actual Rust framebuffer</h1><p>Original approved panda layout. Fixed 0–180 WPM / 15 × 4-second bars. Logical 32×128 view; hardware rotation is tested separately. No hardware connected.</p><div class='grid'>",
     );
     for (label, s, mods, leds, page, tick) in examples {
         let mut m = model(&h);
         m.mods = mods;
         m.leds = leds;
         m.page = page;
-        m.selection = if page == 2 { 11 } else { 0 };
+        m.selection = if page == 2 {
+            11
+        } else if page == 16 {
+            4
+        } else {
+            0
+        };
         let l = Frame::draw_with_system(true, &m, &s, tick);
         m.page = 0;
         m.battery = Some(76);
@@ -632,4 +677,146 @@ fn export_actual_framebuffer_preview() {
         std::fs::create_dir_all(parent).unwrap();
     }
     std::fs::write(path, html).unwrap();
+}
+
+#[test]
+fn new_statistics_pages_keep_edges_and_respond_to_their_data() {
+    let h = [0; 30];
+    let m = model(&h);
+    let s = settings();
+    let home = Frame::draw_with_system(false, &m, &s, 0);
+    let mut frames = Vec::new();
+    for page in 0..7 {
+        let mut current = s;
+        current.stats.page = page;
+        let frame = Frame::draw_with_system(false, &m, &current, 0);
+        assert!(!frames.contains(&frame.pixels));
+        frames.push(frame.pixels);
+        assert_eq!(region(&home, 0, 0, 32, 8), region(&frame, 0, 0, 32, 8));
+        assert_eq!(
+            region(&home, 0, 117, 32, 11),
+            region(&frame, 0, 117, 32, 11)
+        );
+    }
+    for (page, field) in [(1, 0), (4, 1), (4, 2), (5, 3), (5, 4), (6, 5)] {
+        let mut before = s;
+        before.stats.page = page;
+        let mut after = before;
+        match field {
+            0 => after.stats.session_best += 1,
+            1 => after.stats.left_keys += 9000,
+            2 => after.stats.right_keys += 9000,
+            3 => after.stats.combo += 1,
+            4 => after.stats.combo_best += 1,
+            _ => after.stats.achievements ^= 1,
+        }
+        let a = Frame::draw_with_system(false, &m, &before, 0);
+        let b = Frame::draw_with_system(false, &m, &after, 0);
+        assert_ne!(a.pixels, b.pixels, "page {page} field {field}");
+        assert_ne!(
+            frame_key(false, &m, &before, 0),
+            frame_key(false, &m, &after, 0),
+            "data change requires cache miss"
+        );
+    }
+    // Wide values and empty balance remain bounded and do not touch shared edges.
+    let mut maximum = s;
+    maximum.stats.left_keys = u32::MAX;
+    maximum.stats.right_keys = u32::MAX;
+    maximum.stats.combo = u32::MAX;
+    maximum.stats.combo_best = u32::MAX;
+    for page in 4..7 {
+        maximum.stats.page = page;
+        let frame = Frame::draw_with_system(false, &m, &maximum, 0);
+        assert_eq!(
+            region(&home, 0, 117, 32, 11),
+            region(&frame, 0, 117, 32, 11)
+        );
+    }
+}
+#[test]
+fn pet_events_are_distinct_bounded_and_idle_rate_can_be_disabled() {
+    let h = [0; 30];
+    let m = model(&h);
+    let base = settings();
+    let plain = Frame::draw_with_system(true, &m, &base, 100);
+    let mut frames = Vec::new();
+    for event in 0..3 {
+        let mut s = base;
+        match event {
+            0 => s.stats.lost_ms = 400,
+            1 => {
+                s.stats.charging = true;
+                s.stats.charge_ms = 400;
+            }
+            _ => s.stats.record_ms = 400,
+        };
+        let f = Frame::draw_with_system(true, &m, &s, 100);
+        assert_ne!(f.pixels, plain.pixels);
+        assert!(!frames.contains(&f.pixels));
+        frames.push(f.pixels);
+        assert_eq!(region(&plain, 0, 0, 32, 8), region(&f, 0, 0, 32, 8));
+        assert_eq!(region(&plain, 0, 59, 32, 69), region(&f, 0, 59, 32, 69));
+    }
+    let mut idle = base;
+    idle.stats.total = 0;
+    idle.stats.idle_ms = 5500;
+    idle.stats.gesture_rate = 3;
+    let off = Frame::draw_with_system(true, &m, &idle, 100);
+    idle.stats.gesture_rate = 0;
+    assert_ne!(
+        off.pixels,
+        Frame::draw_with_system(true, &m, &idle, 100).pixels
+    );
+    // The award describes text progress, not the physical switch count.
+    let mut s = base;
+    s.stats.award = 4;
+    s.stats.award_value = 1;
+    s.stats.award_ms = 700;
+    let card = Frame::draw_with_system(false, &m, &s, 100);
+    let mut expected = Frame::new();
+    expected.center("CHARS", 84, 1);
+    assert_eq!(region(&card, 0, 84, 32, 5), region(&expected, 0, 84, 32, 5));
+}
+
+#[test]
+fn pet_menu_preview_preserves_title_rule_and_is_static_for_cache() {
+    let h = [0; 30];
+    let mut m = model(&h);
+    m.page = 16;
+    let mut s = settings();
+    s.title = system::menu_title(16);
+    s.lines = core::array::from_fn(|i| system::menu_line(16, i as u8));
+    let mut reference = Frame::new();
+    reference.center("PET", 15, 1);
+    reference.rect(2, 24, 28, 1, true);
+    for gear in 0..5 {
+        m.selection = gear;
+        let a = Frame::draw_with_system(true, &m, &s, 0);
+        let b = Frame::draw_with_system(true, &m, &s, 2800);
+        assert_eq!(region(&a, 0, 9, 32, 17), region(&reference, 0, 9, 32, 17));
+        assert_eq!(a.pixels, b.pixels);
+    }
+}
+
+#[test]
+fn pet_menu_unlock_label_is_part_of_cache_identity() {
+    let h = [0; 30];
+    let mut m = model(&h);
+    m.page = 16;
+    m.selection = 1;
+    let mut s = settings();
+    s.stats.total = 189999;
+    s.title = "PET";
+    s.lines = core::array::from_fn(|i| system::menu_line(16, i as u8));
+    let mut unlocked = s;
+    unlocked.stats.total = 190000;
+    assert_ne!(
+        Frame::draw_with_system(true, &m, &s, 0).pixels,
+        Frame::draw_with_system(true, &m, &unlocked, 0).pixels
+    );
+    assert_ne!(
+        frame_key(true, &m, &s, 0),
+        frame_key(true, &m, &unlocked, 0)
+    );
 }

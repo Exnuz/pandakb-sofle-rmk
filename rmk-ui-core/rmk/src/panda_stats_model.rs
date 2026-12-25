@@ -5,6 +5,9 @@ pub const AWARD_MS: u32 = 3500;
 pub const ACTIVE_MS: u32 = 5000;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Progress {
+    pub left_keys: u32,
+    pub right_keys: u32,
+    pub gesture_rate: u8,
     pub physical: u32,
     pub total: u32,
     pub lifetime_secs: u32,
@@ -14,6 +17,12 @@ pub struct Progress {
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
+    pub left_keys: u32,
+    pub right_keys: u32,
+    pub gesture_rate: u8,
+    pub session_best: u16,
+    pub combo: u32,
+    pub combo_best: u32,
     pub physical: u32,
     pub session_physical: u32,
     pub total: u32,
@@ -56,8 +65,8 @@ pub fn action_duration(action: u8) -> u32 {
 }
 pub fn achievement_label(id: u8) -> &'static str {
     match id {
-        1 => "1K KEYS",
-        2 => "1M KEYS",
+        1 => "1K CHARS",
+        2 => "1M CHARS",
         3 => "60 WPM",
         4 => "100 WPM",
         5 => "1 HOUR",
@@ -73,6 +82,9 @@ struct Award {
     value: u32,
 }
 pub struct State {
+    pub session_best: u16,
+    pub combo: u32,
+    pub combo_best: u32,
     pub progress: Progress,
     pub session_physical: u32,
     pub session: u32,
@@ -104,6 +116,9 @@ impl State {
     pub const fn new() -> Self {
         Self {
             progress: Progress {
+                left_keys: 0,
+                right_keys: 0,
+                gesture_rate: 0,
                 physical: 0,
                 total: 0,
                 lifetime_secs: 0,
@@ -111,6 +126,9 @@ impl State {
                 achievements: 0,
                 page: 0,
             },
+            session_best: 0,
+            combo: 0,
+            combo_best: 0,
             session_physical: 0,
             session: 0,
             active_secs: 0,
@@ -145,14 +163,19 @@ impl State {
             lifetime_secs: progress.lifetime_secs.saturating_add(self.active_secs),
             best: progress.best.max(self.progress.best),
             achievements: progress.achievements | self.progress.achievements,
-            page: progress.page.min(3),
+            page: progress.page.min(6),
+            left_keys: progress.left_keys.saturating_add(self.progress.left_keys),
+            right_keys: progress.right_keys.saturating_add(self.progress.right_keys),
+            gesture_rate: progress.gesture_rate.min(3),
         };
         self.last_speed_notice = self.progress.best;
         self.revision = self.revision.wrapping_add(1);
     }
     pub fn reset(&mut self, now: u32) {
         let revision = self.revision.wrapping_add(1);
+        let rate = self.progress.gesture_rate;
         *self = Self::new();
+        self.progress.gesture_rate = rate;
         self.last_tick = now;
         self.revision = revision;
     }
@@ -222,6 +245,7 @@ impl State {
             let active = elapsed.min(ACTIVE_MS.saturating_sub(age));
             if age.saturating_add(elapsed) >= ACTIVE_MS {
                 self.has_text = false;
+                self.combo = 0;
             }
             let sum = self.active_remainder + active;
             let secs = sum / 1000;
@@ -255,6 +279,7 @@ impl State {
         }
         if candidate != 0 {
             let wpm = (candidate / 5).min(u16::MAX as u32) as u16;
+            self.session_best = self.session_best.max(wpm);
             if wpm > self.progress.best {
                 self.progress.best = wpm;
                 self.revision = self.revision.wrapping_add(1);
@@ -295,6 +320,12 @@ impl State {
                 self.progress.physical = self.progress.physical.saturating_add(1);
                 self.session_physical = self.session_physical.saturating_add(1);
                 let side = usize::from(row >= 5);
+                let count = if side == 0 {
+                    &mut self.progress.left_keys
+                } else {
+                    &mut self.progress.right_keys
+                };
+                *count = count.saturating_add(1);
                 self.paw_time[side] = now;
                 self.paw_known |= 1 << side;
                 self.has_input = true;
@@ -340,6 +371,8 @@ impl State {
         let old = self.minute[slot];
         self.minute[slot] = old.saturating_add(1);
         self.minute_sum += (self.minute[slot] - old) as u32;
+        self.combo = self.combo.saturating_add(1);
+        self.combo_best = self.combo_best.max(self.combo);
         self.has_text = true;
         self.last_text = now;
         self.has_input = true;
@@ -353,9 +386,9 @@ impl State {
     }
     pub fn change_page(&mut self, next: bool) {
         self.progress.page = if next {
-            (self.progress.page + 1) % 4
+            (self.progress.page + 1) % 7
         } else {
-            (self.progress.page + 3) % 4
+            (self.progress.page + 6) % 7
         };
         self.revision = self.revision.wrapping_add(1);
     }
@@ -388,6 +421,12 @@ impl State {
         };
         let award = self.award.kind;
         Snapshot {
+            left_keys: self.progress.left_keys,
+            right_keys: self.progress.right_keys,
+            gesture_rate: self.progress.gesture_rate,
+            combo: self.combo,
+            combo_best: self.combo_best,
+            session_best: self.session_best,
             physical: self.progress.physical,
             session_physical: self.session_physical,
             total: self.progress.total,
@@ -457,8 +496,9 @@ pub fn age_snapshot(mut snapshot: Snapshot, elapsed: u32) -> Snapshot {
     snapshot
 }
 
-/// Atomic two-packet progress mirror. Incomplete/stale generations never apply.
+/// Atomic page-dependent progress mirror. Incomplete/stale generations never apply.
 pub struct RemoteRx {
+    pub extended: bool,
     epoch: Option<u16>,
     mask: u8,
     snapshot: Snapshot,
@@ -467,9 +507,16 @@ pub struct RemoteRx {
 impl RemoteRx {
     pub const fn new() -> Self {
         Self {
+            extended: false,
             epoch: None,
             mask: 0,
             snapshot: Snapshot {
+                left_keys: 0,
+                right_keys: 0,
+                gesture_rate: 0,
+                session_best: 0,
+                combo: 0,
+                combo_best: 0,
                 physical: 0,
                 session_physical: 0,
                 total: 0,
@@ -503,6 +550,12 @@ impl RemoteRx {
                     return false;
                 }
                 self.mask = 0;
+                self.snapshot = Snapshot {
+                    paw_left_ms: 255,
+                    paw_right_ms: 255,
+                    xp_next: LEVEL_KEYS,
+                    ..Snapshot::default()
+                };
                 self.epoch = Some(epoch);
             }
         } else {
@@ -520,7 +573,7 @@ impl RemoteRx {
         self.snapshot.lifetime_secs = value.lifetime_secs;
         self.snapshot.best = value.best;
         self.snapshot.achievements = value.achievements;
-        self.snapshot.page = value.page.min(3);
+        self.snapshot.page = value.page.min(if self.extended { 6 } else { 3 });
         self.snapshot.level = level(value.total);
         self.snapshot.xp = value.total % LEVEL_KEYS;
         self.mask |= 1;
@@ -552,7 +605,33 @@ impl RemoteRx {
         self.mask |= 2;
         self.complete()
     }
+    pub fn extra(
+        &mut self,
+        epoch: u16,
+        left_keys: u32,
+        right_keys: u32,
+        combo: u32,
+        combo_best: u32,
+        session_best: u16,
+    ) -> Option<(Snapshot, u32)> {
+        if !self.extended
+            || !self.begin(epoch)
+            || self.mask & 4 != 0
+            || self.mask == 3 && !matches!(self.snapshot.page, 1 | 4 | 5)
+        {
+            return None;
+        }
+        self.snapshot.left_keys = left_keys;
+        self.snapshot.right_keys = right_keys;
+        self.snapshot.combo = combo;
+        self.snapshot.combo_best = combo_best;
+        self.snapshot.session_best = session_best;
+        self.mask |= 4;
+        self.complete()
+    }
     fn complete(&self) -> Option<(Snapshot, u32)> {
-        (self.mask == 3).then_some((self.snapshot, self.received))
+        (self.mask & 3 == 3
+            && (!self.extended || !matches!(self.snapshot.page, 1 | 4 | 5) || self.mask & 4 != 0))
+            .then_some((self.snapshot, self.received))
     }
 }

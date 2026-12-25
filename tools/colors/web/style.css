@@ -13,3 +13,5 @@ fieldset .toolbar { margin: 8px 0; }
 input[type=checkbox] { width: 18px; height: 18px; accent-color: #52f0ba; }
 input[type=color] { width: 52px; height: 36px; border: 1px solid #536078; padding: 2px; background: #202a39; }
 #diagnostics { white-space: pre-wrap; overflow-wrap: anywhere; font: 14px/1.6 system-ui; }
+
+input:not([type=color]):not([type=checkbox]){font:inherit;background:#202a39;color:inherit;border:1px solid #536078;border-radius:6px;padding:8px;max-width:180px}input[type=number]{width:75px}#recent-colors{display:flex;flex-wrap:wrap;gap:6px}#recent-colors button{font-size:12px;padding:7px;text-shadow:0 1px 3px #000}

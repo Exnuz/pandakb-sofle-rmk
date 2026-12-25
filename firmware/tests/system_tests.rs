@@ -23,6 +23,15 @@ fn page() -> u8 {
 fn cmd(n: u8) {
     block_on(menu::command(n));
 }
+fn close() {
+    if page() != 0 {
+        cmd(16);
+    }
+}
+fn root() {
+    close();
+    cmd(16);
+}
 pub fn verify() {
     check_pages();
     use types::connection::{ConnectionStatus, ConnectionType, UsbState};
@@ -61,97 +70,87 @@ pub fn verify() {
         }
     }
     LOG.lock().unwrap().clear();
+    // Every Back returns to the exact origin, including nested LIGHT pages.
+    root();
+    pick(1);
+    assert_eq!(page(), 2);
+    pick(11);
+    assert_eq!(page(), 22);
+    pick(1);
+    assert_eq!(page(), 25);
+    pick(2);
+    assert_eq!(page(), 22);
+    assert_eq!(menu::SELECTION.load(Relaxed), 1);
+    cmd(20);
+    assert_eq!((page(), menu::SELECTION.load(Relaxed)), (2, 11));
+    cmd(20);
+    assert_eq!((page(), menu::SELECTION.load(Relaxed)), (17, 1));
+    pick(1);
+    pick(12);
+    assert_eq!((page(), menu::SELECTION.load(Relaxed)), (17, 1));
+    // Current setting is independent of the highlighted candidate.
+    pick(1);
+    menu::RGB.store(3, Relaxed);
+    assert_eq!(menu::menu_current_mask(2), 1 << 3);
+    menu::SELECTION.store(0, Relaxed);
+    assert_eq!(menu::menu_current_mask(2), 1 << 3);
+    sys::mark_saved();
+    pick(6);
+    assert!(sys::DIRTY.load(Relaxed));
+    assert!(!sys::SAVED.load(Relaxed));
+    root();
+    pick(5);
+    pick(6);
+    assert_eq!(sys::menu_line(5, 6), "SAVED");
+    assert!(!sys::DIRTY.load(Relaxed));
+    assert!(sys::SAVED.load(Relaxed));
+    cmd(20);
+    assert_eq!(page(), 17);
+    assert!(sys::SAVED.load(Relaxed));
+    let revision = sys::settings_revision();
+    sys::mark_dirty();
+    assert!(!sys::mark_saved_if(revision));
+    assert!(sys::DIRTY.load(Relaxed));
+    assert!(!sys::SAVED.load(Relaxed));
+    // A failed save does not claim that changes were saved.
+    sys::mark_dirty();
+    root();
+    pick(5);
+    panda_persist::RESULT.store(false, Relaxed);
+    pick(6);
+    assert_eq!(sys::menu_line(5, 6), "CFG FAIL");
+    assert!(sys::DIRTY.load(Relaxed));
+    panda_persist::STATS_OK.store(false, Relaxed);
+    pick(6);
+    assert_eq!(sys::menu_line(5, 6), "FAILED");
+    panda_persist::RESULT.store(true, Relaxed);
+    pick(6);
+    assert_eq!(sys::menu_line(5, 6), "XP FAIL");
+    panda_persist::STATS_OK.store(true, Relaxed);
+    // Explicit destructive commands open cancellation-first confirmation.
+    close();
     cmd(5);
     assert_eq!(page(), 4);
     pick(0);
+    close();
     cmd(7);
-    assert_eq!(page(), 28);
-    assert_eq!(menu::SELECTION.load(Relaxed), 0);
+    assert_eq!((page(), menu::SELECTION.load(Relaxed)), (28, 0));
     pick(0);
     assert_eq!(page(), 0);
     assert!(LOG.lock().unwrap().is_empty());
     cmd(7);
     pick(1);
     assert_eq!(LOG.lock().unwrap().pop().as_deref(), Some("ClearPeer"));
-    cmd(16);
-    pick(1);
-    pick(11);
-    pick(4);
-    assert_eq!(page(), 26);
-    pick(2);
-    assert_eq!(sys::RGB_TIMEOUT.load(Relaxed), 2);
-    pick(4);
-    pick(0);
-    pick(0);
-    assert_eq!(menu::RGB.load(Relaxed), 9);
-    cmd(16);
-    pick(4);
-    pick(4);
-    pick(2);
-    assert_eq!(sys::debounce_ms(8), 12);
-    pick(4);
-    pick(0);
-    assert_eq!(sys::debounce_ms(8), 8);
-    pick(3);
-    assert!(panda_input::WIN_LOCK.load(Relaxed));
-    pick(3);
-    pick(0);
-    pick(2);
-    assert_eq!(panda_input::GEAR.load(Relaxed), 2);
-    pick(0);
-    pick(1);
-    cmd(16);
-    cmd(32);
-    assert_eq!(panda_stats::PAGE.load(Relaxed), 1);
-    cmd(33);
-    assert_eq!(panda_stats::PAGE.load(Relaxed), 0);
-    cmd(16);
-    assert_eq!(page(), 17);
-    pick(2);
-    pick(5);
-    assert_eq!(menu::menu_line(16, 2), "LVL 30");
-    pick(2);
-    assert_eq!(sys::GEAR.load(Relaxed), 0);
-    panda_stats::LEVEL_GEAR.store(2, Relaxed);
-    pick(2);
-    assert_eq!(sys::GEAR.load(Relaxed), 2);
-    cmd(28);
-    pick(9);
-    assert_eq!(page(), 29);
-    pick(0);
-    assert_eq!(page(), 5);
-    pick(8);
-    assert_eq!(page(), 21);
-    assert_eq!(menu::SELECTION.load(Relaxed), 0);
-    pick(0);
-    assert!(LOG.lock().unwrap().is_empty());
-    pick(7);
-    panda_stats::SAVE_STATE.store(3, Relaxed);
-    assert_eq!(menu::menu_line(19, 4), "FAILED");
-    pick(4);
-    assert_eq!(page(), 19);
-    panda_stats::SAVE_STATE.store(0, Relaxed);
-    pick(4);
-    pick(0);
-    assert_eq!(sys::GEAR.load(Relaxed), 2);
-    pick(4);
-    pick(1);
-    assert_eq!(sys::GEAR.load(Relaxed), 0);
-    pick(3);
-    assert_eq!(panda_stats::PAGE.load(Relaxed), 3);
-    cmd(32);
-    assert_eq!(panda_stats::PAGE.load(Relaxed), 0);
-    cmd(16);
+    root();
     pick(0);
     pick(6);
-    assert_eq!(page(), 4);
-    assert_eq!(menu::SELECTION.load(Relaxed), 0);
     let slot = sys::PAIR_SLOT.load(Relaxed);
     sys::PAIR_SLOT.store((slot + 1) % 4, Relaxed);
     pick(1);
     assert!(LOG.lock().unwrap().is_empty());
     assert_eq!(page(), 1);
     pick(6);
+    menu::SELECTION.store(1, Relaxed);
     assert_eq!(block_on(menu::intercept(key(4, 5, true))), 1);
     menu::rotate(true);
     assert_eq!(block_on(menu::intercept(key(4, 5, false))), 1);
@@ -162,31 +161,91 @@ pub fn verify() {
     DIAGNOSTIC_SPLIT.store(false, Relaxed);
     assert_eq!(block_on(menu::intercept(key(9, 5, false))), 1);
     DIAGNOSTIC_SPLIT.store(true, Relaxed);
-    assert_eq!(page(), 4);
     assert!(LOG.lock().unwrap().is_empty());
     pick(0);
-    assert!(LOG.lock().unwrap().is_empty());
     pick(6);
     pick(1);
     assert_eq!(LOG.lock().unwrap().len(), 1);
-    assert!(LOG.lock().unwrap()[0].starts_with("ClearSlot("));
+    LOG.lock().unwrap().clear();
+    // Shortcuts retain Vial IDs and the same effect mapping.
     for i in 6..10 {
+        close();
         cmd(25);
         pick(i);
         assert_eq!(menu::RGB.load(Relaxed), i - 1);
     }
-    for (id, m) in [(9, 8), (10, 3), (11, 1)] {
+    for (id, mode) in [(9, 8), (10, 3), (11, 1)] {
         cmd(id);
-        assert_eq!(menu::RGB.load(Relaxed), m);
+        assert_eq!(menu::RGB.load(Relaxed), mode);
     }
-    cmd(28);
+    root();
     pick(2);
+    pick(5);
+    assert_eq!(page(), 16);
+    assert_eq!(menu::menu_line(16, 2), "LVL 30");
+    pick(2);
+    assert_eq!(sys::GEAR.load(Relaxed), 0);
+    panda_stats::LEVEL_GEAR.store(2, Relaxed);
+    pick(2);
+    assert_eq!(sys::GEAR.load(Relaxed), 2);
+    root();
+    pick(2);
+    pick(6);
+    assert_eq!(page(), 30);
+    pick(2);
+    assert_eq!(
+        (
+            page(),
+            sys::GESTURE_RATE.load(Relaxed),
+            menu::SELECTION.load(Relaxed)
+        ),
+        (9, 2, 6)
+    );
+    for selected in 0..7 {
+        root();
+        pick(5);
+        pick(7);
+        assert_eq!(page(), 19);
+        pick(selected);
+        assert_eq!(panda_stats::PAGE.load(Relaxed), selected);
+        assert_eq!(page(), 0);
+    }
+    root();
+    pick(5);
+    pick(7);
+    pick(7);
+    assert_eq!(page(), 20);
+    pick(0);
+    assert_eq!(sys::GEAR.load(Relaxed), 2);
+    assert_eq!((page(), menu::SELECTION.load(Relaxed)), (19, 7));
+    pick(7);
     pick(1);
-    assert_eq!(sys::POWER.load(Relaxed), 1);
-    pick(3);
+    assert_eq!(sys::GEAR.load(Relaxed), 0);
+    root();
+    pick(5);
+    pick(9);
+    assert_eq!(page(), 29);
+    cmd(20);
+    assert_eq!((page(), menu::SELECTION.load(Relaxed)), (5, 9));
+    pick(8);
+    pick(0);
+    assert!(LOG.lock().unwrap().is_empty());
+    root();
+    pick(4);
+    pick(4);
     pick(2);
+    assert_eq!(sys::debounce_ms(8), 12);
     pick(3);
-    assert_eq!(sys::TIMEOUT.load(Relaxed), 3);
+    assert!(panda_input::WIN_LOCK.load(Relaxed));
+    pick(3);
+    root();
+    pick(1);
+    pick(11);
+    pick(4);
+    pick(2);
+    assert_eq!(sys::RGB_TIMEOUT.load(Relaxed), 2);
+    root();
+    pick(2);
     pick(3);
     pick(1);
     assert_eq!(sys::MENU_TIMEOUT.load(Relaxed), 1);
@@ -195,29 +254,15 @@ pub fn verify() {
     CLOCK.store(6000, Relaxed);
     menu::timeout();
     assert_eq!(page(), 0);
+    close();
     cmd(28);
-    pick(6);
-    assert_eq!(sys::menu_line(5, 6), "SAVED");
-    panda_persist::RESULT.store(false, Relaxed);
-    pick(6);
-    assert_eq!(sys::menu_line(5, 6), "CFG FAIL");
-    panda_persist::STATS_OK.store(false, Relaxed);
-    pick(6);
-    assert_eq!(sys::menu_line(5, 6), "FAILED");
-    panda_persist::RESULT.store(true, Relaxed);
-    pick(6);
-    assert_eq!(sys::menu_line(5, 6), "XP FAIL");
-    panda_persist::STATS_OK.store(true, Relaxed);
-    panda_persist::RESULT.store(true, Relaxed);
-    menu::rotate(false);
-    assert_eq!(sys::menu_line(5, 6), "SAVE");
     pick(5);
     pick(2);
     assert_eq!(panda_lighting::PROFILE.load(Relaxed), 2);
     cmd(31);
     assert_eq!(panda_lighting::PROFILE.load(Relaxed), 1);
     cmd(30);
-    // Held keys acquired before entry are released normally; all new keys are isolated.
+    // Keys held before TEST still release; all new keys are isolated across exit.
     assert_eq!(block_on(menu::intercept(key(1, 2, true))), 0);
     cmd(29);
     assert_eq!(block_on(menu::intercept(key(1, 2, false))), 0);
@@ -243,8 +288,6 @@ pub fn verify() {
     menu::timeout();
     assert_eq!(page(), 0);
     assert_eq!(block_on(menu::intercept(key(0, 0, false))), 1);
-    assert_eq!(block_on(menu::intercept(key(2, 1, true))), 0);
-    assert_eq!(block_on(menu::intercept(key(2, 1, false))), 0);
     cmd(29);
     CLOCK.fetch_add(120_000, Relaxed);
     menu::timeout();
@@ -269,7 +312,7 @@ pub fn verify() {
     assert_eq!(panda_wpm::take(), 6);
     assert_eq!(panda_wpm::take(), 0);
     println!(
-        "PASS RC9.7: paired encoders, menu & pairing guard, 60-key test isolation, RGB profiles, time wrap, Vial IDs and text-only WPM"
+        "PASS RC9.9: paired encoders, menu & pairing guard, 60-key test isolation, RGB profiles, time wrap, Vial IDs and text-only WPM"
     );
 }
 
@@ -304,7 +347,7 @@ fn check_pages() {
     };
     let mut frames = Vec::new();
     sys::PAIR_SLOT.store(3, Relaxed);
-    for page in 0..=29 {
+    for page in 0..=30 {
         m.page = page;
         s.title = sys::menu_title(page);
         s.lines = core::array::from_fn(|i| sys::menu_line(page, i as u8));

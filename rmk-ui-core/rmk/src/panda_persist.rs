@@ -28,6 +28,7 @@ static OVERRIDES: embassy_sync::blocking_mutex::Mutex<crate::RawMutex, Cell<[Rul
 static SAVED_SETTINGS: embassy_sync::blocking_mutex::Mutex<crate::RawMutex, Cell<[u8; 34]>> =
     embassy_sync::blocking_mutex::Mutex::new(Cell::new([0; 34]));
 enum SaveKind {
+    Checked(u32),
     Lighting,
     Settings,
     Stats,
@@ -147,6 +148,9 @@ pub async fn share(flash: Flash) -> SharedFlash {
 pub async fn save() -> bool {
     request(SaveKind::Settings).await
 }
+pub async fn save_checked(revision: u32) -> bool {
+    request(SaveKind::Checked(revision)).await
+}
 pub async fn save_rgb() -> bool {
     request(SaveKind::Lighting).await
 }
@@ -190,8 +194,9 @@ async fn request(kind: SaveKind) -> bool {
 
 pub(crate) async fn commit(request: SaveRequest) {
     let result = match request.kind {
-        SaveKind::Lighting => write_lighting(true).await,
-        SaveKind::Settings => write_lighting(false).await,
+        SaveKind::Checked(r) => write_lighting(true, Some(r)).await,
+        SaveKind::Lighting => write_lighting(true, None).await,
+        SaveKind::Settings => write_lighting(false, None).await,
         SaveKind::Stats => autosave_stats().await,
         SaveKind::Override { index, rule } => {
             let mut rules = with_overrides(|table| *table);
@@ -202,12 +207,17 @@ pub(crate) async fn commit(request: SaveRequest) {
     DONE.signal((request.id, result));
 }
 
-async fn write_lighting(rgb_only: bool) -> bool {
+async fn write_lighting(rgb_only: bool, expected: Option<u32>) -> bool {
+    let current = || expected.is_none_or(|r| crate::panda_colors::REVISION.load(Relaxed) == r);
     let mut old = Page([255; 4096]);
     let mut buf = Page([255; 4096]);
     let saved = record::LIGHTING
-        .commit(&mut SharedFlash, BASE, &mut old.0, &mut buf.0, |page| {
-            snapshot(page, rgb_only)
+        .commit_checked(&mut SharedFlash, BASE, &mut old.0, &mut buf.0, |page| {
+            if !current() {
+                return false;
+            }
+            snapshot(page, rgb_only);
+            current()
         })
         .await;
     if saved && !rgb_only {
@@ -215,7 +225,7 @@ async fn write_lighting(rgb_only: bool) -> bool {
             SAVED_SETTINGS.lock(|baseline| baseline.set(*tail));
         }
     }
-    saved
+    saved && current()
 }
 
 pub(crate) async fn clear_overrides() -> bool {
