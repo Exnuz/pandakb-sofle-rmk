@@ -1,10 +1,9 @@
 //! WPM (Words Per Minute) processor for RMK
 use core::sync::atomic::{AtomicU16, Ordering};
 
-use rmk_macro::processor;
+use crate::core_traits::Runnable;
 
-use crate::event::{KeyboardEvent, KeyboardEventPos, WpmUpdateEvent, publish_event};
-
+use crate::event::{WpmUpdateEvent, publish_event};
 
 /// Latest WPM, written alongside every `WpmUpdateEvent` publish so host
 /// services can read the current value synchronously without subscribing.
@@ -17,9 +16,7 @@ pub(crate) fn current_wpm() -> u16 {
 }
 
 /// Processor to estimate typing speed in words per minute (WPM)
-#[processor(subscribe = [KeyboardEvent], poll_interval = 250)]
 pub struct WpmProcessor {
-    keys_pressed: u8,
     wpm: u16,
     estimator: crate::panda_wpm::Estimator,
 }
@@ -33,29 +30,30 @@ impl Default for WpmProcessor {
 impl WpmProcessor {
     pub fn new() -> Self {
         Self {
-            keys_pressed: 0,
             wpm: 0,
             estimator: crate::panda_wpm::Estimator::new(),
         }
     }
 
-    async fn on_keyboard_event(&mut self, event: KeyboardEvent) {
-        if let KeyboardEvent { pressed: false, pos:KeyboardEventPos::Key(k) } = event {
-            if crate::panda_ui::PAGE.load(Ordering::Relaxed)==0 && !(k.col==5&&(k.row==4||k.row==9)) {
-                self.keys_pressed = self.keys_pressed.saturating_add(1);
-            }
-        }
-    }
-
-    async fn poll(&mut self) {
-        let avg_wpm = self.estimator.sample(self.keys_pressed);
+    fn poll(&mut self) {
+        let avg_wpm = self.estimator.sample(crate::panda_wpm::take());
 
         if avg_wpm != self.wpm {
             self.wpm = avg_wpm;
             CURRENT_WPM.store(self.wpm, Ordering::Relaxed);
             publish_event(WpmUpdateEvent::new(self.wpm));
         }
+    }
+}
 
-        self.keys_pressed = 0;
+// Registration already captures text keys. No second subscription to every
+// switch transition is necessary, only a clock for the rolling window.
+impl Runnable for WpmProcessor {
+    async fn run(&mut self) -> ! {
+        let mut clock = embassy_time::Ticker::every(embassy_time::Duration::from_millis(250));
+        loop {
+            clock.next().await;
+            self.poll();
+        }
     }
 }

@@ -1,0 +1,251 @@
+use super::*;
+use input_device::rotary_encoder::Direction;
+use panda_system as sys;
+
+fn turn(id: u8, cw: bool, pressed: bool) -> u8 {
+    let direction = if cw {
+        Direction::Clockwise
+    } else {
+        Direction::CounterClockwise
+    };
+    block_on(menu::intercept(event::KeyboardEvent {
+        pressed,
+        pos: event::KeyboardEventPos::RotaryEncoder(event::RotaryEncoderPos { id, direction }),
+    }))
+}
+fn pick(index: u8) {
+    menu::SELECTION.store(index, Relaxed);
+    block_on(menu::select());
+}
+fn page() -> u8 {
+    menu::PAGE.load(Relaxed)
+}
+fn cmd(n: u8) {
+    block_on(menu::command(n));
+}
+pub fn verify() {
+    check_pages();
+    menu::PAGE.store(0, Relaxed);
+    // Clear any in-flight menu rotation from the legacy harness.
+    let _ = turn(0, true, false);
+    for id in 0..=1 {
+        for cw in [true, false] {
+            assert_eq!(turn(id, cw, true), 0);
+            cmd(16);
+            assert_eq!(turn(id, cw, false), 0);
+            assert_eq!(turn(id, cw, true), 1);
+            cmd(16);
+            assert_eq!(turn(id, cw, false), 1);
+            cmd(16);
+            assert_eq!(turn(id, cw, true), 1);
+            CLOCK.fetch_add(30001, Relaxed);
+            menu::timeout();
+            assert_eq!(page(), 0);
+            assert_eq!(turn(id, cw, false), 1);
+        }
+    }
+    LOG.lock().unwrap().clear();
+    cmd(16);
+    pick(6);
+    assert_eq!(page(), 4);
+    assert_eq!(menu::SELECTION.load(Relaxed), 0);
+    let slot = sys::PAIR_SLOT.load(Relaxed);
+    sys::PAIR_SLOT.store((slot + 1) % 4, Relaxed);
+    pick(1);
+    assert!(LOG.lock().unwrap().is_empty());
+    assert_eq!(page(), 1);
+    pick(6);
+    assert_eq!(block_on(menu::intercept(key(4, 5, true))), 1);
+    menu::rotate(true);
+    assert_eq!(block_on(menu::intercept(key(4, 5, false))), 1);
+    assert_eq!(page(), 4);
+    assert!(LOG.lock().unwrap().is_empty());
+    menu::SELECTION.store(1, Relaxed);
+    assert_eq!(block_on(menu::intercept(key(9, 5, true))), 1);
+    DIAGNOSTIC_SPLIT.store(false, Relaxed);
+    assert_eq!(block_on(menu::intercept(key(9, 5, false))), 1);
+    DIAGNOSTIC_SPLIT.store(true, Relaxed);
+    assert_eq!(page(), 4);
+    assert!(LOG.lock().unwrap().is_empty());
+    pick(0);
+    assert!(LOG.lock().unwrap().is_empty());
+    pick(6);
+    pick(1);
+    assert_eq!(LOG.lock().unwrap().len(), 1);
+    assert!(LOG.lock().unwrap()[0].starts_with("ClearSlot("));
+    for i in 6..10 {
+        cmd(25);
+        pick(i);
+        assert_eq!(menu::RGB.load(Relaxed), i - 1);
+    }
+    for (id, m) in [(9, 8), (10, 3), (11, 1)] {
+        cmd(id);
+        assert_eq!(menu::RGB.load(Relaxed), m);
+    }
+    cmd(28);
+    pick(2);
+    pick(1);
+    assert_eq!(sys::POWER.load(Relaxed), 1);
+    pick(3);
+    pick(2);
+    pick(3);
+    assert_eq!(sys::TIMEOUT.load(Relaxed), 3);
+    pick(3);
+    pick(1);
+    assert_eq!(sys::MENU_TIMEOUT.load(Relaxed), 1);
+    CLOCK.store(u32::MAX - 4000, Relaxed);
+    menu::touch();
+    CLOCK.store(6000, Relaxed);
+    menu::timeout();
+    assert_eq!(page(), 0);
+    cmd(28);
+    pick(6);
+    assert_eq!(sys::menu_line(5, 6), "SAVED");
+    panda_persist::RESULT.store(false, Relaxed);
+    pick(6);
+    assert_eq!(sys::menu_line(5, 6), "FAILED");
+    panda_persist::RESULT.store(true, Relaxed);
+    menu::rotate(false);
+    assert_eq!(sys::menu_line(5, 6), "SAVE");
+    pick(5);
+    pick(2);
+    assert_eq!(panda_lighting::PROFILE.load(Relaxed), 2);
+    cmd(31);
+    assert_eq!(panda_lighting::PROFILE.load(Relaxed), 1);
+    cmd(30);
+    // Held keys acquired before entry are released normally; all new keys are isolated.
+    assert_eq!(block_on(menu::intercept(key(1, 2, true))), 0);
+    cmd(29);
+    assert_eq!(block_on(menu::intercept(key(1, 2, false))), 0);
+    for _ in 0..2 {
+        for row in 0..10 {
+            for col in 0..6 {
+                for down in [true, false] {
+                    assert_eq!(block_on(menu::intercept(key(row, col, down))), 1);
+                }
+            }
+        }
+    }
+    assert_eq!(sys::TEST_COUNT.load(Relaxed), 60);
+    for id in 0..2 {
+        for cw in [false, true] {
+            assert_eq!(turn(id, cw, true), 1);
+            assert_eq!(sys::TEST_ENCODER.load(Relaxed), id * 2 + cw as u8);
+            assert_eq!(turn(id, cw, false), 1);
+        }
+    }
+    assert_eq!(block_on(menu::intercept(key(0, 0, true))), 1);
+    CLOCK.fetch_add(2001, Relaxed);
+    menu::timeout();
+    assert_eq!(page(), 0);
+    assert_eq!(block_on(menu::intercept(key(0, 0, false))), 1);
+    assert_eq!(block_on(menu::intercept(key(2, 1, true))), 0);
+    assert_eq!(block_on(menu::intercept(key(2, 1, false))), 0);
+    cmd(29);
+    CLOCK.fetch_add(120_000, Relaxed);
+    menu::timeout();
+    assert_eq!(page(), 0);
+    for n in 9..=31 {
+        let code = 0x7e00 + n;
+        assert_eq!(
+            keycode_convert::to_via_keycode(keycode_convert::from_via_keycode(code)),
+            code
+        );
+    }
+    panda_wpm::take();
+    for usage in [4, 27, 30, 44, 55, 89] {
+        panda_wpm::record(usage, 2);
+    }
+    for usage in [40, 41, 42, 43, 57, 58, 79, 224] {
+        panda_wpm::record(usage, 0);
+    }
+    for mods in [1, 4, 8, 16, 128] {
+        panda_wpm::record(4, mods);
+    }
+    assert_eq!(panda_wpm::take(), 6);
+    assert_eq!(panda_wpm::take(), 0);
+    println!(
+        "PASS RC8.8: paired encoders, menu & pairing guard, 60-key test isolation, RGB profiles, time wrap, Vial IDs and text-only WPM"
+    );
+}
+
+// Use the same menu strings as the adapter, including the last entry of each
+// scrolling page. The optional PBM strip contains synthetic status data.
+fn check_pages() {
+    let history = core::array::from_fn(|i| (i * 19 % 81) as u8);
+    let mut m = render::Model {
+        wpm: 72,
+        layer: 0,
+        mods: 0,
+        leds: 0,
+        battery: Some(84),
+        usb: false,
+        mode: 0,
+        link: 2,
+        page: 0,
+        selection: 0,
+        brightness: 100,
+        history: &history,
+    };
+    let mut s = render::SystemModel {
+        version: sys::VERSION,
+        right_version: sys::VERSION,
+        receiver_version: sys::VERSION,
+        right_battery: Some(72),
+        test_count: 35,
+        test_row: 3,
+        test_col: 2,
+        test_encoder: 3,
+        ..Default::default()
+    };
+    let mut frames = Vec::new();
+    sys::PAIR_SLOT.store(3, Relaxed);
+    for page in 0..=15 {
+        m.page = page;
+        s.title = sys::menu_title(page);
+        s.lines = core::array::from_fn(|i| sys::menu_line(page, i as u8));
+        let count = sys::lines(page).len();
+        assert!(count <= s.lines.len());
+        assert!(render::Frame::text_width(s.title, 1) <= 32);
+        for i in 0..count.max(1) {
+            m.selection = i as u8;
+            if count != 0 {
+                assert!(!s.lines[i].is_empty());
+                let (lo, hi) = render::menu_window(count, i as u8);
+                assert!((lo..hi).contains(&i));
+            }
+            let frame = render::Frame::draw_with_system(true, &m, &s, 3000);
+            assert!(frame.pixels.iter().any(|b| *b != 0));
+            if i == match page {
+                1 => 7,
+                2 => 9,
+                5 => 6,
+                9 => 1,
+                11 => 2,
+                _ => 0,
+            } {
+                frames.push(frame);
+            }
+        }
+    }
+    m.page = 0;
+    frames.push(render::Frame::draw_with_system(false, &m, &s, 3000));
+    if let Some(path) = std::env::var_os("SOFLE_PREVIEW_PBM") {
+        let mut bytes = format!("P4\n{} 128\n", frames.len() * 40).into_bytes();
+        for y in 0..128 {
+            for frame in &frames {
+                for x in (0..32).step_by(8) {
+                    let mut byte = 0;
+                    for dx in 0..8 {
+                        if frame.pixels[(y / 8) * 32 + x + dx] & (1 << (y % 8)) == 0 {
+                            byte |= 1 << (7 - dx);
+                        }
+                    }
+                    bytes.push(byte);
+                }
+                bytes.push(255);
+            }
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+}

@@ -9,7 +9,9 @@ use trouble_host::prelude::*;
 use super::PeerAddress;
 use super::{GattSplitMessage, SplitMessage};
 use crate::ble::adv::{Adv, advertise};
-use crate::event::{CentralConnectedEvent, KeyboardEvent, SleepStateEvent, SubscribableEvent, publish_event};
+use crate::event::{
+    CentralConnectedEvent, KeyboardEvent, SleepStateEvent, SubscribableEvent, publish_event,
+};
 use crate::split::driver::{SplitDriverError, SplitReader, SplitWriter};
 use crate::split::peripheral::SplitPeripheral;
 use crate::state::update_status;
@@ -20,7 +22,12 @@ pub(crate) struct SplitBleService {
     #[characteristic(uuid = "0e6313e3-bd0b-45c2-8d2e-37a2e8128bc3", read, notify, indicate)]
     pub(crate) message_to_central: GattSplitMessage,
 
-    #[characteristic(uuid = "4b3514fb-cae4-4d38-a097-3a2a3d1c3b9c", write_without_response, read, notify)]
+    #[characteristic(
+        uuid = "4b3514fb-cae4-4d38-a097-3a2a3d1c3b9c",
+        write_without_response,
+        read,
+        notify
+    )]
     pub(crate) message_to_peripheral: GattSplitMessage,
 }
 
@@ -38,7 +45,10 @@ pub(crate) struct BleSplitPeripheralDriver<'stack, 'server, 'c, P: PacketPool> {
 }
 
 impl<'stack, 'server, 'c, P: PacketPool> BleSplitPeripheralDriver<'stack, 'server, 'c, P> {
-    pub(crate) fn new(server: &'server BleSplitPeripheralServer, conn: &'c GattConnection<'stack, 'server, P>) -> Self {
+    pub(crate) fn new(
+        server: &'server BleSplitPeripheralServer,
+        conn: &'c GattConnection<'stack, 'server, P>,
+    ) -> Self {
         Self {
             message_to_central: server.service.message_to_central.clone(),
             message_to_peripheral: server.service.message_to_peripheral.clone(),
@@ -47,7 +57,9 @@ impl<'stack, 'server, 'c, P: PacketPool> BleSplitPeripheralDriver<'stack, 'serve
     }
 }
 
-impl<'stack, 'server, 'c, P: PacketPool> SplitReader for BleSplitPeripheralDriver<'stack, 'server, 'c, P> {
+impl<'stack, 'server, 'c, P: PacketPool> SplitReader
+    for BleSplitPeripheralDriver<'stack, 'server, 'c, P>
+{
     async fn read(&mut self) -> Result<SplitMessage, SplitDriverError> {
         let message = loop {
             match self.conn.next().await {
@@ -73,7 +85,9 @@ impl<'stack, 'server, 'c, P: PacketPool> SplitReader for BleSplitPeripheralDrive
                                         trace!("Message from central: {:?}", message);
                                         break message;
                                     }
-                                    Err(e) => error!("Postcard deserialize split message error: {}", e),
+                                    Err(e) => {
+                                        error!("Postcard deserialize split message error: {}", e)
+                                    }
                                 }
                             } else {
                                 info!("Gatt write other event: {:?}", event.handle());
@@ -118,7 +132,9 @@ impl<'stack, 'server, 'c, P: PacketPool> SplitReader for BleSplitPeripheralDrive
     }
 }
 
-impl<'stack, 'server, 'c, P: PacketPool> SplitWriter for BleSplitPeripheralDriver<'stack, 'server, 'c, P> {
+impl<'stack, 'server, 'c, P: PacketPool> SplitWriter
+    for BleSplitPeripheralDriver<'stack, 'server, 'c, P>
+{
     async fn write(&mut self, message: &SplitMessage) -> Result<usize, SplitDriverError> {
         let gatt_msg = GattSplitMessage::try_from(message)?;
         debug!("Writing split message to central: {:?}", message);
@@ -145,7 +161,10 @@ async fn init_subrating_host_feature<C: Controller + ControllerCmdSync<LeSetHost
     const CONN_SUBRATING_HOST_BIT: u8 = 38;
     let cmd = LeSetHostFeature::new(CONN_SUBRATING_HOST_BIT, 1);
     if let Err(e) = stack.command(cmd).await {
-        error!("[split_peri] error setting subrating host feature flag: {:?}", e);
+        error!(
+            "[split_peri] error setting subrating host feature flag: {:?}",
+            e
+        );
     }
 }
 
@@ -165,7 +184,8 @@ pub async fn initialize_nrf_ble_split_peripheral_and_run<
     id: usize,
     stack: &'b Stack<'s, C, DefaultPacketPool>,
 ) {
-    crate::DIAGNOSTIC_SPLIT.store(false, core::sync::atomic::Ordering::Relaxed); publish_event(CentralConnectedEvent { connected: false });
+    crate::DIAGNOSTIC_SPLIT.store(false, core::sync::atomic::Ordering::Relaxed);
+    publish_event(CentralConnectedEvent { connected: false });
 
     let mut peripheral = stack.peripheral();
     let runner = stack.runner();
@@ -182,15 +202,21 @@ pub async fn initialize_nrf_ble_split_peripheral_and_run<
         init_subrating_host_feature(stack).await;
 
         let server = BleSplitPeripheralServer::new_default("rmk").unwrap();
+        let mut retry_attempt = 0u8;
         loop {
             update_status(|c| *c = ConnectionStatus::new());
-            crate::DIAGNOSTIC_SPLIT.store(false, core::sync::atomic::Ordering::Relaxed); publish_event(CentralConnectedEvent { connected: false });
+            crate::DIAGNOSTIC_SPLIT.store(false, core::sync::atomic::Ordering::Relaxed);
+            publish_event(CentralConnectedEvent { connected: false });
+            crate::panda_system::TEST.store(false, core::sync::atomic::Ordering::Relaxed);
             publish_event(SleepStateEvent::new(false));
             match split_peripheral_advertise(id, central_addr, &mut peripheral, &server).await {
                 Ok(conn) => {
+                    retry_attempt = 0;
                     info!("Connected to the central");
-                    crate::DIAGNOSTIC_SPLIT.store(true, core::sync::atomic::Ordering::Relaxed); publish_event(CentralConnectedEvent { connected: true });
-                    let mut peripheral = SplitPeripheral::new(BleSplitPeripheralDriver::new(&server, &conn));
+                    crate::DIAGNOSTIC_SPLIT.store(true, core::sync::atomic::Ordering::Relaxed);
+                    publish_event(CentralConnectedEvent { connected: true });
+                    let mut peripheral =
+                        SplitPeripheral::new(BleSplitPeripheralDriver::new(&server, &conn));
                     let new_addr = conn.raw().peer_address().addr.into_inner();
                     if central_addr != Some(new_addr) {
                         info!("Saving central address to storage");
@@ -213,21 +239,50 @@ pub async fn initialize_nrf_ble_split_peripheral_and_run<
                     publish_event(SleepStateEvent::new(true));
                     let mut sub = KeyboardEvent::subscriber();
                     sub.clear();
-                    let _ = sub.next_message_pure().await;
+                    let delay = crate::split::panda_sync::retry_delay_ms(
+                        crate::panda_system::POWER.load(core::sync::atomic::Ordering::Relaxed),
+                        true,
+                        retry_attempt,
+                    );
+                    if let embassy_futures::select::Either::First(_) =
+                        embassy_futures::select::select(
+                            sub.next_message_pure(),
+                            Timer::after_millis(delay as u64),
+                        )
+                        .await
+                    {
+                        retry_attempt = 0;
+                        crate::panda_system::LAST_ACTIVITY.store(
+                            embassy_time::Instant::now().as_millis() as u32,
+                            core::sync::atomic::Ordering::Relaxed,
+                        );
+                    } else {
+                        retry_attempt = retry_attempt.saturating_add(1);
+                    }
                     continue;
                 }
                 Err(e) => {
                     #[cfg(feature = "defmt")]
                     let e = defmt::Debug2Format(&e);
                     error!("Advertise error: {:?}", e);
-                    Timer::after_millis(500).await;
+                    let delay = crate::split::panda_sync::retry_delay_ms(
+                        crate::panda_system::POWER.load(core::sync::atomic::Ordering::Relaxed),
+                        false,
+                        retry_attempt,
+                    );
+                    Timer::after_millis(delay as u64).await;
+                    retry_attempt = retry_attempt.saturating_add(1);
                     continue;
                 }
             };
         }
     };
 
-    join(crate::ble::ble_task(runner, &crate::ble::NoopHandler), peri_task).await;
+    join(
+        crate::ble::ble_task(runner, &crate::ble::NoopHandler),
+        peri_task,
+    )
+    .await;
 }
 
 /// Reconnect to the saved central, falling back to seeking any central when it
@@ -240,12 +295,26 @@ async fn split_peripheral_advertise<'a, 'b, C: Controller>(
 ) -> Result<GattConnection<'a, 'b, DefaultPacketPool>, BleHostError<C::Error>> {
     if let Some(addr) = central_addr {
         let directed = Adv::Directed(Address::random(addr));
-        match advertise(peripheral, &server.server, directed, Duration::from_secs(10)).await {
+        let eco = crate::panda_system::POWER.load(core::sync::atomic::Ordering::Relaxed) == 1;
+        match advertise(
+            peripheral,
+            &server.server,
+            directed,
+            Duration::from_secs(if eco { 3 } else { 10 }),
+        )
+        .await
+        {
             Err(BleHostError::BleHost(Error::Timeout)) => warn!("[adv] Try update central_addr"),
             result => return result,
         }
     }
     let seeking = Adv::SplitPeripheral { id: id as u8 };
-    advertise(peripheral, &server.server, seeking, Duration::from_secs(300)).await
+    let eco = crate::panda_system::POWER.load(core::sync::atomic::Ordering::Relaxed) == 1;
+    advertise(
+        peripheral,
+        &server.server,
+        seeking,
+        Duration::from_secs(if eco { 30 } else { 300 }),
+    )
+    .await
 }
-

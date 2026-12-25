@@ -9,7 +9,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either, select, select3};
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
 use embedded_io_async::{Read, Write};
@@ -26,7 +26,7 @@ pub(super) type VialReport = [u8; VIAL_EP_SIZE];
 /// here: the [`crate::usb::UsbTransport`] running the sessions, and the
 /// [`super::Dongle`] whose dongle task relays what they queue.
 pub struct DongleRouter {
-    expected:embassy_sync::blocking_mutex::Mutex<RawMutex,core::cell::Cell<Option<VialReport>>>,
+    expected: embassy_sync::blocking_mutex::Mutex<RawMutex, core::cell::Cell<Option<VialReport>>>,
     /// Requests waiting for the keyboard's `output_data` writes.
     pub(super) to_keyboard: Channel<RawMutex, VialReport, 1>,
     /// Replies the keyboard notified, plus the relay's own answers. Vial is
@@ -35,6 +35,8 @@ pub struct DongleRouter {
     /// The dongle task has a keyboard connected and is draining `to_keyboard`.
     link_connected: AtomicBool,
     link_epoch: AtomicU32,
+    pending_since: AtomicU32,
+    session_failed: Signal<RawMutex, ()>,
     /// Raised when a link stops relaying: only a live link drains `to_keyboard`,
     /// so a waiting [`Self::forward_report`] has to give up.
     link_dropped: Signal<RawMutex, ()>,
@@ -43,11 +45,13 @@ pub struct DongleRouter {
 impl DongleRouter {
     pub const fn new() -> Self {
         Self {
-            expected:embassy_sync::blocking_mutex::Mutex::new(core::cell::Cell::new(None)),
+            expected: embassy_sync::blocking_mutex::Mutex::new(core::cell::Cell::new(None)),
             to_keyboard: Channel::new(),
             to_host: Channel::new(),
             link_connected: AtomicBool::new(false),
             link_epoch: AtomicU32::new(0),
+            pending_since: AtomicU32::new(0),
+            session_failed: Signal::new(),
             link_dropped: Signal::new(),
         }
     }
@@ -56,6 +60,7 @@ impl DongleRouter {
     pub(super) fn link_up(&self) {
         // `link_dropped` latches; clear it and the queue before the first forward.
         self.link_dropped.reset();
+        self.session_failed.reset();
         self.to_keyboard.clear();
         self.link_connected.store(true, Ordering::Relaxed);
     }
@@ -79,13 +84,50 @@ impl DongleRouter {
         }
     }
 
+    /// A failed ATT write or expired reply closes this BLE session before the
+    /// next request. This prevents a delayed response crossing a timeout into
+    /// a new identical request; it does not invent a wire transaction ID.
+    pub(super) fn transport_failed(&self) {
+        self.link_down();
+        self.session_failed.signal(());
+    }
+    pub(super) async fn wait_session_failure(&self) {
+        self.session_failed.wait().await;
+    }
+    fn expire_pending(&self, now: u32) {
+        let expired = self.expected.lock(|expected| {
+            expected.get().is_some_and(|request| {
+                now.wrapping_sub(self.pending_since.load(Ordering::Relaxed))
+                    >= request_timeout_ms(&request)
+            })
+        });
+        if expired {
+            self.transport_failed();
+        }
+    }
+    async fn watchdog(&self) {
+        loop {
+            embassy_time::Timer::after_millis(100).await;
+            self.expire_pending(embassy_time::Instant::now().as_millis() as u32);
+        }
+    }
+
     pub async fn run_session<R: Read, T: Write>(&self, rx: &mut R, tx: &mut T) {
         self.to_host.clear();
         self.to_keyboard.clear();
         self.expected.lock(|e| e.set(None));
         // Concurrent, not turn by turn: a request can wait milliseconds for the
         // dongle task, and replies must keep draining meanwhile.
-        select(self.host_to_keyboard(rx), self.keyboard_to_host(tx)).await;
+        select3(
+            self.host_to_keyboard(rx),
+            self.keyboard_to_host(tx),
+            self.watchdog(),
+        )
+        .await;
+        if self.expected.lock(|e| e.get().is_some()) {
+            self.transport_failed();
+        }
+        self.to_keyboard.clear();
     }
 
     async fn host_to_keyboard<R: Read>(&self, rx: &mut R) {
@@ -112,18 +154,32 @@ impl DongleRouter {
     /// Hand one request to the keyboard, or answer it here if there is no
     /// keyboard to hand it to.
     async fn forward_report(&self, mut report: VialReport) {
+        if self.expected.lock(|e| e.get().is_some()) {
+            self.transport_failed();
+            report[0] = ViaCommand::Unhandled as u8;
+            self.to_host.send(report).await;
+            return;
+        }
         let epoch = self.link_epoch.load(Ordering::Relaxed);
-        self.expected.lock(|e|e.set(Some(report)));
-        self.to_host.clear();
-        let req=report;
-        if let Some(reset)=crate::panda_maintenance::packet(3,&req,&mut report){
+        self.pending_since.store(
+            embassy_time::Instant::now().as_millis() as u32,
+            Ordering::Relaxed,
+        );
+        self.expected.lock(|e| e.set(Some(report)));
+        let req = report;
+        if let Some(reset) = crate::panda_maintenance::packet(3, &req, &mut report) {
             self.expected.lock(|e| e.set(None));
             self.to_host.send(report).await;
-            if reset {embassy_time::Timer::after_millis(60).await;crate::boot::jump_to_bootloader();}return;
+            if reset {
+                embassy_time::Timer::after_millis(60).await;
+                crate::boot::jump_to_bootloader();
+            }
+            return;
         }
         // `link_dropped` is polled first so it wins the tie when the link dies mid-wait.
         if self.link_connected.load(Ordering::Relaxed)
-            && let Either::Second(()) = select(self.link_dropped.wait(), self.to_keyboard.send(report)).await
+            && let Either::Second(()) =
+                select(self.link_dropped.wait(), self.to_keyboard.send(report)).await
         {
             if self.link_epoch.load(Ordering::Relaxed) != epoch {
                 self.to_keyboard.clear();
@@ -138,15 +194,26 @@ impl DongleRouter {
         self.fail_pending();
     }
 
-    pub(super) fn accept_reply(&self,report:VialReport){
-        if !self.link_connected.load(Ordering::Relaxed) { return; }
+    pub(super) fn accept_reply(&self, report: VialReport) {
+        if !self.link_connected.load(Ordering::Relaxed) {
+            return;
+        }
         self.expected.lock(|e| {
-            if e.get().is_some_and(|req| crate::panda_reply::matches(&req, &report))
+            if e.get()
+                .is_some_and(|req| crate::panda_reply::matches(&req, &report))
                 && self.to_host.try_send(report).is_ok()
             {
                 e.set(None);
             }
         });
+    }
+}
+
+fn request_timeout_ms(request: &VialReport) -> u32 {
+    if request[0] == 9 || (request[0] == 2 && request[1] == 0xa6) {
+        12000
+    } else {
+        2000
     }
 }
 
@@ -231,7 +298,9 @@ mod tests {
 
     fn run(router: &DongleRouter, chunks: VecDeque<Vec<u8>>, idle_reads: usize) -> Vec<u8> {
         let mut rx = ChunkRead { chunks, idle_reads };
-        let mut tx = VecWrite { captured: Vec::new() };
+        let mut tx = VecWrite {
+            captured: Vec::new(),
+        };
         block_on(router.run_session(&mut rx, &mut tx));
         tx.captured
     }
@@ -241,11 +310,90 @@ mod tests {
         let router = DongleRouter::new();
         router.link_up();
         let req = request(0x01);
-        let captured = run(&router, VecDeque::from([req.to_vec()]), 0);
-
-        assert!(captured.is_empty(), "forwarded requests get no local reply");
-        let forwarded = router.to_keyboard.try_receive().expect("report routed to the keyboard");
+        block_on(router.forward_report(req));
+        assert!(
+            router.to_host.try_receive().is_err(),
+            "forwarded requests get no local reply"
+        );
+        let forwarded = router
+            .to_keyboard
+            .try_receive()
+            .expect("report routed to the keyboard");
         assert_eq!(forwarded, req, "byte-for-byte pass-through");
+    }
+
+    #[test]
+    fn missing_reply_has_a_deadline_and_quarantines_late_responses() {
+        let router = DongleRouter::new();
+        router.link_up();
+        let req = request(1);
+        let captured = run(&router, VecDeque::from([req.to_vec()]), 400);
+        assert_eq!(captured.len(), 32);
+        assert_eq!(captured[0], 255);
+        assert!(!router.link_connected.load(Ordering::Relaxed));
+        router.accept_reply(req);
+        assert!(router.to_host.try_receive().is_err());
+        block_on(router.forward_report(req));
+        assert_eq!(
+            router.to_host.try_receive().unwrap()[0],
+            255,
+            "no reuse before a new BLE session"
+        );
+        router.link_up();
+        block_on(router.forward_report(req));
+        router.to_keyboard.try_receive().unwrap();
+        router.accept_reply(req);
+        assert_eq!(router.to_host.try_receive().unwrap(), req);
+    }
+
+    #[test]
+    fn save_timeout_is_longer_and_wrap_safe() {
+        let router = DongleRouter::new();
+        router.link_up();
+        let mut req = request(9);
+        block_on(router.forward_report(req));
+        router
+            .pending_since
+            .store(u32::MAX - 1000, Ordering::Relaxed);
+        router.expire_pending(500);
+        assert!(router.to_host.try_receive().is_err());
+        router.expire_pending(12000);
+        assert_eq!(router.to_host.try_receive().unwrap()[0], 255);
+        req[0] = 2;
+        req[1] = 0xa6;
+        assert_eq!(request_timeout_ms(&req), 12000);
+        assert_eq!(request_timeout_ms(&request(1)), 2000);
+    }
+
+    #[test]
+    fn att_write_error_completes_pending_once_and_requests_disconnect() {
+        let router = DongleRouter::new();
+        router.link_up();
+        let req = request(1);
+        block_on(router.forward_report(req));
+        router.to_keyboard.try_receive().unwrap();
+        router.transport_failed();
+        router.transport_failed();
+        let reply = router.to_host.try_receive().unwrap();
+        assert_eq!(reply[0], 255);
+        assert_eq!(&reply[1..], &req[1..]);
+        assert!(router.to_host.try_receive().is_err());
+        router.accept_reply(req);
+        assert!(router.to_host.try_receive().is_err());
+    }
+
+    #[test]
+    fn overlapping_requests_fail_in_order_without_overwriting_reply() {
+        let router = DongleRouter::new();
+        router.link_up();
+        block_on(router.forward_report(request(1)));
+        block_on(router.forward_report(request(0x11)));
+        let first = router.to_host.try_receive().unwrap();
+        let second = router.to_host.try_receive().unwrap();
+        assert_eq!((first[0], second[0]), (255, 255));
+        assert_eq!(first[1..], request(1)[1..]);
+        assert_eq!(second[1..], request(0x11)[1..]);
+        assert!(router.to_keyboard.try_receive().is_err());
     }
 
     #[test]
@@ -257,7 +405,11 @@ mod tests {
 
         assert_eq!(captured.len(), VIAL_EP_SIZE, "exactly one reply");
         assert_eq!(captured[0], ViaCommand::Unhandled as u8);
-        assert_eq!(&captured[1..], &request(0x01)[1..], "the request's tail is echoed");
+        assert_eq!(
+            &captured[1..],
+            &request(0x01)[1..],
+            "the request's tail is echoed"
+        );
         assert!(
             router.to_keyboard.try_receive().is_err(),
             "and nothing is parked for later"
@@ -266,14 +418,25 @@ mod tests {
 
     #[test]
     fn offline_errors_reach_usb_for_every_filtered_command() {
-        for (command, subcommand) in [(1,0),(0x11,0),(7,0x41),(8,0x41),(2,3),(0xfe,5),(2,0xa7)] {
+        for (command, subcommand) in [
+            (1, 0),
+            (0x11, 0),
+            (7, 0x41),
+            (8, 0x41),
+            (2, 3),
+            (0xfe, 5),
+            (2, 0xa7),
+        ] {
             let router = DongleRouter::new();
             let mut req = request(command);
             req[1] = subcommand;
             let captured = run(&router, VecDeque::from([req.to_vec()]), 2);
             let mut expected = req;
             expected[0] = ViaCommand::Unhandled as u8;
-            assert_eq!(captured, expected, "offline command {command:02x}/{subcommand:02x}");
+            assert_eq!(
+                captured, expected,
+                "offline command {command:02x}/{subcommand:02x}"
+            );
         }
     }
 
@@ -293,7 +456,10 @@ mod tests {
         assert!(router.to_host.try_receive().is_err());
         router.link_up();
         router.accept_reply(req);
-        assert!(router.to_host.try_receive().is_err(), "unsolicited old reply after reconnect");
+        assert!(
+            router.to_host.try_receive().is_err(),
+            "unsolicited old reply after reconnect"
+        );
         // Same opcode in the new session still works. There is deliberately no
         // claim that identical wire replies carry a generation/transaction ID.
         block_on(router.forward_report(req));
@@ -308,8 +474,8 @@ mod tests {
     fn a_stale_color_chunk_does_not_consume_the_new_pending_request() {
         let router = DongleRouter::new();
         router.link_up();
-        let mut req = [0;32];
-        req[..5].copy_from_slice(&[2,0xa7,1,18,9]);
+        let mut req = [0; 32];
+        req[..5].copy_from_slice(&[2, 0xa7, 1, 18, 9]);
         block_on(router.forward_report(req));
         router.to_keyboard.try_receive().unwrap();
         let mut stale = req;
@@ -324,11 +490,11 @@ mod tests {
 
     #[test]
     fn a_stale_color_write_ack_does_not_consume_a_new_payload() {
-        for subcommand in [0xa5,0xa8,0xaa] {
+        for subcommand in [0xa5, 0xa8, 0xaa] {
             let router = DongleRouter::new();
             router.link_up();
-            let mut old = [0;32];
-            old[..6].copy_from_slice(&[2,subcommand,1,18,1,42]);
+            let mut old = [0; 32];
+            old[..6].copy_from_slice(&[2, subcommand, 1, 18, 1, 42]);
             block_on(router.forward_report(old));
             router.to_keyboard.try_receive().unwrap();
             router.link_down();
@@ -339,7 +505,10 @@ mod tests {
             block_on(router.forward_report(new));
             router.to_keyboard.try_receive().unwrap();
             router.accept_reply(old);
-            assert!(router.to_host.try_receive().is_err(), "late write ack has a different payload");
+            assert!(
+                router.to_host.try_receive().is_err(),
+                "late write ack has a different payload"
+            );
             router.accept_reply(new);
             assert_eq!(router.to_host.try_receive().unwrap(), new);
         }
@@ -349,14 +518,17 @@ mod tests {
     fn rapid_reconnect_cannot_replay_a_blocked_send() {
         let router = DongleRouter::new();
         router.link_up();
-        router.to_keyboard.try_send([0;32]).unwrap();
+        router.to_keyboard.try_send([0; 32]).unwrap();
         block_on(join(router.forward_report(request(1)), async {
             yield_now().await;
             router.link_down();
             router.link_up();
         }));
         assert!(router.to_keyboard.try_receive().is_err());
-        assert_eq!(router.to_host.try_receive().unwrap()[0], ViaCommand::Unhandled as u8);
+        assert_eq!(
+            router.to_host.try_receive().unwrap()[0],
+            ViaCommand::Unhandled as u8
+        );
         assert!(router.to_host.try_receive().is_err());
     }
 
@@ -396,7 +568,9 @@ mod tests {
             chunks: VecDeque::new(),
             idle_reads: 4,
         };
-        let mut tx = VecWrite { captured: Vec::new() };
+        let mut tx = VecWrite {
+            captured: Vec::new(),
+        };
 
         block_on(join(router.run_session(&mut rx, &mut tx), async {
             yield_now().await;
@@ -415,8 +589,13 @@ mod tests {
         let req = request(1);
         let mut reply = req;
         reply[2] = 12;
-        let mut rx = ChunkRead { chunks: VecDeque::from([req.to_vec()]), idle_reads: 4 };
-        let mut tx = VecWrite { captured: Vec::new() };
+        let mut rx = ChunkRead {
+            chunks: VecDeque::from([req.to_vec()]),
+            idle_reads: 4,
+        };
+        let mut tx = VecWrite {
+            captured: Vec::new(),
+        };
         block_on(join(router.run_session(&mut rx, &mut tx), async {
             assert_eq!(router.to_keyboard.receive().await, req);
             router.accept_reply(reply);

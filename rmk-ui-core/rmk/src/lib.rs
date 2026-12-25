@@ -196,6 +196,7 @@ pub fn diagnostic_key(row:u8,col:u8,pressed:bool) {
     if pressed {DIAG_KEY_COUNT.fetch_add(1,Ordering::Relaxed);}
 }
 
+pub mod panda_system;
 pub mod panda_ui;
 pub mod panda_lighting;
 pub mod panda_wpm;

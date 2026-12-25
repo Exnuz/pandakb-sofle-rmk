@@ -451,11 +451,6 @@
   },
   "customKeycodes": [
     {
-      "name": "BT0",
-      "title": "BT0",
-      "shortName": "BT0"
-    },
-    {
       "name": "BT1",
       "title": "BT1",
       "shortName": "BT1"
@@ -464,6 +459,11 @@
       "name": "BT2",
       "title": "BT2",
       "shortName": "BT2"
+    },
+    {
+      "name": "BT3",
+      "title": "BT3",
+      "shortName": "BT3"
     },
     {
       "name": "BT Next",
@@ -496,39 +496,39 @@
       "shortName": "Dongle"
     },
     {
-      "name": "Reserved 9",
-      "title": "Reserved 9",
-      "shortName": "Reserved 9"
+      "name": "RGB Custom",
+      "title": "RGB Custom",
+      "shortName": "RGB Custom"
     },
     {
-      "name": "Reserved 10",
-      "title": "Reserved 10",
-      "shortName": "Reserved 10"
+      "name": "RGB White",
+      "title": "RGB White",
+      "shortName": "RGB White"
     },
     {
-      "name": "Reserved 11",
-      "title": "Reserved 11",
-      "shortName": "Reserved 11"
+      "name": "RGB Layer",
+      "title": "RGB Layer",
+      "shortName": "RGB Layer"
     },
     {
-      "name": "Reserved 12",
-      "title": "Reserved 12",
-      "shortName": "Reserved 12"
+      "name": "OLED Toggle",
+      "title": "OLED Toggle",
+      "shortName": "OLED Toggle"
     },
     {
-      "name": "Reserved 13",
-      "title": "Reserved 13",
-      "shortName": "Reserved 13"
+      "name": "OLED +",
+      "title": "OLED +",
+      "shortName": "OLED +"
     },
     {
-      "name": "Reserved 14",
-      "title": "Reserved 14",
-      "shortName": "Reserved 14"
+      "name": "OLED -",
+      "title": "OLED -",
+      "shortName": "OLED -"
     },
     {
-      "name": "Reserved 15",
-      "title": "Reserved 15",
-      "shortName": "Reserved 15"
+      "name": "Eco",
+      "title": "Eco",
+      "shortName": "Eco"
     },
     {
       "name": "Menu",
@@ -579,6 +579,36 @@
       "name": "RGB Menu",
       "title": "RGB Menu",
       "shortName": "RGB Menu"
+    },
+    {
+      "name": "Reserved 26",
+      "title": "Reserved 26",
+      "shortName": "Reserved 26"
+    },
+    {
+      "name": "Battery",
+      "title": "Battery",
+      "shortName": "Battery"
+    },
+    {
+      "name": "System",
+      "title": "System",
+      "shortName": "System"
+    },
+    {
+      "name": "Key Test",
+      "title": "Key Test",
+      "shortName": "Key Test"
+    },
+    {
+      "name": "Profile +",
+      "title": "Profile +",
+      "shortName": "Profile +"
+    },
+    {
+      "name": "Profile -",
+      "title": "Profile -",
+      "shortName": "Profile -"
     }
   ],
   "rgb_matrix": {

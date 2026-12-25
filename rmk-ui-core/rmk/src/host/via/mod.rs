@@ -41,8 +41,11 @@ impl<'a> VialService<'a> {
         if let Some(reset)=crate::panda_maintenance::packet(1,&report.output_data,&mut report.input_data){
             if reset {crate::boot::jump_to_bootloader();}return;
         }
-        if (report.output_data[0]==2&&report.output_data[1]==0xa6)||report.output_data[0]==9 {
-            if !crate::panda_persist::save().await {report.input_data[0]=255;}return;
+        if report.output_data[..2] == [2, 0xa6] {
+            if !crate::panda_persist::save().await {
+                report.input_data[0] = 0xff;
+            }
+            return;
         }
         if crate::panda_colors::packet(&report.output_data,&mut report.input_data){return;}
         let command_id = report.output_data[0];
@@ -139,7 +142,9 @@ impl<'a> VialService<'a> {
                 crate::panda_lighting::packet(&report.output_data,&mut report.input_data);
             }
             ViaCommand::CustomSave => {
-                report.input_data[0]=0xff; // Lighting settings remain volatile in this release.
+                if !crate::panda_persist::save().await {
+                    report.input_data[0] = 0xff;
+                }
             }
             ViaCommand::EepromReset => {
                 warn!("Resetting storage..");

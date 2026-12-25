@@ -13,6 +13,7 @@ pub mod ble;
 pub mod central;
 /// Common abstraction layer of split driver
 pub(crate) mod driver;
+pub(crate) mod panda_sync;
 pub mod peripheral;
 #[cfg(feature = "rp2040")]
 pub mod rp;
@@ -67,8 +68,18 @@ pub(crate) enum SplitMessage {
     BatteryStatus(BatteryStatusEvent),
 
     /// Shared lighting settings, central to peripheral. UI halves must be updated together.
-    PandaUiSettings {mode:u8,brightness:u8,layer:u8,mods:u8,leds:u8,wpm:u16,hue:u8,sat:u8,speed:u8},
-    PandaKeyColors(u8,[u8;27]),
+    PandaUiSettings {
+        mode: u8,
+        brightness: u8,
+        layer: u8,
+        mods: u8,
+        leds: u8,
+        wpm: u16,
+        hue: u8,
+        sat: u8,
+        speed: u8,
+    },
+    PandaKeyColors(u8, [u8; 27]),
 
     // -----------------------------------------------------------------------
     // dfu_split — firmware update over split link
@@ -89,7 +100,10 @@ pub(crate) enum SplitMessage {
     /// Peripheral → Central: acknowledge that `offset` bytes have been written,
     /// together with the CRC-32 of **this single chunk**.
     #[cfg(feature = "dfu_split")]
-    FirmwareChunkAck { offset: u32, crc: u32 },
+    FirmwareChunkAck {
+        offset: u32,
+        crc: u32,
+    },
     /// Central → Peripheral: all chunks sent, peripheral should compute DFU CRC.
     #[cfg(feature = "dfu_split")]
     FirmwareUpdateComplete,
@@ -105,6 +119,37 @@ pub(crate) enum SplitMessage {
     /// Peripheral → Central: confirm mark_updated succeeded, about to reset.
     #[cfg(feature = "dfu_split")]
     FirmwareUpdateConfirm,
+
+    // Panda RC8.8 extension. Append only: existing enum tags remain unchanged.
+    PandaHello {
+        version: u16,
+        capabilities: u8,
+    },
+    PandaSystemSettings {
+        clock: u32,
+        activity: u32,
+        power: u8,
+        timeout: u8,
+        menu_timeout: u8,
+        contrast: u8,
+        flags: u8,
+        animation: u8,
+    },
+    PandaPalettePart {
+        generation: u16,
+        part: u8,
+        data: [u8; 27],
+    },
+    PandaPaletteAck {
+        generation: u16,
+        checksum: u32,
+    },
+    PandaTestState {
+        count: u8,
+        row: u8,
+        col: u8,
+        encoder: u8,
+    },
 }
 
 // -----------------------------------------------------------------------

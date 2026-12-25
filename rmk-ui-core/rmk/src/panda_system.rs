@@ -1,0 +1,87 @@
+//! Shared local display preferences and the public menu schema.
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering::Relaxed};
+pub const VERSION: u16 = 0x0808;
+pub static RIGHT_VERSION: AtomicU16 = AtomicU16::new(0);
+pub static RECEIVER_VERSION: AtomicU16 = AtomicU16::new(0);
+pub static RIGHT_BATTERY: AtomicU8 = AtomicU8::new(255);
+pub static PHASE_OFFSET: AtomicU32 = AtomicU32::new(0);
+pub static POWER: AtomicU8 = AtomicU8::new(0);
+pub static TIMEOUT: AtomicU8 = AtomicU8::new(0);
+pub static MENU_TIMEOUT: AtomicU8 = AtomicU8::new(0);
+pub static CONTRAST: AtomicU8 = AtomicU8::new(95);
+pub static DISPLAY: AtomicBool = AtomicBool::new(true);
+pub static ANIMATION: AtomicU8 = AtomicU8::new(0);
+pub static LAST_ACTIVITY: AtomicU32 = AtomicU32::new(0);
+pub static TEST: AtomicBool = AtomicBool::new(false);
+pub static TEST_COUNT: AtomicU8 = AtomicU8::new(0);
+pub static TEST_ROW: AtomicU8 = AtomicU8::new(255);
+pub static TEST_COL: AtomicU8 = AtomicU8::new(255);
+pub static TEST_ENCODER: AtomicU8 = AtomicU8::new(255);
+pub(crate) static PAIR_SLOT: AtomicU8 = AtomicU8::new(255);
+pub(crate) static SAVE_STATE: AtomicU8 = AtomicU8::new(0);
+
+pub fn menu_title(page: u8) -> &'static str {
+    match page {
+        1 => "LINK",
+        2 => "RGB",
+        3 => "BRIGHT",
+        4 => match PAIR_SLOT.load(Relaxed) {
+            0 => "CLR BT1",
+            1 => "CLR BT2",
+            2 => "CLR BT3",
+            3 => "CLR DG",
+            _ => "CANCEL",
+        },
+        5 => "SYSTEM",
+        6 => "VERSION",
+        7 => "BATTERY",
+        8 => "POWER",
+        9 => "DISPLAY",
+        10 => "TEST",
+        11 => "PROFILE",
+        12 => "CONTRAST",
+        13 => "SLEEP",
+        14 => "MENU",
+        15 => "ANIM",
+        _ => "",
+    }
+}
+pub fn lines(page: u8) -> &'static [&'static str] {
+    match page {
+        1 => &[
+            "DONGLE", "BT1", "BT2", "BT3", "USB", "RGB", "PAIR", "SYSTEM", "BACK",
+        ],
+        2 => &[
+            "GUIDE", "LAYER", "WAVE", "WHITE", "OFF", "BRIGHT", "SOLID", "BREATHE", "RAINBOW",
+            "PER KEY", "PROFILE", "BACK",
+        ],
+        4 => &["CANCEL", "RESET"],
+        5 => &[
+            "VERSION", "BATTERY", "POWER", "DISPLAY", "TEST", "PROFILE", "SAVE", "BACK",
+        ],
+        8 => &["AUTO", "ECO", "NORMAL", "BACK"],
+        9 => &["OLED", "CONTRAST", "SLEEP", "MENU", "ANIM", "BACK"],
+        11 => &["DEFAULT", "WORK", "GAMING", "NIGHT", "CUSTOM", "BACK"],
+        13 => &["AUTO", "SHORT", "LONG", "NEVER", "BACK"],
+        14 => &["30S", "10S", "60S", "NEVER", "BACK"],
+        15 => &["NORMAL", "SLOW", "STILL", "BACK"],
+        _ => &[],
+    }
+}
+pub fn menu_line(page: u8, index: u8) -> &'static str {
+    match (page, index) {
+        (5, 6) => match SAVE_STATE.load(Relaxed) {
+            1 => "SAVED",
+            2 => "FAILED",
+            _ => "SAVE",
+        },
+        (9, 0) => {
+            if DISPLAY.load(Relaxed) {
+                "OLED ON"
+            } else {
+                "OLED OFF"
+            }
+        }
+        _ => lines(page).get(index as usize).copied().unwrap_or(""),
+    }
+}

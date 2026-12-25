@@ -1,0 +1,214 @@
+//! Regression coverage for shared palette profiles and PC04-compatible settings.
+use super::*;
+
+fn vial_brightness(value: u8) {
+    let mut request = [0; 32];
+    request[..2].copy_from_slice(&[8, 0x41]);
+    let mut reply = request;
+    panda_lighting::packet(&request, &mut reply);
+    reply[0] = 7;
+    reply[7] = value;
+    request = reply;
+    panda_lighting::packet(&request, &mut reply);
+    assert_eq!(reply[0], 7);
+}
+pub fn verify() {
+    use panda_lighting as light;
+    // A Vial slider round-trip must preserve opaque local modes and hidden HSV.
+    for mode in [1, 3, 8] {
+        light::restore_legacy(mode, 20, 91, 177, 142);
+        for byte in [0, 1, 63, 128, 204, 255] {
+            vial_brightness(byte);
+            assert_eq!(menu::RGB.load(Relaxed), mode);
+            assert_eq!(
+                (
+                    light::HUE.load(Relaxed),
+                    light::SAT.load(Relaxed),
+                    light::SPEED.load(Relaxed)
+                ),
+                (91, 177, 142)
+            );
+            assert_eq!(
+                menu::BRIGHT.load(Relaxed),
+                ((byte as u16 * 100 + 127) / 255) as u8
+            );
+        }
+    }
+    // HSV edits are still explicit Vial mode changes, not mistaken for brightness.
+    light::restore_legacy(8, 20, 0, 255, 128);
+    let mut request = [0; 32];
+    request[..8].copy_from_slice(&[7, 0x41, 2, 0, 128, 1, 255, 128]);
+    let mut reply = request;
+    light::packet(&request, &mut reply);
+    assert_eq!(menu::RGB.load(Relaxed), 5);
+
+    let palette = panda_colors::BASE[0].load(Relaxed);
+    light::restore_legacy(3, 20, 0, 255, 128);
+    for index in 0..5 {
+        assert!(light::profile(index));
+        light::set_mode(if index == 4 { 8 } else { index + 1 });
+        menu::BRIGHT.store(17 + index, Relaxed);
+        light::HUE.store(30 + index, Relaxed);
+        light::SAT.store(210 - index, Relaxed);
+        light::SPEED.store(70 + index, Relaxed);
+    }
+    for index in 0..5 {
+        assert!(light::profile(index));
+        assert_eq!(light::PROFILE.load(Relaxed), index);
+        assert_eq!(
+            menu::RGB.load(Relaxed),
+            if index == 4 { 8 } else { index + 1 }
+        );
+        assert_eq!(
+            (
+                menu::BRIGHT.load(Relaxed),
+                light::HUE.load(Relaxed),
+                light::SAT.load(Relaxed),
+                light::SPEED.load(Relaxed)
+            ),
+            (17 + index, 30 + index, 210 - index, 70 + index)
+        );
+        assert_eq!(
+            panda_colors::BASE[0].load(Relaxed),
+            palette,
+            "Profiles share one palette"
+        );
+    }
+    assert!(!light::profile(5));
+    assert_eq!(light::PROFILE.load(Relaxed), 4);
+
+    // GUIDE over OFF retains the previous non-OFF effect across profile changes
+    // and across encode/restore. Every supported effect is tested.
+    for mode in [1, 2, 3, 5, 6, 7, 8] {
+        light::restore_legacy(mode, 31, 45, 190, 88);
+        light::toggle();
+        light::guide_toggle();
+        assert_eq!(menu::RGB.load(Relaxed), 0);
+        light::profile(1);
+        light::profile(0);
+        let mut bytes = [0; light::PROFILE_STATE_BYTES];
+        light::snapshot_profiles(&mut bytes);
+        light::restore_legacy(3, 20, 0, 255, 128);
+        assert!(light::restore_profiles(&bytes));
+        assert_eq!(menu::RGB.load(Relaxed), 0);
+        light::guide_toggle();
+        assert_eq!(menu::RGB.load(Relaxed), 4);
+        light::toggle();
+        assert_eq!(menu::RGB.load(Relaxed), mode);
+    }
+    // Normal GUIDE -> OFF -> ON also preserves its replaced effect after restart.
+    light::restore_legacy(8, 42, 12, 199, 66);
+    light::guide_toggle();
+    light::toggle();
+    let mut bytes = [0; light::PROFILE_STATE_BYTES];
+    light::snapshot_profiles(&mut bytes);
+    light::restore_legacy(3, 20, 0, 255, 128);
+    assert!(light::restore_profiles(&bytes));
+    light::toggle();
+    assert_eq!(menu::RGB.load(Relaxed), 0);
+    light::guide_toggle();
+    assert_eq!(menu::RGB.load(Relaxed), 8);
+
+    light::profile(4);
+    menu::BRIGHT.store(61, Relaxed);
+    light::set_mode(8);
+    panda_system::POWER.store(2, Relaxed);
+    panda_system::TIMEOUT.store(3, Relaxed);
+    panda_system::DISPLAY.store(false, Relaxed);
+    panda_system::CONTRAST.store(201, Relaxed);
+    panda_system::ANIMATION.store(2, Relaxed);
+    panda_system::MENU_TIMEOUT.store(3, Relaxed);
+    light::snapshot_profiles(&mut bytes);
+    light::restore_legacy(2, 11, 33, 66, 99);
+    assert!(light::restore_profiles(&bytes));
+    assert_eq!(
+        (
+            light::PROFILE.load(Relaxed),
+            menu::RGB.load(Relaxed),
+            menu::BRIGHT.load(Relaxed)
+        ),
+        (4, 8, 61)
+    );
+    assert_eq!(
+        (
+            panda_system::POWER.load(Relaxed),
+            panda_system::TIMEOUT.load(Relaxed),
+            panda_system::CONTRAST.load(Relaxed),
+            panda_system::ANIMATION.load(Relaxed),
+            panda_system::MENU_TIMEOUT.load(Relaxed)
+        ),
+        (2, 3, 201, 2, 3)
+    );
+    assert!(!panda_system::DISPLAY.load(Relaxed));
+    for index in [0, 1, 2, 6, 30, 31, 33] {
+        let mut bad = bytes;
+        bad[index] = 255;
+        assert!(!light::restore_profiles(&bad));
+        assert_eq!(
+            light::PROFILE.load(Relaxed),
+            4,
+            "Rejected metadata must not partially restore"
+        );
+    }
+    light::restore_legacy(7, 57, 90, 111, 200);
+    assert_eq!(
+        (
+            light::PROFILE.load(Relaxed),
+            menu::RGB.load(Relaxed),
+            menu::BRIGHT.load(Relaxed)
+        ),
+        (0, 7, 57)
+    );
+    assert_eq!(
+        (
+            light::HUE.load(Relaxed),
+            light::SAT.load(Relaxed),
+            light::SPEED.load(Relaxed)
+        ),
+        (90, 111, 200)
+    );
+    assert!(panda_system::DISPLAY.load(Relaxed));
+    assert_eq!(panda_system::CONTRAST.load(Relaxed), 95);
+
+    // Palette generations change once per successful changed packet/frame only.
+    let mut req = [0; 32];
+    req[..5].copy_from_slice(&[2, 0xa5, 0, 0, 1]);
+    req[5..8].copy_from_slice(&[10, 20, 30]);
+    let mut reply = req;
+    let before = panda_colors::REVISION.load(Relaxed);
+    panda_colors::packet(&req, &mut reply);
+    assert_eq!(panda_colors::REVISION.load(Relaxed), before.wrapping_add(1));
+    panda_colors::packet(&req, &mut reply);
+    assert_eq!(panda_colors::REVISION.load(Relaxed), before.wrapping_add(1));
+    req[1] = 0xa7;
+    panda_colors::packet(&req, &mut reply);
+    assert_eq!(panda_colors::REVISION.load(Relaxed), before.wrapping_add(1));
+    req[1] = 0xa5;
+    req[2] = 8;
+    panda_colors::packet(&req, &mut reply);
+    assert_eq!(panda_colors::REVISION.load(Relaxed), before.wrapping_add(1));
+    let mut remote = panda_colors::RemotePalette::default();
+    let before = panda_colors::REVISION.load(Relaxed);
+    for offset in [0, 9, 18] {
+        remote.receive(offset, [37; 27]);
+        assert_eq!(panda_colors::REVISION.load(Relaxed), before);
+    }
+    remote.receive(27, [37; 27]);
+    assert_eq!(panda_colors::REVISION.load(Relaxed), before.wrapping_add(1));
+    for offset in [0, 9, 18, 27] {
+        remote.receive(offset, [37; 27]);
+    }
+    assert_eq!(panda_colors::REVISION.load(Relaxed), before.wrapping_add(1));
+    remote.receive(0, [44; 27]);
+    remote.receive(18, [44; 27]);
+    remote.receive(27, [44; 27]);
+    assert_eq!(panda_colors::REVISION.load(Relaxed), before.wrapping_add(1));
+    light::restore_legacy(3, 20, 0, 255, 128);
+    println!(
+        "PASS RGB profiles: Vial brightness aliases, 5 independent parameter slots/shared palette, OFF/GUIDE reboot context, packed system settings, legacy active-mode migration, palette/REMOTE revisions"
+    );
+}
+#[test]
+fn rgb_profiles_regression() {
+    verify();
+}

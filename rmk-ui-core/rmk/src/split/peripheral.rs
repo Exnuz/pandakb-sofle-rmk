@@ -17,8 +17,8 @@ use {
 use super::SplitMessage;
 use super::driver::{SplitReader, SplitWriter};
 use crate::event::{
-    KeyboardEvent, LayerChangeEvent, LedIndicatorEvent, PointingEvent, SleepStateEvent, SubscribableEvent,
-    publish_event,
+    KeyboardEvent, LayerChangeEvent, LedIndicatorEvent, PointingEvent, SleepStateEvent,
+    SubscribableEvent, publish_event,
 };
 #[cfg(feature = "display")]
 use crate::event::{ModifierEvent, WpmUpdateEvent};
@@ -61,7 +61,8 @@ pub async fn run_rmk_split_peripheral<
         let stack = trouble_host::new(controller, &mut resources)
             .set_random_address(Address::random(address))
             .build();
-        crate::split::ble::peripheral::initialize_nrf_ble_split_peripheral_and_run(id, &stack).await;
+        crate::split::ble::peripheral::initialize_nrf_ble_split_peripheral_and_run(id, &stack)
+            .await;
     }
 }
 
@@ -73,6 +74,20 @@ pub(crate) struct SplitPeripheral<S: SplitWriter + SplitReader> {
 }
 
 impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
+    async fn send(&mut self, message: &SplitMessage) -> Result<(), ()> {
+        for attempt in 0..3 {
+            match self.split_driver.write(message).await {
+                Ok(_) => return Ok(()),
+                Err(super::driver::SplitDriverError::Disconnected) => return Err(()),
+                Err(_) => {
+                    if attempt < 2 {
+                        embassy_time::Timer::after_millis(10u64 << attempt).await;
+                    }
+                }
+            }
+        }
+        Err(())
+    }
     pub(crate) fn new(split_driver: S) -> Self {
         Self {
             split_driver,
@@ -99,6 +114,8 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
 
         let mut key_sub = KeyboardEvent::subscriber();
         let mut remote_palette = crate::panda_colors::RemotePalette::default();
+        let mut palette_rx = super::panda_sync::PaletteRx::new();
+        let mut modern = false;
         #[cfg(feature = "_ble")]
         let mut charging_state_sub = ChargingStateEvent::subscriber();
         let mut pointing_sub = PointingEvent::subscriber();
@@ -124,6 +141,90 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                 Either::First(m) => match m {
                     // Process split messages from the central
                     Ok(split_message) => match split_message {
+                        SplitMessage::PandaHello { capabilities, .. } => {
+                            modern = capabilities & super::panda_sync::CAPABILITIES
+                                == super::panda_sync::CAPABILITIES;
+                            if self
+                                .send(&SplitMessage::PandaHello {
+                                    version: crate::panda_system::VERSION,
+                                    capabilities: super::panda_sync::CAPABILITIES,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        SplitMessage::PandaSystemSettings {
+                            clock,
+                            activity,
+                            power,
+                            timeout,
+                            menu_timeout,
+                            contrast,
+                            flags,
+                            animation,
+                        } if modern => {
+                            use crate::panda_system as system;
+                            use core::sync::atomic::Ordering::Relaxed;
+                            let local = embassy_time::Instant::now().as_millis() as u32;
+                            system::PHASE_OFFSET.store(clock.wrapping_sub(local), Relaxed);
+                            let activity = super::panda_sync::merge_activity(
+                                local,
+                                system::LAST_ACTIVITY.load(Relaxed),
+                                clock,
+                                activity,
+                            );
+                            system::LAST_ACTIVITY.store(activity, Relaxed);
+                            system::POWER.store(power.min(2), Relaxed);
+                            system::TIMEOUT.store(timeout.min(3), Relaxed);
+                            system::MENU_TIMEOUT.store(menu_timeout.min(3), Relaxed);
+                            system::CONTRAST.store(contrast, Relaxed);
+                            system::DISPLAY.store(flags & 1 != 0, Relaxed);
+                            system::TEST.store(flags & 2 != 0, Relaxed);
+                            system::ANIMATION.store(animation.min(2), Relaxed);
+                        }
+                        SplitMessage::PandaTestState {
+                            count,
+                            row,
+                            col,
+                            encoder,
+                        } if modern => {
+                            use crate::panda_system as system;
+                            use core::sync::atomic::Ordering::Relaxed;
+                            system::TEST_COUNT.store(count, Relaxed);
+                            system::TEST_ROW.store(row, Relaxed);
+                            system::TEST_COL.store(col, Relaxed);
+                            system::TEST_ENCODER.store(encoder, Relaxed);
+                        }
+                        SplitMessage::PandaPalettePart {
+                            generation,
+                            part,
+                            data,
+                        } if modern => {
+                            let received = palette_rx.receive(generation, part, data);
+                            if let Some(palette) = received.apply {
+                                use core::sync::atomic::Ordering::Relaxed;
+                                for (target, value) in
+                                    crate::panda_colors::REMOTE.iter().zip(palette)
+                                {
+                                    target.store(value, Relaxed);
+                                }
+                                crate::panda_colors::REVISION.fetch_add(1, Relaxed);
+                            }
+                            if let Some((generation, checksum)) = received.ack {
+                                if self
+                                    .send(&SplitMessage::PandaPaletteAck {
+                                        generation,
+                                        checksum,
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
                         SplitMessage::ConnectionStatus(status) => {
                             trace!("Received central connection status: {:?}", status);
                             update_status(|c| *c = status);
@@ -140,9 +241,9 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                         SplitMessage::ClearPeer => {
                             // Clear the peer address
                             FLASH_CHANNEL
-                                .send(crate::storage::FlashOperationMessage::PeerAddress(PeerAddress::new(
-                                    0, false, [0; 6],
-                                )))
+                                .send(crate::storage::FlashOperationMessage::PeerAddress(
+                                    PeerAddress::new(0, false, [0; 6]),
+                                ))
                                 .await;
                         }
                         SplitMessage::KeyboardIndicator(indicator) => {
@@ -151,17 +252,35 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                                 rmk_types::led_indicator::LedIndicator::from_bits(indicator),
                             ));
                         }
-                        SplitMessage::PandaUiSettings {mode,brightness,layer,mods,leds,wpm,hue,sat,speed} => {
-                            use core::sync::atomic::Ordering::Relaxed;
+                        SplitMessage::PandaUiSettings {
+                            mode,
+                            brightness,
+                            layer,
+                            mods,
+                            leds,
+                            wpm,
+                            hue,
+                            sat,
+                            speed,
+                        } => {
                             use crate::panda_ui as ui;
-                            ui::RGB.store(mode,Relaxed);ui::BRIGHT.store(brightness,Relaxed);
-                            ui::LAYER.store(layer,Relaxed);ui::MODS.store(mods,Relaxed);
-                            ui::LEDS.store(leds,Relaxed);ui::WPM.store(wpm,Relaxed);
-                            crate::panda_lighting::HUE.store(hue,Relaxed);crate::panda_lighting::SAT.store(sat,Relaxed);crate::panda_lighting::SPEED.store(speed,Relaxed);
+                            use core::sync::atomic::Ordering::Relaxed;
+                            ui::RGB.store(mode, Relaxed);
+                            ui::BRIGHT.store(brightness, Relaxed);
+                            ui::LAYER.store(layer, Relaxed);
+                            ui::MODS.store(mods, Relaxed);
+                            ui::LEDS.store(leds, Relaxed);
+                            ui::WPM.store(wpm, Relaxed);
+                            crate::panda_lighting::HUE.store(hue, Relaxed);
+                            crate::panda_lighting::SAT.store(sat, Relaxed);
+                            crate::panda_lighting::SPEED.store(speed, Relaxed);
                         }
-                        SplitMessage::PandaKeyColors(offset, data) => remote_palette.receive(offset, data),
+                        SplitMessage::PandaKeyColors(offset, data) if !modern => {
+                            remote_palette.receive(offset, data)
+                        }
                         SplitMessage::Layer(layer) => {
-                            crate::panda_ui::LAYER.store(layer, core::sync::atomic::Ordering::Relaxed);
+                            crate::panda_ui::LAYER
+                                .store(layer, core::sync::atomic::Ordering::Relaxed);
                             // Publish Layer event
                             publish_event(LayerChangeEvent::new(layer));
                         }
@@ -169,7 +288,8 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                         SplitMessage::Wpm(wpm) => publish_event(WpmUpdateEvent::new(wpm)),
                         #[cfg(feature = "display")]
                         SplitMessage::Modifier(bits) => {
-                            crate::panda_ui::MODS.store(bits,core::sync::atomic::Ordering::Relaxed);
+                            crate::panda_ui::MODS
+                                .store(bits, core::sync::atomic::Ordering::Relaxed);
                             publish_event(ModifierEvent {
                                 modifier: rmk_types::modifier::ModifierCombination::from_bits(bits),
                             });
@@ -192,7 +312,9 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                             if self.dfu_handler.is_none() {
                                 self.dfu_handler = crate::dfu::SplitDfuHandler::new();
                                 if self.dfu_handler.is_none() {
-                                    error!("dfu_split: FlashManager not initialized, skipping chunk");
+                                    error!(
+                                        "dfu_split: FlashManager not initialized, skipping chunk"
+                                    );
                                     continue;
                                 }
                             }
@@ -201,7 +323,10 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                             let chunk_data = &data.0[..actual_len];
                             match handler.write_chunk(offset as u32, chunk_data) {
                                 Ok(()) => {
-                                    debug!("dfu_split: wrote {} bytes at offset {}", actual_len, offset);
+                                    debug!(
+                                        "dfu_split: wrote {} bytes at offset {}",
+                                        actual_len, offset
+                                    );
                                     let ack = SplitMessage::FirmwareChunkAck {
                                         offset,
                                         crc: crate::crc32::crc32(chunk_data),
@@ -220,15 +345,23 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                                 self.split_driver.write(&crc_msg).await.ok();
                                 info!("dfu_split: CRC report sent");
 
-                                let deadline = embassy_time::Instant::now() + embassy_time::Duration::from_secs(5);
+                                let deadline = embassy_time::Instant::now()
+                                    + embassy_time::Duration::from_secs(5);
                                 let ok = loop {
-                                    match select(self.split_driver.read(), embassy_time::Timer::at(deadline)).await {
+                                    match select(
+                                        self.split_driver.read(),
+                                        embassy_time::Timer::at(deadline),
+                                    )
+                                    .await
+                                    {
                                         Either::First(Ok(SplitMessage::FirmwareCrcOk)) => {
                                             info!("dfu_split: central confirmed CRC, resetting");
                                             break true;
                                         }
                                         Either::First(Ok(SplitMessage::FirmwareCrcFail)) => {
-                                            warn!("dfu_split: central rejected CRC, stopping update");
+                                            warn!(
+                                                "dfu_split: central rejected CRC, stopping update"
+                                            );
                                             break false;
                                         }
                                         Either::First(Ok(_)) => {}
@@ -244,7 +377,10 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                                 };
 
                                 if ok {
-                                    self.split_driver.write(&SplitMessage::FirmwareUpdateConfirm).await.ok();
+                                    self.split_driver
+                                        .write(&SplitMessage::FirmwareUpdateConfirm)
+                                        .await
+                                        .ok();
                                     embassy_time::Timer::after_millis(50).await;
                                     handler.mark_updated_and_reset().ok();
                                 } else {
@@ -265,7 +401,15 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                 },
                 Either::Second(e) => {
                     debug!("Writing split message {:?} to central", e);
-                    self.split_driver.write(&e).await.ok();
+                    if matches!(e, SplitMessage::Key(_)) {
+                        crate::panda_system::LAST_ACTIVITY.store(
+                            embassy_time::Instant::now().as_millis() as u32,
+                            core::sync::atomic::Ordering::Relaxed,
+                        );
+                    }
+                    if self.send(&e).await.is_err() {
+                        break;
+                    }
                 }
             }
         }

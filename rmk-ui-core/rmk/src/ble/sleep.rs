@@ -28,6 +28,7 @@ static SLEEP_INPUT: Signal<crate::RawMutex, bool> = Signal::new();
 /// Report keyboard activity: wake the keyboard up, or restart the idle timeout
 /// when it's already awake.
 pub(crate) fn report_activity() {
+    crate::panda_system::LAST_ACTIVITY.store(embassy_time::Instant::now().as_millis()as u32,Ordering::Relaxed);
     SLEEP_INPUT.signal(false);
 }
 

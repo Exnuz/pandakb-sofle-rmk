@@ -38,7 +38,11 @@ use crate::hid::{HidWriterTrait, run_led_reader};
 use crate::split::PeripheralMatrixConfig;
 #[cfg(feature = "split")]
 use crate::split::ble::central::{run_peripheral_session, scan_and_connect_peripherals};
-use crate::state::set_ble_state;
+use crate::state::set_ble_state as state_set_ble_state;
+fn set_ble_state(state:BleState){
+    if state!=BleState::Connected{crate::panda_system::RECEIVER_VERSION.store(0,core::sync::atomic::Ordering::Relaxed);}
+    state_set_ble_state(state);
+}
 
 pub(crate) mod adv;
 pub(crate) mod battery_service;

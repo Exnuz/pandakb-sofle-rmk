@@ -15,8 +15,10 @@ def main():
         [sys.executable, 'rp2040/test_build.py'],
         [sys.executable, 'tools/test_dfu.py'],
         [sys.executable, 'tools/colors/tests/test_server.py'],
+        ['cargo', '+1.99.1', 'test', '--locked', '--manifest-path', 'firmware/tests/Cargo.toml', '--bin', 'verify'],
         ['cargo', '+1.99.1', 'run', '--locked', '--manifest-path', 'firmware/tests/Cargo.toml', '--bin', 'verify'],
         ['cargo', '+1.99.1', 'test', '--locked', '--manifest-path', 'firmware/tests/Cargo.toml', '--test', 'router'],
+        ['cargo', '+1.99.1', 'test', '--locked', '--manifest-path', 'firmware/tests/Cargo.toml', '--test', 'split'],
         ['node', '--test', *[str(p.relative_to(ROOT)) for p in sorted((ROOT / 'tools/colors/tests').glob('*.test.mjs'))]],
     ]
     for command in commands:

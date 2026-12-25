@@ -1,76 +1,370 @@
 //! PandaKB UI state and menu commands. No keymap or encoder assignments are overwritten.
-use core::sync::atomic::{AtomicBool,AtomicU8,AtomicU16,AtomicU32,Ordering::Relaxed};
-use crate::event::{KeyboardEvent,KeyboardEventPos};
+use crate::event::{KeyboardEvent, KeyboardEventPos};
 use crate::input_device::rotary_encoder::Direction;
-pub static LAYER:AtomicU8=AtomicU8::new(0);
-pub static MODS:AtomicU8=AtomicU8::new(0);
-pub static LEDS:AtomicU8=AtomicU8::new(0);
-pub static WPM:AtomicU16=AtomicU16::new(0);
-pub static RGB:AtomicU8=AtomicU8::new(3);
-pub static BRIGHT:AtomicU8=AtomicU8::new(20);
-pub static PAGE:AtomicU8=AtomicU8::new(0);
-pub static SELECTION:AtomicU8=AtomicU8::new(0);
-static MENU_BUTTONS:AtomicU8=AtomicU8::new(0);
-static ESC_RELEASE:AtomicBool=AtomicBool::new(false);
-static LAST_INPUT:AtomicU32=AtomicU32::new(0);
-fn now()->u32{embassy_time::Instant::now().as_millis() as u32}
-pub fn connection()->crate::types::connection::ConnectionStatus{crate::state::current_connection_status()}
-pub fn battery()->crate::types::battery::BatteryStatus{crate::input_device::battery::current_battery_status()}
-pub fn usb_powered()->bool{embassy_nrf::pac::POWER.usbregstatus().read().vbusdetect()}
-pub fn touch(){LAST_INPUT.store(now(),Relaxed);}
-pub fn timeout(){if PAGE.load(Relaxed)!=0&&now().wrapping_sub(LAST_INPUT.load(Relaxed))>30000 {PAGE.store(0,Relaxed);}}
-fn open(page:u8){SELECTION.store(0,Relaxed);PAGE.store(page,Relaxed);touch();}
-pub async fn command(id:u8){
- touch();match id {
-  16=>{if PAGE.load(Relaxed)==0{open(1)}else{PAGE.store(0,Relaxed)}},
-  17=>rotate(false),18=>rotate(true),19=>select().await,20=>{match PAGE.load(Relaxed){3=>open(2),2=>open(1),_=>PAGE.store(0,Relaxed)}},
-  21=>crate::panda_lighting::step(true),
-  22=>crate::panda_lighting::adjust_brightness(true),
-  23=>crate::panda_lighting::adjust_brightness(false),
-  24=>crate::panda_lighting::guide_toggle(),
-  25=>open(2),_=>{}
- }
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering::Relaxed};
+pub static LAYER: AtomicU8 = AtomicU8::new(0);
+pub static MODS: AtomicU8 = AtomicU8::new(0);
+pub static LEDS: AtomicU8 = AtomicU8::new(0);
+pub static WPM: AtomicU16 = AtomicU16::new(0);
+pub static RGB: AtomicU8 = AtomicU8::new(3);
+pub static BRIGHT: AtomicU8 = AtomicU8::new(20);
+pub static PAGE: AtomicU8 = AtomicU8::new(0);
+pub static SELECTION: AtomicU8 = AtomicU8::new(0);
+// Include the page and the highlighted choice to avoid confirming a changed
+// target if the other encoder moves or reopens the menu during a click.
+static MENU_BUTTONS: [AtomicU16; 2] = [const { AtomicU16::new(0) }; 2];
+static ESC_RELEASE: AtomicBool = AtomicBool::new(false);
+static LAST_INPUT: AtomicU32 = AtomicU32::new(0);
+fn now() -> u32 {
+    embassy_time::Instant::now().as_millis() as u32
 }
-pub fn rotate(next:bool){
- touch();let page=PAGE.load(Relaxed);
- if page==0{return}
- if page==3 {crate::panda_lighting::adjust_brightness(next);return;}
- let count=if page==1{8}else{7};let old=SELECTION.load(Relaxed);
- SELECTION.store(if next{(old+1)%count}else{(old+count-1)%count},Relaxed);
+pub fn connection() -> crate::types::connection::ConnectionStatus {
+    crate::state::current_connection_status()
 }
-async fn prefer(transport:crate::types::connection::ConnectionType){
- crate::state::set_preferred_connection(transport);
- crate::channel::FLASH_CHANNEL.send(crate::storage::FlashOperationMessage::ConnectionType(transport)).await;
+pub fn battery() -> crate::types::battery::BatteryStatus {
+    crate::input_device::battery::current_battery_status()
 }
-pub async fn select(){
- touch();let choice=SELECTION.load(Relaxed);
- match PAGE.load(Relaxed){
-  1=>match choice {
-   0..=3=>{prefer(crate::types::connection::ConnectionType::Ble).await;let profile=if choice==0{crate::ble::profile::DONGLE_PROFILE}else{choice-1};crate::channel::BLE_PROFILE_CHANNEL.send(crate::ble::profile::BleProfileAction::Switch(profile)).await;PAGE.store(0,Relaxed);},
-   4=>{prefer(crate::types::connection::ConnectionType::Usb).await;PAGE.store(0,Relaxed);},
-   5=>open(2),
-   6=>{crate::channel::BLE_PROFILE_CHANNEL.send(crate::ble::profile::BleProfileAction::ClearBond).await;PAGE.store(0,Relaxed);},
-   _=>{PAGE.store(0,Relaxed);}
-  },
-  2=>{if choice<5{crate::panda_lighting::set_mode(choice);PAGE.store(0,Relaxed);}else if choice==5{PAGE.store(3,Relaxed);}else{open(1);}},
-  3=>open(2),_=>open(1)
- }
+pub fn usb_powered() -> bool {
+    embassy_nrf::pac::POWER.usbregstatus().read().vbusdetect()
 }
-/// 0 = normal event, 1 = consumed by the already-open menu.
-pub async fn intercept(event:KeyboardEvent)->u8{
- let menu=PAGE.load(Relaxed)!=0;
- match event.pos{
-  KeyboardEventPos::RotaryEncoder(e) if menu=>{if event.pressed&&e.direction!=Direction::None{rotate(e.direction==Direction::Clockwise);}return 1;},
-  KeyboardEventPos::Key(k)=>{
-   if k.row==0&&k.col==0{
-    if menu&&event.pressed{PAGE.store(0,Relaxed);ESC_RELEASE.store(true,Relaxed);return 1;}
-    if !event.pressed&&ESC_RELEASE.swap(false,Relaxed){return 1;}
-   }
-   if (k.row==4||k.row==9)&&k.col==5{
-    let mask=if k.row==4{1}else{2};
-    if event.pressed&&menu{MENU_BUTTONS.fetch_or(mask,Relaxed);return 1;}
-    if !event.pressed&&MENU_BUTTONS.fetch_and(!mask,Relaxed)&mask!=0{if menu{select().await;}return 1;}
-   }
-  },_=>{}
- }0
+use crate::{panda_lighting as light, panda_system as sys};
+static ENCODER_CAPTURE: AtomicU8 = AtomicU8::new(0);
+static TEST_HELD: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+static TEST_SEEN: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+static ESC_AT: AtomicU32 = AtomicU32::new(0);
+pub fn touch() {
+    let tick = now();
+    LAST_INPUT.store(tick, Relaxed);
+    sys::LAST_ACTIVITY.store(tick, Relaxed);
+}
+pub fn timeout() {
+    if PAGE.load(Relaxed) == 0 {
+        return;
+    }
+    if sys::TEST.load(Relaxed) {
+        // Also allow a broken Escape switch to recover without a reset.
+        if now().wrapping_sub(LAST_INPUT.load(Relaxed)) >= 120_000
+            || (TEST_HELD[0].load(Relaxed) & 1 != 0
+                && now().wrapping_sub(ESC_AT.load(Relaxed)) >= 2000)
+        {
+            open(0);
+        }
+        return;
+    }
+    let limit = match sys::MENU_TIMEOUT.load(Relaxed) {
+        1 => 10000,
+        2 => 60000,
+        3 => return,
+        _ => 30000,
+    };
+    if now().wrapping_sub(LAST_INPUT.load(Relaxed)) >= limit {
+        open(0);
+    }
+}
+fn open(page: u8) {
+    if page == 10 {
+        for item in &TEST_SEEN {
+            item.store(0, Relaxed);
+        }
+        sys::TEST_COUNT.store(0, Relaxed);
+        for item in [&sys::TEST_ROW, &sys::TEST_COL, &sys::TEST_ENCODER] {
+            item.store(255, Relaxed);
+        }
+    }
+    for button in &MENU_BUTTONS {
+        // Keep ownership of any pending release, but invalidate its selection.
+        if button.load(Relaxed) != 0 {
+            button.store(u16::MAX, Relaxed);
+        }
+    }
+    sys::TEST.store(page == 10, Relaxed);
+    sys::SAVE_STATE.store(0, Relaxed);
+    let selected = match page {
+        4 => {
+            sys::PAIR_SLOT.store(connection().ble.profile, Relaxed);
+            0
+        }
+        8 => sys::POWER.load(Relaxed),
+        11 => light::PROFILE.load(Relaxed),
+        13 => sys::TIMEOUT.load(Relaxed),
+        14 => sys::MENU_TIMEOUT.load(Relaxed),
+        15 => sys::ANIMATION.load(Relaxed),
+        _ => 0,
+    };
+    SELECTION.store(selected, Relaxed);
+    PAGE.store(page, Relaxed);
+    touch();
+}
+fn back() {
+    open(match PAGE.load(Relaxed) {
+        2 | 4 | 5 => 1,
+        3 => 2,
+        6..=9 | 11 => 5,
+        12..=15 => 9,
+        _ => 0,
+    });
+}
+fn contrast(next: bool) {
+    let old = sys::CONTRAST.load(Relaxed);
+    sys::CONTRAST.store(
+        if next {
+            old.saturating_add(16)
+        } else {
+            old.saturating_sub(16).max(1)
+        },
+        Relaxed,
+    );
+}
+pub async fn command(id: u8) {
+    touch();
+    match id {
+        9 => light::set_mode(8),
+        10 => light::set_mode(3),
+        11 => light::set_mode(1),
+        12 => {
+            sys::DISPLAY.fetch_xor(true, Relaxed);
+        }
+        13 | 14 => contrast(id == 13),
+        15 => sys::POWER.store(if sys::POWER.load(Relaxed) == 1 { 0 } else { 1 }, Relaxed),
+        16 => open(if PAGE.load(Relaxed) == 0 { 1 } else { 0 }),
+        17 => rotate(false),
+        18 => rotate(true),
+        19 => select().await,
+        20 => back(),
+        21 => light::step(true),
+        22 | 23 => light::adjust_brightness(id == 22),
+        24 => light::guide_toggle(),
+        25 => open(2),
+        27 => open(7),
+        28 => open(5),
+        29 => open(10),
+        30 | 31 => {
+            light::profile((light::PROFILE.load(Relaxed) + if id == 30 { 1 } else { 4 }) % 5);
+        }
+        _ => {}
+    }
+}
+pub fn rotate(next: bool) {
+    touch();
+    let page = PAGE.load(Relaxed);
+    sys::SAVE_STATE.store(0, Relaxed);
+    if page == 3 {
+        light::adjust_brightness(next);
+        return;
+    }
+    if page == 12 {
+        contrast(next);
+        return;
+    }
+    let count = sys::lines(page).len() as u8;
+    if count == 0 {
+        return;
+    }
+    let old = SELECTION.load(Relaxed) % count;
+    SELECTION.store(
+        if next {
+            (old + 1) % count
+        } else {
+            (old + count - 1) % count
+        },
+        Relaxed,
+    );
+}
+async fn prefer(transport: crate::types::connection::ConnectionType) {
+    crate::state::set_preferred_connection(transport);
+    crate::channel::FLASH_CHANNEL
+        .send(crate::storage::FlashOperationMessage::ConnectionType(
+            transport,
+        ))
+        .await;
+}
+pub async fn select() {
+    use crate::{
+        ble::profile::BleProfileAction, channel::BLE_PROFILE_CHANNEL,
+        types::connection::ConnectionType,
+    };
+    touch();
+    let choice = SELECTION.load(Relaxed);
+    match PAGE.load(Relaxed) {
+        0 => open(1),
+        1 => match choice {
+            0..=3 => {
+                prefer(ConnectionType::Ble).await;
+                let profile = if choice == 0 {
+                    crate::ble::profile::DONGLE_PROFILE
+                } else {
+                    choice - 1
+                };
+                BLE_PROFILE_CHANNEL
+                    .send(BleProfileAction::Switch(profile))
+                    .await;
+                open(0);
+            }
+            4 => {
+                prefer(ConnectionType::Usb).await;
+                open(0);
+            }
+            5 => open(2),
+            6 => open(4),
+            7 => open(5),
+            _ => open(0),
+        },
+        2 => match choice {
+            0..=4 | 6..=9 => {
+                light::set_mode(if choice < 5 { choice } else { choice - 1 });
+                open(0);
+            }
+            5 => open(3),
+            10 => open(11),
+            _ => back(),
+        },
+        4 => {
+            let slot = sys::PAIR_SLOT.load(Relaxed);
+            if choice == 1
+                && slot <= crate::ble::profile::DONGLE_PROFILE
+                && connection().ble.profile == slot
+            {
+                BLE_PROFILE_CHANNEL
+                    .send(BleProfileAction::ClearSlot(slot))
+                    .await;
+                open(0);
+            } else {
+                back();
+            }
+        }
+        5 => match choice {
+            0..=5 => open(choice + 6),
+            6 => {
+                let ok = crate::panda_persist::save().await;
+                sys::SAVE_STATE.store(if ok { 1 } else { 2 }, Relaxed);
+                touch();
+            }
+            _ => back(),
+        },
+        8 => {
+            if choice < 3 {
+                sys::POWER.store(choice, Relaxed);
+            }
+            back();
+        }
+        9 => match choice {
+            0 => {
+                sys::DISPLAY.fetch_xor(true, Relaxed);
+            }
+            1..=4 => open(choice + 11),
+            _ => back(),
+        },
+        11 => {
+            if choice < 5 {
+                light::profile(choice);
+                open(0);
+            } else {
+                back();
+            }
+        }
+        13 => {
+            if choice < 4 {
+                sys::TIMEOUT.store(choice, Relaxed);
+            }
+            back();
+        }
+        14 => {
+            if choice < 4 {
+                sys::MENU_TIMEOUT.store(choice, Relaxed);
+            }
+            back();
+        }
+        15 => {
+            if choice < 3 {
+                sys::ANIMATION.store(choice, Relaxed);
+            }
+            back();
+        }
+        _ => back(),
+    }
+}
+/// Keep releases on the same path as their presses, even across a timeout.
+/// A key already held before test mode must still release on the host.
+pub async fn intercept(event: KeyboardEvent) -> u8 {
+    let menu = PAGE.load(Relaxed) != 0;
+    let testing = sys::TEST.load(Relaxed);
+    if menu {
+        touch();
+    }
+    if event.pressed {
+        sys::SAVE_STATE.store(0, Relaxed);
+    }
+    match event.pos {
+        KeyboardEventPos::RotaryEncoder(e) if e.id < 2 && e.direction != Direction::None => {
+            let index = 2 * e.id + u8::from(e.direction == Direction::Clockwise);
+            let bit = 1 << index;
+            if !event.pressed {
+                return u8::from(ENCODER_CAPTURE.fetch_and(!bit, Relaxed) & bit != 0);
+            }
+            if menu {
+                ENCODER_CAPTURE.fetch_or(bit, Relaxed);
+                if testing {
+                    sys::TEST_ENCODER.store(index, Relaxed);
+                } else {
+                    rotate(index & 1 != 0);
+                }
+                return 1;
+            }
+        }
+        KeyboardEventPos::Key(k) if k.row < 10 && k.col < 6 => {
+            let position = k.row * 6 + k.col;
+            let bank = (position / 32) as usize;
+            let bit = 1u32 << (position % 32);
+            if !event.pressed && TEST_HELD[bank].fetch_and(!bit, Relaxed) & bit != 0 {
+                return 1;
+            }
+            if testing && event.pressed {
+                if position == 0 {
+                    ESC_AT.store(now(), Relaxed);
+                }
+                TEST_HELD[bank].fetch_or(bit, Relaxed);
+                if TEST_SEEN[bank].fetch_or(bit, Relaxed) & bit == 0 {
+                    sys::TEST_COUNT.fetch_add(1, Relaxed);
+                }
+                sys::TEST_ROW.store(k.row, Relaxed);
+                sys::TEST_COL.store(k.col, Relaxed);
+                sys::TEST_ENCODER.store(255, Relaxed);
+                return 1;
+            }
+            if position == 0 {
+                if menu && event.pressed {
+                    open(0);
+                    ESC_RELEASE.store(true, Relaxed);
+                    return 1;
+                }
+                if !event.pressed && ESC_RELEASE.swap(false, Relaxed) {
+                    return 1;
+                }
+            }
+            if (k.row == 4 || k.row == 9) && k.col == 5 {
+                let button = &MENU_BUTTONS[usize::from(k.row == 9)];
+                let target = u16::from_be_bytes([PAGE.load(Relaxed), SELECTION.load(Relaxed)]);
+                if event.pressed && menu {
+                    button.store(target, Relaxed);
+                    return 1;
+                }
+                if !event.pressed {
+                    let captured = button.swap(0, Relaxed);
+                    if captured == 0 {
+                        return 0;
+                    }
+                    if captured == target
+                        && menu
+                        && !testing
+                        && (k.row == 4 || crate::DIAGNOSTIC_SPLIT.load(Relaxed))
+                    {
+                        select().await;
+                    }
+                    return 1;
+                }
+            }
+        }
+        _ => {}
+    }
+    0
 }

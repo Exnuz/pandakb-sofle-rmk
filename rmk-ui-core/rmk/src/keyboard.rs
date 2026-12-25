@@ -388,9 +388,11 @@ impl<'a> Keyboard<'a> {
     pub async fn process_inner(&mut self, event: KeyboardEvent) {
         #[cfg(feature = "host_lock")]
         self.keymap.update_matrix_state(&event);
-        match crate::panda_ui::intercept(event).await {
-            1 => return,
-            _ => {}
+        if crate::panda_ui::intercept(event).await == 1 {
+            // Menu and self-test input must wake the radio as well as the OLED.
+            #[cfg(feature = "_ble")]
+            report_activity();
+            return;
         }
         self.process_regular(event).await;
     }
@@ -1722,7 +1724,13 @@ impl<'a> Keyboard<'a> {
     }
 
     async fn process_user(&mut self, id: u8, event: KeyboardEvent) {
-        if id>=16 && id<=25 { if !event.pressed {crate::panda_ui::command(id).await;} return; }
+        // Preserve the unused legacy EC11 hold command at ID 26.
+        if (9..=31).contains(&id) && id != 26 {
+            if !event.pressed {
+                crate::panda_ui::command(id).await;
+            }
+            return;
+        }
         debug!("Processing user key id: {:?}, event: {:?}", id, event);
 
         #[cfg(feature = "_ble")]
@@ -2003,6 +2011,9 @@ impl<'a> Keyboard<'a> {
             .or_else(|| self.held_keycodes.iter().position(|&k| k == HidKeyCode::No));
 
         if let Some(slot) = slot {
+            if matches!(event.pos, crate::event::KeyboardEventPos::Key(_)) {
+                crate::panda_wpm::record(key as u8, self.held_modifiers.into_bits());
+            }
             self.held_keycodes[slot] = key;
             self.registered_keys[slot] = Some(event);
             #[cfg(all(feature="panda_usb",feature="_nrf_ble",feature="storage"))]

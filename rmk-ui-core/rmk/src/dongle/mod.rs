@@ -27,7 +27,9 @@ use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer, with_deadline, with_timeout};
 #[cfg(not(feature = "vial"))]
-use rmk_types::protocol::rynk::{RYNK_BLE_CHUNK_SIZE, RYNK_INPUT_CHAR_UUID, RYNK_OUTPUT_CHAR_UUID, RYNK_SERVICE_UUID};
+use rmk_types::protocol::rynk::{
+    RYNK_BLE_CHUNK_SIZE, RYNK_INPUT_CHAR_UUID, RYNK_OUTPUT_CHAR_UUID, RYNK_SERVICE_UUID,
+};
 pub use router::DongleRouter;
 #[cfg(feature = "vial")]
 use router::VialReport;
@@ -57,7 +59,8 @@ const DONGLE_L2CAP_CHANNELS_MAX: usize = 0;
 /// The trailing `1, 2` are `ADV_SETS` (its default) and `BONDS`: the old bond
 /// is pruned only after a new pairing succeeds, so replacing the keyboard
 /// briefly holds two — one slot would lose the new bond on reboot.
-type DongleBleResources = HostResources<DefaultPacketPool, DONGLE_CONNECTIONS_MAX, DONGLE_L2CAP_CHANNELS_MAX, 1, 2>;
+type DongleBleResources =
+    HostResources<DefaultPacketPool, DONGLE_CONNECTIONS_MAX, DONGLE_L2CAP_CHANNELS_MAX, 1, 2>;
 
 /// What the 4 covers:
 /// - the keyboard report service
@@ -110,7 +113,10 @@ impl EventHandler for ScanHandler {
         while let Some(Ok(report)) = it.next() {
             let bonded = self.bonded_addr.lock(|addr| addr.get()) == Some(report.addr);
             if Adv::decode(report.data) == Some(Adv::DongleSeeking) {
-                debug!("[dongle] seeking keyboard {:?} rssi {}", report.addr, report.rssi);
+                debug!(
+                    "[dongle] seeking keyboard {:?} rssi {}",
+                    report.addr, report.rssi
+                );
                 self.seeking_keyboard
                     .signal(((report.addr_kind, report.addr), report.rssi));
                 // Seeking again means it cleared its bond; the reconnect will re-pair.
@@ -198,8 +204,13 @@ where
         self.profiles.load_bonded_devices().await;
         self.profiles.update_stack_bonds();
 
-        let bonded = self.profiles.active_bond_info().map(|b| b.info.identity.addr);
-        self.scan.bonded_addr.lock(|a| a.set(bonded.map(|addr| addr.addr)));
+        let bonded = self
+            .profiles
+            .active_bond_info()
+            .map(|b| b.info.identity.addr);
+        self.scan
+            .bonded_addr
+            .lock(|a| a.set(bonded.map(|addr| addr.addr)));
         // The only chance to pair while a bond exists: one window at boot, so a
         // keyboard the user already set seeking can replace the bonded one.
         if bonded.is_some()
@@ -209,10 +220,17 @@ where
             self.run_connection(conn, Peer::New).await;
         }
 
+        let mut retry_attempt = 0u8;
         loop {
-            let bonded = self.profiles.active_bond_info().map(|b| b.info.identity.addr);
-            self.scan.bonded_addr.lock(|a| a.set(bonded.map(|addr| addr.addr)));
+            let bonded = self
+                .profiles
+                .active_bond_info()
+                .map(|b| b.info.identity.addr);
+            self.scan
+                .bonded_addr
+                .lock(|a| a.set(bonded.map(|addr| addr.addr)));
 
+            let mut connected = false;
             if let Some(addr) = bonded {
                 // Connect only once the keyboard asks for the dongle; its bare address
                 // would match its host advertising too. The accept list drops other traffic.
@@ -221,14 +239,30 @@ where
                 self.scan.bonded_asked.wait().await;
                 session.stop().await;
                 if let Some(conn) = self.connect(addr).await {
+                    connected = true;
                     self.run_connection(conn, Peer::Bonded).await;
                 }
             } else if let Some((kind, addr)) = self.run_pairing_window().await
                 && let Some(conn) = self.connect(Address { kind, addr }).await
             {
+                connected = true;
                 self.run_connection(conn, Peer::New).await;
             }
-            Timer::after_millis(500).await;
+            if connected {
+                retry_attempt = 0;
+            } else {
+                retry_attempt = retry_attempt.saturating_add(1);
+            }
+            #[cfg(feature = "split")]
+            let delay = crate::split::panda_sync::retry_delay_ms(
+                crate::panda_system::POWER.load(core::sync::atomic::Ordering::Relaxed),
+                crate::state::current_sleep_state(),
+                retry_attempt,
+            )
+            .max(500) as u64;
+            #[cfg(not(feature = "split"))]
+            let delay = 500;
+            Timer::after_millis(delay).await;
         }
     }
 
@@ -266,7 +300,10 @@ where
     /// window with `None`, while a seeker seen before it was set seeking by the
     /// user before the (re)plug — that beats the automatic reconnect.
     async fn run_pairing_window(&self) -> Option<(AddrKind, BdAddr)> {
-        info!("[dongle] pairing window open for {}s", DONGLE_PAIRING_WINDOW_SECS);
+        info!(
+            "[dongle] pairing window open for {}s",
+            DONGLE_PAIRING_WINDOW_SECS
+        );
         self.scan.seeking_keyboard.reset();
         self.scan.bonded_seen.reset();
         let deadline = Instant::now() + Duration::from_secs(DONGLE_PAIRING_WINDOW_SECS as u64);
@@ -275,7 +312,9 @@ where
             let (mut best_addr, mut best_rssi) = self.scan.seeking_keyboard.wait().await;
             // Don't wait out the whole window: collect for 2s after the first one.
             let gather = Instant::now() + Duration::from_secs(2);
-            while let Ok((addr, rssi)) = with_deadline(gather, self.scan.seeking_keyboard.wait()).await {
+            while let Ok((addr, rssi)) =
+                with_deadline(gather, self.scan.seeking_keyboard.wait()).await
+            {
                 if rssi > best_rssi {
                     (best_addr, best_rssi) = (addr, rssi);
                 }
@@ -283,11 +322,14 @@ where
             (best_addr, best_rssi)
         };
 
-        let Ok(session) = with_deadline(deadline, start_scan(self.stack, DONGLE_SCAN_WINDOW, &[])).await else {
+        let Ok(session) =
+            with_deadline(deadline, start_scan(self.stack, DONGLE_SCAN_WINDOW, &[])).await
+        else {
             info!("[dongle] pairing window closed, the scanner never started");
             return None;
         };
-        let found = match with_deadline(deadline, select(pick, self.scan.bonded_seen.wait())).await {
+        let found = match with_deadline(deadline, select(pick, self.scan.bonded_seen.wait())).await
+        {
             Ok(Either::First((addr, rssi))) => {
                 info!("[dongle] pairing candidate {:?} (rssi {})", addr.1, rssi);
                 Some(addr)
@@ -352,7 +394,11 @@ where
 
     /// Pair (a new keyboard) or encrypt (the bonded one), then wait for the link
     /// to report it is secure.
-    async fn secure_connection(&mut self, conn: &Connection<'_, DefaultPacketPool>, peer: Peer) -> bool {
+    async fn secure_connection(
+        &mut self,
+        conn: &Connection<'_, DefaultPacketPool>,
+        peer: Peer,
+    ) -> bool {
         // Both sides must be bondable, or neither side gets the bond data and the
         // keyboard would re-pair on every reconnect. Must come before `request_security`.
         if let Err(e) = conn.set_bondable(true) {
@@ -367,7 +413,9 @@ where
             match with_timeout(Duration::from_secs(30), conn.next()).await {
                 // Save the new bond — also when the bonded keyboard cleared its side
                 // and re-paired, otherwise we keep an old key nothing accepts anymore.
-                Ok(ConnectionEvent::PairingComplete { bond: Some(bond), .. }) => {
+                Ok(ConnectionEvent::PairingComplete {
+                    bond: Some(bond), ..
+                }) => {
                     self.profiles
                         .add_profile_info(ProfileInfo {
                             slot_num: BOND_SLOT,
@@ -378,7 +426,9 @@ where
                         .await;
                     return true;
                 }
-                Ok(ConnectionEvent::Encrypted { .. } | ConnectionEvent::PairingComplete { .. }) => return true,
+                Ok(ConnectionEvent::Encrypted { .. } | ConnectionEvent::PairingComplete { .. }) => {
+                    return true;
+                }
                 Ok(ConnectionEvent::PairingFailed(e)) => {
                     warn!("[dongle] pairing failed: {:?}", e);
                     if peer == Peer::Bonded {
@@ -398,7 +448,9 @@ where
                 }
                 Err(_) => return false,
                 // Securing is the only event reader until it returns, so answer these here.
-                Ok(ConnectionEvent::RequestConnectionParams(req)) => self.accept_conn_params(req).await,
+                Ok(ConnectionEvent::RequestConnectionParams(req)) => {
+                    self.accept_conn_params(req).await
+                }
                 Ok(_) => {}
             }
         }
@@ -446,6 +498,8 @@ where
             .min((conn.att_mtu() as usize).saturating_sub(3))
             .max(1);
 
+        #[cfg(feature = "vial")]
+        let receiver_ack = core::sync::atomic::AtomicBool::new(false);
         let keyboard_to_host = async {
             loop {
                 let notification = listener.next().await;
@@ -454,9 +508,12 @@ where
                 if handle == chars.config_input.handle {
                     // A full pipe usually means the host is a moment behind, so wait 20ms at most.
                     #[cfg(not(feature = "vial"))]
-                    if with_timeout(Duration::from_millis(20), self.router.to_host.write_all(data))
-                        .await
-                        .is_err()
+                    if with_timeout(
+                        Duration::from_millis(20),
+                        self.router.to_host.write_all(data),
+                    )
+                    .await
+                    .is_err()
                     {
                         // Send a frame delimiter so the host drops the cut-off frame and resyncs.
                         let _ = self.router.to_host.try_write(&[0]);
@@ -466,6 +523,10 @@ where
                     #[cfg(feature = "vial")]
                     match VialReport::try_from(data) {
                         Ok(report) => {
+                            if crate::panda_maintenance::receiver_announcement_reply(&report) {
+                                receiver_ack.store(true, core::sync::atomic::Ordering::Relaxed);
+                                continue;
+                            }
                             self.router.accept_reply(report);
                         }
                         Err(_) => warn!("[dongle] non-report-size vial notify dropped"),
@@ -484,11 +545,28 @@ where
 
         let led_to_keyboard = async {
             let mut led_events = LedIndicatorEvent::subscriber();
+            // USB remains enumerated across a BLE reconnect. Replay its current
+            // Caps/Num state even if the host emits no new LED output report.
+            let mut bits = crate::panda_ui::LEDS.load(core::sync::atomic::Ordering::Relaxed);
             loop {
-                let event = led_events.next_event().await;
-                let _ = client
-                    .write_characteristic_without_response(&chars.keyboard_output, &[event.0.into_bits()])
-                    .await;
+                let mut sent = false;
+                for attempt in 0..3 {
+                    if client
+                        .write_characteristic_without_response(&chars.keyboard_output, &[bits])
+                        .await
+                        .is_ok()
+                    {
+                        sent = true;
+                        break;
+                    }
+                    if attempt < 2 {
+                        Timer::after_millis(10u64 << attempt).await;
+                    }
+                }
+                if !sent {
+                    return;
+                }
+                bits = led_events.next_event().await.0.into_bits();
             }
         };
 
@@ -497,26 +575,63 @@ where
         #[cfg(not(feature = "vial"))]
         let mut request = [0u8; RYNK_BLE_CHUNK_SIZE];
         let request_to_keyboard = async {
+            #[cfg(feature = "vial")]
+            let mut hello_attempts = 0;
             loop {
                 #[cfg(not(feature = "vial"))]
                 {
-                    let n = self.router.to_keyboard.read(&mut request[..chunk_size]).await;
+                    let n = self
+                        .router
+                        .to_keyboard
+                        .read(&mut request[..chunk_size])
+                        .await;
                     let _ = client
                         .write_characteristic_without_response(&chars.config_output, &request[..n])
                         .await;
                 }
                 #[cfg(feature = "vial")]
                 {
-                    let report = self.router.to_keyboard.receive().await;
-                    let _ = client
+                    let (report, internal) = if !receiver_ack
+                        .load(core::sync::atomic::Ordering::Relaxed)
+                        && hello_attempts < 3
+                    {
+                        match select(
+                            self.router.to_keyboard.receive(),
+                            Timer::after_millis(if hello_attempts == 0 { 0 } else { 500 }),
+                        )
+                        .await
+                        {
+                            Either::First(report) => (report, false),
+                            Either::Second(_) => {
+                                hello_attempts += 1;
+                                (crate::panda_maintenance::receiver_announcement(), true)
+                            }
+                        }
+                    } else {
+                        (self.router.to_keyboard.receive().await, false)
+                    };
+                    if client
                         .write_characteristic_without_response(&chars.config_output, &report)
-                        .await;
+                        .await
+                        .is_err()
+                        && !internal
+                    {
+                        self.router.transport_failed();
+                        return;
+                    }
                 }
             }
         };
 
         // Three independent loops, not one combined one: an LED update must not
         // wait behind a config write, or the other way around.
+        #[cfg(feature = "vial")]
+        select(
+            select3(keyboard_to_host, led_to_keyboard, request_to_keyboard),
+            self.router.wait_session_failure(),
+        )
+        .await;
+        #[cfg(not(feature = "vial"))]
         select3(keyboard_to_host, led_to_keyboard, request_to_keyboard).await;
     }
 }
@@ -595,7 +710,9 @@ impl KeyboardCharacteristics {
         };
 
         let mut event = None;
-        if let Ok(services) = client.services_by_uuid(&DONGLE_EVENT_SERVICE_UUID.into()).await
+        if let Ok(services) = client
+            .services_by_uuid(&DONGLE_EVENT_SERVICE_UUID.into())
+            .await
             && let Some(service) = services.into_iter().next()
         {
             event = client
@@ -658,7 +775,9 @@ impl KeyboardCharacteristics {
                 usage_id: u16::from_le_bytes([data[0], data[1]]),
             }))
         } else if handle == self.system.handle && !data.is_empty() {
-            Some(Report::SystemControlReport(SystemControlReport { usage_id: data[0] }))
+            Some(Report::SystemControlReport(SystemControlReport {
+                usage_id: data[0],
+            }))
         } else {
             None
         }
@@ -717,7 +836,9 @@ mod tests {
 
     fn bonded_handler() -> ScanHandler {
         let handler = ScanHandler::new();
-        handler.bonded_addr.lock(|a| a.set(Some(BdAddr::new(BONDED))));
+        handler
+            .bonded_addr
+            .lock(|a| a.set(Some(BdAddr::new(BONDED))));
         handler
     }
 

@@ -146,6 +146,8 @@ class ProvenanceTests(unittest.TestCase):
                 release_environment({name: 'override'})
         env = release_environment({'PATH': 'path', 'CARGO_TARGET_DIR': 'build', 'DEFMT_LOG': 'trace'})
         self.assertEqual(env['DEFMT_LOG'], 'info')
+        self.assertEqual(env['RUSTC_WRAPPER'], '')
+        self.assertEqual(env['RUSTC_WORKSPACE_WRAPPER'], '')
         self.assertEqual(env['CARGO_TARGET_DIR'], 'build')
 
     def test_stable_alias_is_only_accepted_for_reviewed_full_identity(self):

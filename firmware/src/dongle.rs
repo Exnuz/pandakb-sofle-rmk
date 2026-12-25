@@ -81,7 +81,7 @@ fn ble_addr() -> [u8; 6] {
 async fn main(spawner: Spawner) {
     info!("RMK dongle on nRF52840");
 
-    let mut nrf_config = NrfConfig::default();
+    let nrf_config = NrfConfig::default();
 
 
 

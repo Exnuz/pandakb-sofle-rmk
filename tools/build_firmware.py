@@ -20,8 +20,8 @@ ROOT = Path(__file__).resolve().parents[1]
 APP_START = 0x1000
 APP_END = 0xE0000
 UF2_FAMILY = 0xADA52840
-RELEASE = "UI_RC8_5_LOCAL"
-DISPLAY_VERSION = b"RC8.5L"
+RELEASE = "UI_RC8_8_LOCAL"
+DISPLAY_VERSION = b"RC8.8L"
 RUST_VERSION = "1.99.1"
 RUST_COMMIT = "58cf8f9c35b355199727627d07ae34a4e2846d67"
 TARGET = "thumbv7em-none-eabihf"
@@ -235,6 +235,8 @@ def release_environment(environ):
     for key, value in env.items():
         if value and (key in overrides or key.startswith(('CARGO_PROFILE_', 'CARGO_BUILD_', 'CARGO_TARGET_')) and key != 'CARGO_TARGET_DIR'):
             raise RuntimeError(f'Remove inherited {key}; release inputs must come from the captured project configuration.')
+    # Empty overrides also disable wrappers configured in CARGO_HOME/config.toml.
+    env['RUSTC_WRAPPER'] = env['RUSTC_WORKSPACE_WRAPPER'] = ''
     env['DEFMT_LOG'] = 'info'
     return env
 

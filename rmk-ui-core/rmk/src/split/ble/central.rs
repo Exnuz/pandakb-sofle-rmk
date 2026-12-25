@@ -16,12 +16,17 @@ use crate::ble::sleep::report_activity;
 use crate::ble::{update_ble_phy, update_conn_params, wait_for_stack_started};
 use crate::channel::FLASH_CHANNEL;
 use crate::event::{EventSubscriber, SleepStateEvent, SubscribableEvent};
-#[cfg(feature = "host_lock")]
-use crate::{event::{KeyboardEvent, publish_event_async}, matrix::MatrixState};
 use crate::split::ble::PeerAddress;
-use crate::split::driver::{PeripheralManager, SplitDriverError, SplitReader, SplitWriter, set_peripheral_connected};
+use crate::split::driver::{
+    PeripheralManager, SplitDriverError, SplitReader, SplitWriter, set_peripheral_connected,
+};
 use crate::split::{PeripheralMatrixConfig, SPLIT_MESSAGE_MAX_SIZE, SplitMessage};
 use crate::storage::FlashOperationMessage;
+#[cfg(feature = "host_lock")]
+use crate::{
+    event::{KeyboardEvent, publish_event_async},
+    matrix::MatrixState,
+};
 
 static PERIPHERAL_FOUND: Signal<crate::RawMutex, (u8, BdAddr)> = Signal::new();
 
@@ -43,13 +48,18 @@ const MESSAGE_TO_PERIPHERAL_UUID: u128 = 0x4b3514fb_cae4_4d38_a097_3a2a3d1c3b9c;
 
 /// Scan for peripheral addresses, connect them, and hand each connection to
 /// that slot's session; sessions report back on `ended`.
-pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + ControllerCmdSync<LeSetScanParams>>(
+pub(crate) async fn scan_and_connect_peripherals<
+    'a,
+    C: Controller + ControllerCmdSync<LeSetScanParams>,
+>(
     stack: &'a Stack<'_, C, DefaultPacketPool>,
-    conns: &[Channel<NoopRawMutex, Connection<'a, DefaultPacketPool>, 1>; crate::SPLIT_PERIPHERALS_NUM],
+    conns: &[Channel<NoopRawMutex, Connection<'a, DefaultPacketPool>, 1>;
+         crate::SPLIT_PERIPHERALS_NUM],
     ended: &Channel<NoopRawMutex, usize, { crate::SPLIT_PERIPHERALS_NUM }>,
 ) {
     // Load each peripheral's stored address first.
-    let mut peripheral_slots: [SlotState; crate::SPLIT_PERIPHERALS_NUM] = core::array::from_fn(|_| SlotState::NoAddr);
+    let mut peripheral_slots: [SlotState; crate::SPLIT_PERIPHERALS_NUM] =
+        core::array::from_fn(|_| SlotState::NoAddr);
     for (id, slot) in peripheral_slots.iter_mut().enumerate() {
         if let Some(peer) = crate::storage::read_peer_address(id as u8)
             .await
@@ -60,6 +70,7 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + ControllerC
     }
 
     let mut central = stack.central();
+    let mut retry_attempt = 0u8;
     wait_for_stack_started().await;
     loop {
         // Mark ended sessions `Disconnected`.
@@ -72,7 +83,8 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + ControllerC
         // Put every pending address in one accept list: the controller connects
         // to whichever peripheral answers first, so an absent one doesn't block
         // a present one for the whole timeout window.
-        let mut pending: heapless::Vec<(usize, [u8; 6]), { crate::SPLIT_PERIPHERALS_NUM }> = heapless::Vec::new();
+        let mut pending: heapless::Vec<(usize, [u8; 6]), { crate::SPLIT_PERIPHERALS_NUM }> =
+            heapless::Vec::new();
         for (id, slot) in peripheral_slots.iter().enumerate() {
             if let SlotState::Disconnected(addr) = slot {
                 let _ = pending.push((id, *addr));
@@ -80,8 +92,10 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + ControllerC
         }
         if !pending.is_empty() {
             // If there're `Disconnected` peripherals, connect to them first.
-            let targets: heapless::Vec<Address, { crate::SPLIT_PERIPHERALS_NUM }> =
-                pending.iter().map(|(_, addr)| Address::random(*addr)).collect();
+            let targets: heapless::Vec<Address, { crate::SPLIT_PERIPHERALS_NUM }> = pending
+                .iter()
+                .map(|(_, addr)| Address::random(*addr))
+                .collect();
             let config = ConnectConfig {
                 connect_params: default_split_conn_params(),
                 scan_config: ScanConfig {
@@ -90,44 +104,57 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + ControllerC
                 },
             };
             info!("Start connecting, {} peripheral(s) pending", pending.len());
-            let connected = match with_timeout(Duration::from_secs(15), central.connect(&config)).await {
-                Ok(Ok(conn)) => {
-                    let peer = conn.peer_address();
-                    if let Some(&(id, addr)) = pending.iter().find(|(_, addr)| Address::random(*addr) == peer) {
-                        info!("Connected to peripheral {}", id);
-                        peripheral_slots[id] = SlotState::Connected(addr);
-                        conns[id].send(conn).await;
-                    } else {
-                        warn!("Connected peer {:?} matches no pending slot", peer.addr);
-                    }
-                    true
-                }
-                Ok(Err(e)) => {
-                    #[cfg(feature = "defmt")]
-                    let e = defmt::Debug2Format(&e);
-                    error!("Connect error: {:?}", e);
-                    Timer::after_millis(500).await;
-                    false
-                }
-                Err(_) => {
-                    // None answered.
-                    if crate::state::current_sleep_state() {
-                        warn!("Connect timeout while asleep, keeping {} address(es)", pending.len());
-                    } else {
-                        warn!("Connect timeout, clearing {} address(es)", pending.len());
-                        for &(id, _) in &pending {
-                            peripheral_slots[id] = SlotState::NoAddr;
+            let connected =
+                match with_timeout(Duration::from_secs(15), central.connect(&config)).await {
+                    Ok(Ok(conn)) => {
+                        let peer = conn.peer_address();
+                        if let Some(&(id, addr)) = pending
+                            .iter()
+                            .find(|(_, addr)| Address::random(*addr) == peer)
+                        {
+                            info!("Connected to peripheral {}", id);
+                            peripheral_slots[id] = SlotState::Connected(addr);
+                            conns[id].send(conn).await;
+                        } else {
+                            warn!("Connected peer {:?} matches no pending slot", peer.addr);
                         }
+                        true
                     }
-                    false
-                }
-            };
+                    Ok(Err(e)) => {
+                        #[cfg(feature = "defmt")]
+                        let e = defmt::Debug2Format(&e);
+                        error!("Connect error: {:?}", e);
+                        false
+                    }
+                    Err(_) => {
+                        // None answered.
+                        if crate::state::current_sleep_state() {
+                            warn!(
+                                "Connect timeout while asleep, keeping {} address(es)",
+                                pending.len()
+                            );
+                        } else {
+                            warn!("Connect timeout, clearing {} address(es)", pending.len());
+                            for &(id, _) in &pending {
+                                peripheral_slots[id] = SlotState::NoAddr;
+                            }
+                        }
+                        false
+                    }
+                };
             // If connecting to the peripheral failed, and the central is sleeping,
             // don't keep connecting, just wait.
             if !connected {
                 wait_until_wakeup(ended).await;
+                reconnect_pause(ended, retry_attempt).await;
+                retry_attempt = retry_attempt.saturating_add(1);
+            } else {
+                retry_attempt = 0;
             }
-        } else if peripheral_slots.iter().all(|s| matches!(s, SlotState::Connected(_))) {
+        } else if peripheral_slots
+            .iter()
+            .all(|s| matches!(s, SlotState::Connected(_)))
+        {
             // All peripherals are connected: wait until a session ends.
             ended.ready_to_receive().await;
         } else if crate::state::current_sleep_state() {
@@ -147,6 +174,7 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + ControllerC
             // initiator until then.
             session.stop().await;
             info!("Stop scanning");
+            let failed = event.is_err();
             if let Ok(Either::First((id, addr))) = event {
                 // The id comes off the air — bounds-check it. Keep the first
                 // address seen for a slot; an occupied slot is cleared only
@@ -157,12 +185,50 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + ControllerC
                         info!("Scanned new peripheral {:?}", addr);
                         *slot = SlotState::Disconnected(addr);
                         FLASH_CHANNEL
-                            .send(FlashOperationMessage::PeerAddress(PeerAddress::new(id, true, addr)))
+                            .send(FlashOperationMessage::PeerAddress(PeerAddress::new(
+                                id, true, addr,
+                            )))
                             .await;
                     }
                     _ => {}
                 }
             }
+            if failed {
+                reconnect_pause(ended, retry_attempt).await;
+                retry_attempt = retry_attempt.saturating_add(1);
+            } else {
+                retry_attempt = 0;
+            }
+        }
+    }
+}
+
+/// Back off disconnected retries, but a fresh key/encoder activity interrupts
+/// the delay. Connected HID parameters are deliberately unchanged.
+async fn reconnect_pause(
+    ended: &Channel<NoopRawMutex, usize, { crate::SPLIT_PERIPHERALS_NUM }>,
+    attempt: u8,
+) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let started = embassy_time::Instant::now().as_millis() as u32;
+    let activity = crate::panda_system::LAST_ACTIVITY.load(Relaxed);
+    if started.wrapping_sub(activity) < 500 {
+        return;
+    }
+    let delay = crate::split::panda_sync::retry_delay_ms(
+        crate::panda_system::POWER.load(Relaxed),
+        crate::state::current_sleep_state(),
+        attempt,
+    );
+    loop {
+        if crate::panda_system::LAST_ACTIVITY.load(Relaxed) != activity
+            || (embassy_time::Instant::now().as_millis() as u32).wrapping_sub(started) >= delay
+        {
+            return;
+        }
+        if let Either::Second(_) = select(Timer::after_millis(100), ended.ready_to_receive()).await
+        {
+            return;
         }
     }
 }
@@ -188,7 +254,10 @@ impl EventHandler for ScanHandler {
             let Some(Adv::SplitPeripheral { id }) = Adv::decode(report.data) else {
                 continue;
             };
-            info!("Found split peripheral: id={:?}, addr={:?}", id, report.addr);
+            info!(
+                "Found split peripheral: id={:?}, addr={:?}",
+                id, report.addr
+            );
             PERIPHERAL_FOUND.signal((id, report.addr));
             break;
         }
@@ -220,13 +289,19 @@ pub(crate) async fn run_peripheral_session<
     loop {
         let conn = conns.receive().await;
         #[cfg(feature = "host_lock")]
-        let mut pressed = MatrixState::new(matrix_config.rows as usize, matrix_config.cols as usize);
+        let mut pressed =
+            MatrixState::new(matrix_config.rows as usize, matrix_config.cols as usize);
         set_peripheral_connected(id, true);
         if let Err(e) = run_central_manager_task(
-            id, stack, &conn, matrix_config,
+            id,
+            stack,
+            &conn,
+            matrix_config,
             #[cfg(feature = "host_lock")]
             &mut pressed,
-        ).await {
+        )
+        .await
+        {
             #[cfg(feature = "defmt")]
             let e = defmt::Debug2Format(&e);
             error!("BLE central error: {:?}", e);
@@ -237,11 +312,15 @@ pub(crate) async fn run_peripheral_session<
             for col in 0..matrix_config.cols {
                 if pressed.read(row, col) {
                     publish_event_async(KeyboardEvent::key(
-                        row + matrix_config.row_offset, col + matrix_config.col_offset, false,
-                    )).await;
+                        row + matrix_config.row_offset,
+                        col + matrix_config.col_offset,
+                        false,
+                    ))
+                    .await;
                 }
             }
         }
+        crate::split::driver::release_peripheral_encoders(id).await;
         // Dropping the last handle files a disconnect request that the stack
         // runner serves on its own; the pause lets that finish and lets the
         // peripheral advertise again, so the reconnect finds a clean state.
@@ -366,7 +445,10 @@ pub(crate) mod subrating {
         }
     }
 
-    pub(crate) async fn update_subrate_factor<C: Controller + ControllerCmdAsync<LeSubrateRequest>, P: PacketPool>(
+    pub(crate) async fn update_subrate_factor<
+        C: Controller + ControllerCmdAsync<LeSubrateRequest>,
+        P: PacketPool,
+    >(
         stack: &Stack<'_, C, P>,
         params: LeSubrateRequestParams,
     ) -> bool {
@@ -380,8 +462,13 @@ pub(crate) mod subrating {
                 Err(BleHostError::BleHost(Error::Hci(error))) => {
                     // A connection runs one link-layer control procedure at a time, and
                     // a fresh one is still running its own.
-                    if error == HciError::CONTROLLER_BUSY || error == HciError::DIFFERENT_TRANSACTION_COLLISION {
-                        info!("[update_subrate_factor] controller busy, retrying: {:?}", error);
+                    if error == HciError::CONTROLLER_BUSY
+                        || error == HciError::DIFFERENT_TRANSACTION_COLLISION
+                    {
+                        info!(
+                            "[update_subrate_factor] controller busy, retrying: {:?}",
+                            error
+                        );
                         embassy_time::Timer::after_millis(100).await;
                         continue;
                     }
@@ -428,7 +515,9 @@ async fn run_central_manager_task<
     let (Either3::First(e) | Either3::Second(e) | Either3::Third(e)) = select3(
         ble_central_task(&client, conn),
         discover_and_run_manager(
-            id, &client, matrix_config,
+            id,
+            &client,
+            matrix_config,
             #[cfg(feature = "host_lock")]
             pressed,
         ),
@@ -475,11 +564,17 @@ async fn discover_and_run_manager<C: Controller + ControllerCmdAsync<LeSetPhy>, 
         return Ok(());
     };
     let message_to_central = client
-        .characteristic_by_uuid::<GattSplitMessage>(service, &Uuid::new_long(MESSAGE_TO_CENTRAL_UUID.to_le_bytes()))
+        .characteristic_by_uuid::<GattSplitMessage>(
+            service,
+            &Uuid::new_long(MESSAGE_TO_CENTRAL_UUID.to_le_bytes()),
+        )
         .await?;
     info!("Message to central found");
     let message_to_peripheral = client
-        .characteristic_by_uuid::<GattSplitMessage>(service, &Uuid::new_long(MESSAGE_TO_PERIPHERAL_UUID.to_le_bytes()))
+        .characteristic_by_uuid::<GattSplitMessage>(
+            service,
+            &Uuid::new_long(MESSAGE_TO_PERIPHERAL_UUID.to_le_bytes()),
+        )
         .await?;
     info!("Subscribing notifications");
     let listener = client.subscribe(&message_to_central, false).await?;
@@ -500,7 +595,13 @@ async fn discover_and_run_manager<C: Controller + ControllerCmdAsync<LeSetPhy>, 
 
 /// [`SplitReader`]/[`SplitWriter`] over the peripheral's GATT link: reads are
 /// notifications on `message_to_central`, writes go to `message_to_peripheral`.
-struct BleSplitCentralDriver<'a, 'b, 'c, C: Controller + ControllerCmdAsync<LeSetPhy>, P: PacketPool> {
+struct BleSplitCentralDriver<
+    'a,
+    'b,
+    'c,
+    C: Controller + ControllerCmdAsync<LeSetPhy>,
+    P: PacketPool,
+> {
     listener: NotificationListener<'b, 512>,
     message_to_peripheral: Characteristic<GattSplitMessage>,
     client: &'c GattClient<'a, C, P, 10>,
@@ -511,7 +612,8 @@ impl<'a, 'b, 'c, C: Controller + ControllerCmdAsync<LeSetPhy>, P: PacketPool> Sp
 {
     async fn read(&mut self) -> Result<SplitMessage, SplitDriverError> {
         let data = self.listener.next().await;
-        let message = postcard::from_bytes(data.as_ref()).map_err(|_| SplitDriverError::DeserializeError)?;
+        let message =
+            postcard::from_bytes(data.as_ref()).map_err(|_| SplitDriverError::DeserializeError)?;
         debug!("Received split message: {:?}", message);
 
         // Key events from the peripheral count as activity for sleep management
@@ -540,6 +642,7 @@ impl<'a, 'b, 'c, C: Controller + ControllerCmdAsync<LeSetPhy>, P: PacketPool> Sp
             #[cfg(feature = "defmt")]
             let e = defmt::Debug2Format(&e);
             error!("BLE message_to_peripheral_write error: {:?}", e);
+            return Err(SplitDriverError::BleError(1));
         }
 
         Ok(gatt_msg.len)

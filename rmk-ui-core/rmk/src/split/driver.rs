@@ -5,7 +5,7 @@ use core::sync::atomic::Ordering::Relaxed;
 
 use embassy_futures::select::{Either, select};
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
-use embassy_time::{Duration, Instant, Ticker};
+use embassy_time::{Duration, Instant, Ticker, Timer};
 use futures::FutureExt;
 use rmk_types::battery::BatteryStatus;
 #[cfg(feature = "rynk")]
@@ -15,7 +15,8 @@ use super::{PeripheralMatrixConfig, SplitMessage};
 #[cfg(feature = "_ble")]
 use crate::event::{BatteryStatusEvent, PeripheralBatteryEvent};
 use crate::event::{
-    KeyboardEvent, KeyboardEventPos, PeripheralConnectedEvent, SubscribableEvent, publish_event, publish_event_async,
+    KeyboardEvent, KeyboardEventPos, PeripheralConnectedEvent, SubscribableEvent, publish_event,
+    publish_event_async,
 };
 use crate::panda_colors::{PALETTE_BYTES, PALETTE_PART_BYTES, PALETTE_PARTS};
 
@@ -26,6 +27,18 @@ struct PandaSync {
     pending_settings: Option<SplitMessage>,
     palette: Option<[u8; PALETTE_BYTES]>,
     part: u8,
+    modern: bool,
+    tx: super::panda_sync::PaletteTx,
+    palette_key: Option<(u32, u8, u8, u64)>,
+    blink: bool,
+    system: Option<[u8; 6]>,
+    last_activity: u32,
+    test: Option<[u8; 4]>,
+    pending_system: Option<SplitMessage>,
+    pending_test: Option<SplitMessage>,
+    system_refresh: Instant,
+    hello_at: Instant,
+    hello_attempts: u8,
 }
 
 impl PandaSync {
@@ -37,13 +50,51 @@ impl PandaSync {
             pending_settings: None,
             palette: None,
             part: PALETTE_PARTS,
+            modern: false,
+            tx: super::panda_sync::PaletteTx::new(),
+            palette_key: None,
+            blink: false,
+            system: None,
+            last_activity: 0,
+            test: None,
+            pending_system: None,
+            pending_test: None,
+            system_refresh: Instant::now(),
+            hello_at: Instant::now(),
+            hello_attempts: 0,
         }
+    }
+
+    fn hello(&mut self, capabilities: u8) {
+        if capabilities & super::panda_sync::CAPABILITIES == super::panda_sync::CAPABILITIES
+            && !self.modern
+        {
+            self.modern = true;
+            self.settings = None;
+            self.system = None;
+            self.palette = None;
+            self.palette_key = None;
+            self.part = PALETTE_PARTS;
+            self.refresh_at = Instant::now();
+            self.system_refresh = Instant::now();
+        }
+        self.hello_attempts = 3;
     }
 
     async fn next(&mut self) -> SplitMessage {
         use crate::{panda_lighting as lighting, panda_ui as ui};
         loop {
-            if let Some(palette) = &self.palette
+            if self.modern {
+                if let Some((generation, part, data)) =
+                    self.tx.next(Instant::now().as_millis() as u32)
+                {
+                    return SplitMessage::PandaPalettePart {
+                        generation,
+                        part,
+                        data,
+                    };
+                }
+            } else if let Some(palette) = &self.palette
                 && self.part < PALETTE_PARTS
             {
                 let start = self.part as usize * PALETTE_PART_BYTES;
@@ -52,44 +103,166 @@ impl PandaSync {
                 bytes.copy_from_slice(&palette[start..start + PALETTE_PART_BYTES]);
                 return SplitMessage::PandaKeyColors((start / 3) as u8, bytes);
             }
-            if let Some(settings) = self.pending_settings.take() {
+            let wait_for_palette = self.modern
+                && !self.tx.confirmed()
+                && matches!(
+                    self.pending_settings,
+                    Some(SplitMessage::PandaUiSettings { mode: 8, .. })
+                );
+            if !wait_for_palette {
+                if let Some(settings) = self.pending_settings.take() {
+                    return settings;
+                }
+            }
+            if let Some(mut settings) = self.pending_system.take() {
+                if let SplitMessage::PandaSystemSettings { ref mut clock, .. } = settings {
+                    *clock = Instant::now().as_millis() as u32;
+                }
                 return settings;
+            }
+            if let Some(test) = self.pending_test.take() {
+                return test;
             }
 
             self.ticker.next().await;
             let now = Instant::now();
+            if self.hello_attempts < 3 && now >= self.hello_at {
+                self.hello_attempts += 1;
+                self.hello_at = now + Duration::from_secs(1);
+                return SplitMessage::PandaHello {
+                    version: crate::panda_system::VERSION,
+                    capabilities: super::panda_sync::CAPABILITIES,
+                };
+            }
             let refresh = now >= self.refresh_at;
             if refresh {
-                self.refresh_at = now + Duration::from_secs(1);
+                self.refresh_at = now + Duration::from_secs(if self.modern { 10 } else { 1 });
             }
-            let settings = ([
-                ui::RGB.load(Relaxed),
-                ui::BRIGHT.load(Relaxed),
-                ui::LAYER.load(Relaxed),
-                ui::MODS.load(Relaxed),
-                ui::LEDS.load(Relaxed),
-                lighting::HUE.load(Relaxed),
-                lighting::SAT.load(Relaxed),
-                lighting::SPEED.load(Relaxed),
-            ], ui::WPM.load(Relaxed));
+            let settings = (
+                [
+                    ui::RGB.load(Relaxed),
+                    ui::BRIGHT.load(Relaxed),
+                    ui::LAYER.load(Relaxed),
+                    ui::MODS.load(Relaxed),
+                    ui::LEDS.load(Relaxed),
+                    lighting::HUE.load(Relaxed),
+                    lighting::SAT.load(Relaxed),
+                    lighting::SPEED.load(Relaxed),
+                ],
+                ui::WPM.load(Relaxed),
+            );
             let ([mode, brightness, layer, mods, leds, hue, sat, speed], wpm) = settings;
             if refresh || self.settings != Some(settings) {
                 self.settings = Some(settings);
                 self.pending_settings = Some(SplitMessage::PandaUiSettings {
-                    mode, brightness, layer, mods, leds, wpm, hue, sat, speed,
+                    mode,
+                    brightness,
+                    layer,
+                    mods,
+                    leds,
+                    wpm,
+                    hue,
+                    sat,
+                    speed,
                 });
             }
             if mode == 8 {
-                let mut palette = [0; PALETTE_BYTES];
-                for (index, rgb) in palette.chunks_exact_mut(3).enumerate() {
-                    rgb.copy_from_slice(&crate::panda_colors::color(layer, 36 + index, now.as_millis()));
+                let revision = crate::panda_colors::REVISION.load(Relaxed);
+                if self
+                    .palette_key
+                    .is_none_or(|key| key.0 != revision || key.1 != layer)
+                {
+                    self.blink = (36..72).any(|led| {
+                        crate::panda_colors::FLAGS[layer.min(7) as usize * 72 + led].load(Relaxed)
+                            & 8
+                            != 0
+                    });
                 }
-                if refresh || self.palette != Some(palette) {
-                    self.palette = Some(palette);
-                    self.part = 0;
+                let key = (
+                    revision,
+                    layer,
+                    leds,
+                    if self.blink { now.as_millis() / 800 } else { 0 },
+                );
+                if self.palette_key != Some(key) || (!self.modern && refresh) {
+                    self.palette_key = Some(key);
+                    let mut palette = [0; PALETTE_BYTES];
+                    for (index, rgb) in palette.chunks_exact_mut(3).enumerate() {
+                        rgb.copy_from_slice(&crate::panda_colors::color(
+                            layer,
+                            36 + index,
+                            now.as_millis(),
+                        ));
+                    }
+                    if self.palette != Some(palette) || (!self.modern && refresh) {
+                        self.palette = Some(palette);
+                        if self.modern {
+                            self.tx.update(palette);
+                        } else {
+                            self.part = 0;
+                        }
+                    }
                 }
             } else {
                 self.palette = None;
+                self.palette_key = None;
+                self.tx.clear();
+            }
+            if self.modern {
+                use crate::panda_system as system;
+                let flags = u8::from(system::DISPLAY.load(Relaxed))
+                    | (u8::from(system::TEST.load(Relaxed)) << 1);
+                let values = [
+                    system::POWER.load(Relaxed),
+                    system::TIMEOUT.load(Relaxed),
+                    system::MENU_TIMEOUT.load(Relaxed),
+                    system::CONTRAST.load(Relaxed),
+                    flags,
+                    system::ANIMATION.load(Relaxed),
+                ];
+                let activity = system::LAST_ACTIVITY.load(Relaxed);
+                // Wake immediately on a new typing burst, then coalesce key
+                // presses/releases into the 1 Hz clock/activity heartbeat.
+                let wake = activity != self.last_activity
+                    && activity.wrapping_sub(self.last_activity) > 2000;
+                self.last_activity = activity;
+                let heartbeat = now >= self.system_refresh;
+                if heartbeat || wake || self.system != Some(values) {
+                    self.system = Some(values);
+                    self.system_refresh = now + Duration::from_secs(1);
+                    let [power, timeout, menu_timeout, contrast, flags, animation] = values;
+                    self.pending_system = Some(SplitMessage::PandaSystemSettings {
+                        clock: now.as_millis() as u32,
+                        activity,
+                        power,
+                        timeout,
+                        menu_timeout,
+                        contrast,
+                        flags,
+                        animation,
+                    });
+                }
+                if flags & 2 != 0 {
+                    let values = [
+                        system::TEST_COUNT.load(Relaxed),
+                        system::TEST_ROW.load(Relaxed),
+                        system::TEST_COL.load(Relaxed),
+                        system::TEST_ENCODER.load(Relaxed),
+                    ];
+                    if heartbeat || self.test != Some(values) {
+                        self.test = Some(values);
+                        let [count, row, col, encoder] = values;
+                        self.pending_test = Some(SplitMessage::PandaTestState {
+                            count,
+                            row,
+                            col,
+                            encoder,
+                        });
+                    }
+                } else {
+                    self.test = None;
+                    self.pending_test = None;
+                }
             }
         }
     }
@@ -126,13 +299,48 @@ struct PeripheralSlot {
     battery: BatteryStatus,
 }
 
-static PERIPHERAL_SLOTS: BlockingMutex<crate::RawMutex, Cell<[PeripheralSlot; crate::SPLIT_PERIPHERALS_NUM]>> =
-    BlockingMutex::new(Cell::new(
-        [PeripheralSlot {
-            connected: false,
-            battery: BatteryStatus::Unavailable,
-        }; crate::SPLIT_PERIPHERALS_NUM],
-    ));
+static PERIPHERAL_SLOTS: BlockingMutex<
+    crate::RawMutex,
+    Cell<[PeripheralSlot; crate::SPLIT_PERIPHERALS_NUM]>,
+> = BlockingMutex::new(Cell::new(
+    [PeripheralSlot {
+        connected: false,
+        battery: BatteryStatus::Unavailable,
+    }; crate::SPLIT_PERIPHERALS_NUM],
+));
+static HELD_ENCODERS: BlockingMutex<
+    crate::RawMutex,
+    Cell<[super::panda_sync::EncoderHolds; crate::SPLIT_PERIPHERALS_NUM]>,
+> = BlockingMutex::new(Cell::new(
+    [super::panda_sync::EncoderHolds::new(); crate::SPLIT_PERIPHERALS_NUM],
+));
+
+/// Connection cleanup must release rotary actions as well as matrix keys.
+pub(crate) async fn release_peripheral_encoders(id: usize) {
+    let mut held = HELD_ENCODERS.lock(|state| {
+        let mut all = state.get();
+        let Some(slot) = all.get_mut(id) else {
+            return super::panda_sync::EncoderHolds::new();
+        };
+        let held = *slot;
+        *slot = super::panda_sync::EncoderHolds::new();
+        state.set(all);
+        held
+    });
+    while let Some((id, clockwise)) = held.take_release() {
+        use crate::input_device::rotary_encoder::Direction;
+        publish_event_async(KeyboardEvent::rotary_encoder(
+            id,
+            if clockwise {
+                Direction::Clockwise
+            } else {
+                Direction::CounterClockwise
+            },
+            false,
+        ))
+        .await;
+    }
+}
 
 /// Read-modify-write peripheral `id`'s slot. Returns `false` when `id` is out
 /// of range or the slot didn't change, so callers skip publishing.
@@ -153,7 +361,12 @@ fn update_slot(id: usize, f: impl FnOnce(&mut PeripheralSlot)) -> bool {
 }
 
 /// Latch peripheral `id`'s connected state and broadcast the change.
-pub(crate) fn set_peripheral_connected(id: usize, connected: bool) { crate::DIAGNOSTIC_SPLIT.store(connected, core::sync::atomic::Ordering::Relaxed);
+pub(crate) fn set_peripheral_connected(id: usize, connected: bool) {
+    crate::DIAGNOSTIC_SPLIT.store(connected, core::sync::atomic::Ordering::Relaxed);
+    if id == 0 && !connected {
+        crate::panda_system::RIGHT_VERSION.store(0, Relaxed);
+        crate::panda_system::RIGHT_BATTERY.store(255, Relaxed);
+    }
     if update_slot(id, |s| s.connected = connected) {
         publish_event(PeripheralConnectedEvent { id, connected });
     }
@@ -162,6 +375,15 @@ pub(crate) fn set_peripheral_connected(id: usize, connected: bool) { crate::DIAG
 /// Latch peripheral `id`'s battery status and broadcast the change.
 #[cfg(feature = "_ble")]
 pub(crate) fn set_peripheral_battery(id: usize, battery: BatteryStatus) {
+    if id == 0 {
+        match battery {
+            BatteryStatus::Available {
+                level: Some(level), ..
+            } => crate::panda_system::RIGHT_BATTERY.store(level.min(100), Relaxed),
+            BatteryStatus::Unavailable => crate::panda_system::RIGHT_BATTERY.store(255, Relaxed),
+            _ => {}
+        }
+    }
     if update_slot(id, |s| s.battery = battery) {
         publish_event(PeripheralBatteryEvent {
             id,
@@ -203,7 +425,10 @@ mod tests {
         set_peripheral_battery(0, status);
 
         assert_eq!(current_peripheral_battery_status(0), Some(status));
-        assert_eq!(current_peripheral_battery_status(crate::SPLIT_PERIPHERALS_NUM), None);
+        assert_eq!(
+            current_peripheral_battery_status(crate::SPLIT_PERIPHERALS_NUM),
+            None
+        );
     }
 }
 
@@ -257,14 +482,19 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
     /// Send a message to the peripheral, returning Err on disconnect.
     async fn send(&mut self, msg: &SplitMessage) -> Result<(), ()> {
         debug!("Sending message to peripheral {}: {:?}", self.id, msg);
-        match self.transceiver.write(msg).await {
-            Ok(_) => Ok(()),
-            Err(SplitDriverError::Disconnected) => Err(()),
-            Err(e) => {
-                error!("SplitDriver write error: {:?}", e);
-                Ok(())
+        for attempt in 0..3 {
+            match self.transceiver.write(msg).await {
+                Ok(_) => return Ok(()),
+                Err(SplitDriverError::Disconnected) => return Err(()),
+                Err(e) => {
+                    error!("SplitDriver write error: {:?}", e);
+                    if attempt < 2 {
+                        Timer::after_millis(10u64 << attempt).await;
+                    }
+                }
             }
         }
+        Err(())
     }
 
     /// Run the manager.
@@ -274,7 +504,8 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
     /// change as an informational signal
     pub(crate) async fn run(
         mut self,
-        #[cfg(all(feature = "_ble", feature = "host_lock"))] pressed: &mut crate::matrix::MatrixState,
+        #[cfg(all(feature = "_ble", feature = "host_lock"))]
+        pressed: &mut crate::matrix::MatrixState,
     ) {
         use crate::event::EventSubscriber;
 
@@ -315,25 +546,42 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
             }
 
             // Use select_biased_with_feature to handle feature-gated subscriber arms
+            let modern = panda_sync.modern;
             let next_event_to_peri = async {
-                crate::select_biased_with_feature! {
-                    e = indicator_sub.next_event().fuse() => SplitMessage::KeyboardIndicator(e.0.into_bits()),
-                    e = layer_sub.next_event().fuse() => SplitMessage::Layer(e.0),
-                    e = connection_sub.next_event().fuse() => SplitMessage::ConnectionStatus(e.0),
-                    with_feature("_ble"): _ = clear_peer_sub.next_event().fuse() => {
-                        #[cfg(feature = "storage")]
-                        {
-                            use {crate::channel::FLASH_CHANNEL, crate::split::ble::PeerAddress, crate::storage::FlashOperationMessage};
-                            FLASH_CHANNEL
-                                .send(FlashOperationMessage::PeerAddress(PeerAddress::new(self.id as u8, false, [0; 6])))
-                                .await;
-                        }
-                        SplitMessage::ClearPeer
-                    },
-                    msg = panda_sync.next().fuse() => msg,
-                    e = sleep_sub.next_event().fuse() => SplitMessage::SleepState(e.0),
-                    with_feature("display"): e = wpm_sub.next_event().fuse() => SplitMessage::Wpm(e.0),
-                    with_feature("display"): e = modifier_sub.next_event().fuse() => SplitMessage::Modifier(e.modifier.into_bits()),
+                loop {
+                    let message = crate::select_biased_with_feature! {
+                        e = indicator_sub.next_event().fuse() => SplitMessage::KeyboardIndicator(e.0.into_bits()),
+                        e = layer_sub.next_event().fuse() => SplitMessage::Layer(e.0),
+                        e = connection_sub.next_event().fuse() => SplitMessage::ConnectionStatus(e.0),
+                        with_feature("_ble"): _ = clear_peer_sub.next_event().fuse() => {
+                            #[cfg(feature = "storage")]
+                            {
+                                use {crate::channel::FLASH_CHANNEL, crate::split::ble::PeerAddress, crate::storage::FlashOperationMessage};
+                                FLASH_CHANNEL
+                                    .send(FlashOperationMessage::PeerAddress(PeerAddress::new(self.id as u8, false, [0; 6])))
+                                    .await;
+                            }
+                            SplitMessage::ClearPeer
+                        },
+                        msg = panda_sync.next().fuse() => msg,
+                        e = sleep_sub.next_event().fuse() => SplitMessage::SleepState(e.0),
+                        with_feature("display"): e = wpm_sub.next_event().fuse() => SplitMessage::Wpm(e.0),
+                        with_feature("display"): e = modifier_sub.next_event().fuse() => SplitMessage::Modifier(e.modifier.into_bits()),
+                    };
+                    if modern
+                        && matches!(
+                            message,
+                            SplitMessage::KeyboardIndicator(_) | SplitMessage::Layer(_)
+                        )
+                    {
+                        continue;
+                    }
+                    #[cfg(feature = "display")]
+                    if modern && matches!(message, SplitMessage::Wpm(_) | SplitMessage::Modifier(_))
+                    {
+                        continue;
+                    }
+                    return message;
                 }
             };
 
@@ -348,11 +596,30 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                     Ok(SplitMessage::FirmwareHashResponse(hash)) => {
                         self.handle_proactive_hash(hash).await;
                     }
-                    Ok(split_message) => self.process_peripheral_message(
-                        split_message,
-                        #[cfg(all(feature = "_ble", feature = "host_lock"))]
-                        pressed,
-                    ).await,
+                    Ok(SplitMessage::PandaHello {
+                        version,
+                        capabilities,
+                    }) => {
+                        if self.id == 0 {
+                            crate::panda_system::RIGHT_VERSION.store(version, Relaxed);
+                        }
+                        panda_sync.hello(capabilities);
+                    }
+                    Ok(SplitMessage::PandaPaletteAck {
+                        generation,
+                        checksum,
+                    }) => {
+                        panda_sync.tx.acknowledge(generation, checksum);
+                    }
+                    Ok(split_message) => {
+                        self.process_peripheral_message(
+                            split_message,
+                            #[cfg(all(feature = "_ble", feature = "host_lock"))]
+                            pressed,
+                        )
+                        .await
+                    }
+                    Err(SplitDriverError::Disconnected) => return,
                     Err(e) => error!("Peripheral message read error: {:?}", e),
                 },
                 #[cfg(feature = "dfu_split")]
@@ -378,15 +645,21 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
     async fn process_peripheral_message(
         &self,
         split_message: SplitMessage,
-        #[cfg(all(feature = "_ble", feature = "host_lock"))] pressed: &mut crate::matrix::MatrixState,
+        #[cfg(all(feature = "_ble", feature = "host_lock"))]
+        pressed: &mut crate::matrix::MatrixState,
     ) {
         trace!("Got message from peripheral: {:?}", split_message);
         match split_message {
             SplitMessage::Key(e) => match e.pos {
                 KeyboardEventPos::Key(key_pos) => {
                     // Verify the row/col
-                    if key_pos.row >= self.matrix_config.rows || key_pos.col >= self.matrix_config.cols {
-                        error!("Invalid peripheral row/col: {} {}", key_pos.row, key_pos.col);
+                    if key_pos.row >= self.matrix_config.rows
+                        || key_pos.col >= self.matrix_config.cols
+                    {
+                        error!(
+                            "Invalid peripheral row/col: {} {}",
+                            key_pos.row, key_pos.col
+                        );
                         return;
                     }
                     #[cfg(all(feature = "_ble", feature = "host_lock"))]
@@ -402,7 +675,23 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                     #[cfg(all(feature = "_ble", feature = "host_lock"))]
                     pressed.update(&e);
                 }
-                _ => publish_event_async(e).await,
+                KeyboardEventPos::RotaryEncoder(position) => {
+                    use crate::input_device::rotary_encoder::Direction;
+                    publish_event_async(e).await;
+                    if position.direction != Direction::None {
+                        HELD_ENCODERS.lock(|state| {
+                            let mut all = state.get();
+                            if let Some(held) = all.get_mut(self.id) {
+                                held.update(
+                                    position.id,
+                                    position.direction == Direction::Clockwise,
+                                    e.pressed,
+                                );
+                                state.set(all);
+                            }
+                        });
+                    }
+                }
             },
             // Non-key events are drop-on-full to keep the split read loop responsive.
             SplitMessage::Pointing(e) => publish_event(e),
@@ -414,7 +703,10 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
             }
             #[cfg(feature = "dfu_split")]
             SplitMessage::FirmwareChunkAck { offset, crc: _ } => {
-                info!("dfu_split: stale chunk ack (offset {}) in event loop, ignoring", offset);
+                info!(
+                    "dfu_split: stale chunk ack (offset {}) in event loop, ignoring",
+                    offset
+                );
             }
             #[cfg(feature = "dfu_split")]
             SplitMessage::FirmwareUpdateConfirm => {
@@ -439,12 +731,18 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                 return;
             }
         };
-        info!("dfu_split: proactive hash from peripheral ({:#x}), checking...", hash);
+        info!(
+            "dfu_split: proactive hash from peripheral ({:#x}), checking...",
+            hash
+        );
         if hash == expected_hash {
             info!("dfu_split: hash matches ({:#x}), no update needed", hash);
             return;
         }
-        info!("dfu_split: hash mismatch, starting update ({} bytes)", firmware.len());
+        info!(
+            "dfu_split: hash mismatch, starting update ({} bytes)",
+            firmware.len()
+        );
         self.send_firmware_update(firmware, expected_hash).await;
     }
 
@@ -469,7 +767,8 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                         "dfu_split/passthrough: sending chunk @ offset {} ({} bytes)",
                         chunk.offset, chunk.len
                     );
-                    self.passthrough_crc.update(&chunk.data[..chunk.len as usize]);
+                    self.passthrough_crc
+                        .update(&chunk.data[..chunk.len as usize]);
                     let msg = SplitMessage::FirmwareChunk {
                         offset: chunk.offset,
                         len: chunk.len,
@@ -485,9 +784,9 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                     let deadline = Instant::now() + Duration::from_secs(2);
                     loop {
                         match select(self.transceiver.read(), Timer::at(deadline)).await {
-                            Either::First(Ok(SplitMessage::FirmwareChunkAck { offset, .. }))
-                                if offset == chunk.offset =>
-                            {
+                            Either::First(Ok(SplitMessage::FirmwareChunkAck {
+                                offset, ..
+                            })) if offset == chunk.offset => {
                                 break;
                             }
                             Either::First(Ok(_)) => {}
@@ -505,9 +804,15 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                     crate::dfu::passthrough_done_if_empty();
                 }
                 crate::dfu::PassthroughCommand::Finish => {
-                    info!("dfu_split/passthrough: DFU download complete, starting end-to-end verification");
+                    info!(
+                        "dfu_split/passthrough: DFU download complete, starting end-to-end verification"
+                    );
 
-                    if self.send(&SplitMessage::FirmwareUpdateComplete).await.is_err() {
+                    if self
+                        .send(&SplitMessage::FirmwareUpdateComplete)
+                        .await
+                        .is_err()
+                    {
                         error!("dfu_split/passthrough: disconnected during finish");
                         crate::dfu::passthrough_done_if_empty();
                         return;
@@ -516,7 +821,9 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                     let deadline = Instant::now() + Duration::from_secs(5);
                     let crc = loop {
                         match select(self.transceiver.read(), Timer::at(deadline)).await {
-                            Either::First(Ok(SplitMessage::FirmwareCrcReport(crc))) => break Some(crc),
+                            Either::First(Ok(SplitMessage::FirmwareCrcReport(crc))) => {
+                                break Some(crc);
+                            }
                             Either::First(Ok(_)) => {}
                             Either::First(Err(e)) => {
                                 error!("dfu_split/passthrough: read error: {:?}", e);
@@ -560,7 +867,9 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                     loop {
                         match select(self.transceiver.read(), Timer::at(deadline)).await {
                             Either::First(Ok(SplitMessage::FirmwareUpdateConfirm)) => {
-                                info!("dfu_split/passthrough: peripheral confirmed, update complete");
+                                info!(
+                                    "dfu_split/passthrough: peripheral confirmed, update complete"
+                                );
                                 break;
                             }
                             Either::First(Ok(_)) => {}
@@ -603,7 +912,10 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
 
         match self.policy {
             UpdatePolicy::Force => {
-                info!("dfu_split: force update enabled, sending {} bytes", firmware.len());
+                info!(
+                    "dfu_split: force update enabled, sending {} bytes",
+                    firmware.len()
+                );
                 self.send_firmware_update(firmware, expected_hash).await;
                 return;
             }
@@ -643,7 +955,10 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
             return;
         }
 
-        info!("dfu_split: hash mismatch, starting update ({} bytes)", firmware.len());
+        info!(
+            "dfu_split: hash mismatch, starting update ({} bytes)",
+            firmware.len()
+        );
         self.send_firmware_update(firmware, expected_hash).await;
     }
 
@@ -663,7 +978,9 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
 
         for attempt in 1..=MAX_ATTEMPTS {
             info!("dfu_split: update attempt {}/{}", attempt, MAX_ATTEMPTS);
-            publish_event(crate::event::DfuStatusEvent::new(rmk_types::dfu::DfuStatus::Started));
+            publish_event(crate::event::DfuStatusEvent::new(
+                rmk_types::dfu::DfuStatus::Started,
+            ));
 
             let mut central_crc = crate::crc32::Crc32::new();
             let mut all_acked = true;
@@ -726,7 +1043,9 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                                     ack_offset, offset_bytes
                                 );
                             }
-                            Either::First(Ok(other)) => warn!("dfu_split: unexpected message: {:?}", other),
+                            Either::First(Ok(other)) => {
+                                warn!("dfu_split: unexpected message: {:?}", other)
+                            }
                             Either::First(Err(e)) => {
                                 error!("dfu_split: FirmwareChunkAck error {:?}", e);
                                 break false;
@@ -758,7 +1077,11 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                 return;
             }
 
-            if self.send(&SplitMessage::FirmwareUpdateComplete).await.is_err() {
+            if self
+                .send(&SplitMessage::FirmwareUpdateComplete)
+                .await
+                .is_err()
+            {
                 return;
             }
 
@@ -787,7 +1110,9 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                     match select(self.transceiver.read(), Timer::at(deadline)).await {
                         Either::First(Ok(SplitMessage::FirmwareUpdateConfirm)) => {
                             info!("dfu_split: peripheral confirmed CRC, complete");
-                            publish_event(crate::event::DfuStatusEvent::new(rmk_types::dfu::DfuStatus::Finished));
+                            publish_event(crate::event::DfuStatusEvent::new(
+                                rmk_types::dfu::DfuStatus::Finished,
+                            ));
                             return;
                         }
                         Either::First(Ok(_)) => {}
@@ -811,4 +1136,3 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
         error!("dfu_split: all {} update attempts failed", MAX_ATTEMPTS);
     }
 }
-

@@ -20,3 +20,6 @@ path = "main.rs"
 [[test]]
 name = "router"
 path = "router.rs"
+[[test]]
+name = "split"
+path = "split.rs"

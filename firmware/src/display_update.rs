@@ -1,28 +1,270 @@
 //! Local display animation; BLE still carries only actual WPM changes.
-pub struct SmoothWpm{start:u16,target:u16,changed:u64}
-impl SmoothWpm{
- pub const fn new()->Self{Self{start:0,target:0,changed:0}}
- pub fn value(&self,now:u64)->u16{let elapsed=now.saturating_sub(self.changed).min(200)as i64;let value=self.start as i64+(self.target as i64-self.start as i64)*elapsed/200;value as u16}
- pub fn update(&mut self,target:u16,now:u64)->u16{if target!=self.target{self.start=self.value(now);self.target=target;self.changed=now;}self.value(now)}
+/// Local presentation policy; no shared power rail is switched by this plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowerSettings {
+    pub mode: u8,
+    pub timeout: u8,
+    pub contrast: u8,
+    pub display: bool,
+    pub animation: u8,
 }
-pub struct History{pub samples:[u8;30],last:Option<u64>}
-impl History{
- pub const fn new()->Self{Self{samples:[0;30],last:None}}
- pub fn update(&mut self,now:u64,wpm:u16){
-  let Some(last)=self.last else{self.last=Some(now);return;};let steps=now.saturating_sub(last)/2000;if steps==0{return;}
-  self.last=Some(last+steps*2000);
-  if steps>=30{self.samples.fill(0);}else{self.samples.copy_within(steps as usize..30,0);self.samples[30-steps as usize..].fill(0);}
-  self.samples[29]=wpm.min(255)as u8;
- }
- pub fn live(&self,wpm:u16)->[u8;30]{let mut out=self.samples;out[29]=wpm.min(255)as u8;out}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowerPlan {
+    pub awake: bool,
+    pub dimmed: bool,
+    pub contrast: u8,
+    pub brightness: u8,
+    pub animation: u8,
+    pub eco: bool,
+    pub shift: (i8, i8),
+}
+pub fn power_plan(
+    settings: PowerSettings,
+    now: u32,
+    last_activity: u32,
+    usb: bool,
+    page: u8,
+    brightness: u8,
+) -> PowerPlan {
+    let idle = now.wrapping_sub(last_activity);
+    let eco = settings.mode == 1 || (settings.mode == 0 && !usb);
+    let (dim, sleep) = match settings.timeout {
+        1 => (20_000, 60_000),
+        2 => (300_000, 900_000),
+        3 => (u32::MAX, u32::MAX),
+        _ => {
+            if settings.mode == 1 {
+                (20_000, 60_000)
+            } else if eco {
+                (60_000, 180_000)
+            } else {
+                (300_000, 900_000)
+            }
+        }
+    };
+    let menu = page != 0;
+    let awake = menu || (settings.display && (settings.timeout == 3 || idle < sleep));
+    let dimmed = awake && !menu && settings.timeout != 3 && idle >= dim;
+    let contrast = if dimmed {
+        settings.contrast / 4
+    } else {
+        settings.contrast
+    };
+    let ceiling = if settings.mode == 1 {
+        20
+    } else if eco {
+        50
+    } else {
+        100
+    };
+    let rgb_sleep = if settings.mode == 1 {
+        20_000
+    } else if eco {
+        60_000
+    } else {
+        u32::MAX
+    };
+    let brightness = if !menu && rgb_sleep != u32::MAX && idle >= rgb_sleep {
+        0
+    } else {
+        brightness.min(ceiling)
+    };
+    // Small toroidal pixel shifts avoid clipping either mounted panel's borders.
+    let shift = if menu || idle < 30_000 {
+        (0, 0)
+    } else {
+        [(0, 0), (1, 0), (0, 1), (-1, 0), (0, -1)][(now / 60_000 % 5) as usize]
+    };
+    PowerPlan {
+        awake,
+        dimmed,
+        contrast,
+        brightness,
+        animation: settings.animation.min(2),
+        eco,
+        shift,
+    }
+}
+pub fn animation_tick(tick: u32, animation: u8, _eco: bool) -> u64 {
+    // USB presence may differ between halves. Never derive effect time from it.
+    match animation {
+        2 => 0,
+        1 => tick as u64 / 3,
+        _ => tick as u64,
+    }
+}
+/// Static effects have no temporal key. Dynamic modes are bounded to their
+/// actual presentation cadence; STILL freezes them without freezing link state.
+pub fn rgb_phase(mode: u8, tick: u64, speed: u8) -> u32 {
+    let unit = 80 - speed as u64 * 75 / 255;
+    match mode {
+        2 | 7 => (tick / unit % 256) as u32,
+        6 => (tick / (unit * 4) % 510) as u32,
+        8 => (tick / 800 % 2) as u32,
+        _ => 0,
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RgbKey {
+    settings: [u8; 7],
+    revision: u32,
+    phase: u32,
+}
+impl RgbKey {
+    pub fn new(
+        mode: u8,
+        brightness: u8,
+        layer: u8,
+        leds: u8,
+        hue: u8,
+        saturation: u8,
+        speed: u8,
+        revision: u32,
+        tick: u64,
+        remote: bool,
+    ) -> Self {
+        if brightness == 0 || mode == 4 {
+            return Self {
+                settings: [0; 7],
+                revision: 0,
+                phase: 0,
+            };
+        }
+        Self {
+            settings: [
+                mode,
+                brightness,
+                if matches!(mode, 1 | 8) { layer } else { 0 },
+                if mode == 8 { leds } else { 0 },
+                if matches!(mode, 5 | 6) { hue } else { 0 },
+                if matches!(mode, 2 | 5 | 6 | 7) {
+                    saturation
+                } else {
+                    0
+                },
+                if matches!(mode, 2 | 6 | 7) { speed } else { 0 },
+            ],
+            revision: if mode == 8 { revision } else { 0 },
+            phase: if remote && mode == 8 {
+                0
+            } else {
+                rgb_phase(mode, tick, speed)
+            },
+        }
+    }
+}
+pub struct SmoothWpm {
+    start: u16,
+    target: u16,
+    changed: u64,
+}
+impl SmoothWpm {
+    pub const fn new() -> Self {
+        Self {
+            start: 0,
+            target: 0,
+            changed: 0,
+        }
+    }
+    pub fn value(&self, now: u64) -> u16 {
+        let elapsed = now.saturating_sub(self.changed).min(200) as i64;
+        let value = self.start as i64 + (self.target as i64 - self.start as i64) * elapsed / 200;
+        value as u16
+    }
+    pub fn update(&mut self, target: u16, now: u64) -> u16 {
+        if target != self.target {
+            self.start = self.value(now);
+            self.target = target;
+            self.changed = now;
+        }
+        self.value(now)
+    }
+}
+pub struct History {
+    pub samples: [u8; 30],
+    last: Option<u64>,
+    peak: u8,
+}
+impl History {
+    pub const fn new() -> Self {
+        Self {
+            samples: [0; 30],
+            last: None,
+            peak: 0,
+        }
+    }
+    pub fn update(&mut self, now: u64, wpm: u16) {
+        let value = wpm.min(255) as u8;
+        let Some(last) = self.last else {
+            self.last = Some(now);
+            self.peak = value;
+            return;
+        };
+        let steps = now.saturating_sub(last) / 2000;
+        if steps == 0 {
+            self.peak = self.peak.max(value);
+            return;
+        }
+        self.last = Some(last + steps * 2000);
+        if steps >= 30 {
+            self.samples.fill(0);
+        } else {
+            self.samples.copy_within(steps as usize..30, 0);
+            self.samples[30 - steps as usize..].fill(0);
+        }
+        // Commit the observed peak to its own completed bucket. Unknown skipped
+        // buckets stay empty; neither an idle boundary nor a long pause erases a burst.
+        if steps <= 30 {
+            self.samples[30 - steps as usize] = self.peak;
+        }
+        self.peak = value;
+    }
+    pub fn live(&self, wpm: u16) -> [u8; 30] {
+        let mut out = [0; 30];
+        out[..29].copy_from_slice(&self.samples[1..]);
+        out[29] = self.peak.max(wpm.min(255) as u8);
+        out
+    }
+}
+pub struct LinkFade {
+    ever_connected: bool,
+    lost: Option<u32>,
+}
+impl LinkFade {
+    pub const fn new() -> Self {
+        Self {
+            ever_connected: false,
+            lost: None,
+        }
+    }
+    pub fn factor(&mut self, now: u32, connected: bool) -> u8 {
+        if connected {
+            self.ever_connected = true;
+            self.lost = None;
+            return 100;
+        }
+        if !self.ever_connected {
+            return 0;
+        }
+        let lost = *self.lost.get_or_insert(now);
+        (100 - now.wrapping_sub(lost).min(1000) / 10) as u8
+    }
 }
 /// Exclusive end; one SSD1306 page is 128 physical columns.
-pub fn dirty_span(previous:&[u8],next:&[u8],force:bool)->Option<(usize,usize)>{
- assert_eq!(previous.len(),128);assert_eq!(next.len(),128);
- if force{return Some((0,128));}
- let start=previous.iter().zip(next).position(|(a,b)|a!=b)?;
- let end=previous.iter().zip(next).rposition(|(a,b)|a!=b).unwrap()+1;
- Some((start,end))
+pub fn dirty_span(previous: &[u8], next: &[u8], force: bool) -> Option<(usize, usize)> {
+    assert_eq!(previous.len(), 128);
+    assert_eq!(next.len(), 128);
+    if force {
+        return Some((0, 128));
+    }
+    let start = previous.iter().zip(next).position(|(a, b)| a != b)?;
+    let end = previous
+        .iter()
+        .zip(next)
+        .rposition(|(a, b)| a != b)
+        .unwrap()
+        + 1;
+    Some((start, end))
 }
 
 pub const PAGE_COLUMNS: usize = 128;
@@ -50,17 +292,26 @@ impl TransferCost {
             transactions: (1 + chunks) as u16,
         }
     }
-    pub fn bus_bytes(self) -> u16 { self.write_bytes + self.transactions }
+    pub fn bus_bytes(self) -> u16 {
+        self.write_bytes + self.transactions
+    }
     pub fn plus(self, other: Self) -> Self {
-        Self { write_bytes: self.write_bytes + other.write_bytes,
-               transactions: self.transactions + other.transactions }
+        Self {
+            write_bytes: self.write_bytes + other.write_bytes,
+            transactions: self.transactions + other.transactions,
+        }
     }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Span { pub start: u8, pub end: u8 }
+pub struct Span {
+    pub start: u8,
+    pub end: u8,
+}
 impl Span {
-    pub fn cost(self) -> TransferCost { TransferCost::span((self.end - self.start) as usize) }
+    pub fn cost(self) -> TransferCost {
+        TransferCost::span((self.end - self.start) as usize)
+    }
     pub fn page_command(self, page: u8) -> [u8; PAGE_COMMAND_BYTES] {
         [0x21, self.start, self.end - 1, 0x22, page, page]
     }
@@ -69,24 +320,45 @@ impl Span {
 /// A 128-column page has at most 64 contiguous changed runs. Small gaps are
 /// merged before DP; under the current wire model at most 16 groups remain.
 pub struct SpanPlan {
-    spans: [Span; MAX_SPAN_GROUPS], len: u8,
-    dirty_runs: u8, candidate_groups: u8,
+    spans: [Span; MAX_SPAN_GROUPS],
+    len: u8,
+    dirty_runs: u8,
+    candidate_groups: u8,
 }
 impl SpanPlan {
-    fn new() -> Self { Self { spans: [Span { start: 0, end: 0 }; MAX_SPAN_GROUPS], len: 0, dirty_runs: 0, candidate_groups: 0 } }
+    fn new() -> Self {
+        Self {
+            spans: [Span { start: 0, end: 0 }; MAX_SPAN_GROUPS],
+            len: 0,
+            dirty_runs: 0,
+            candidate_groups: 0,
+        }
+    }
     fn push(&mut self, span: Span) {
         self.spans[self.len as usize] = span;
         self.len += 1;
     }
-    pub fn spans(&self) -> &[Span] { &self.spans[..self.len as usize] }
-    pub fn dirty_runs(&self) -> u8 { self.dirty_runs }
-    pub fn candidate_groups(&self) -> u8 { self.candidate_groups }
+    pub fn spans(&self) -> &[Span] {
+        &self.spans[..self.len as usize]
+    }
+    pub fn dirty_runs(&self) -> u8 {
+        self.dirty_runs
+    }
+    pub fn candidate_groups(&self) -> u8 {
+        self.candidate_groups
+    }
     pub fn candidate_evaluations(&self) -> u16 {
         let count = self.candidate_groups as u16;
-        if count <= 1 { 0 } else { count * (count + 1) / 2 }
+        if count <= 1 {
+            0
+        } else {
+            count * (count + 1) / 2
+        }
     }
     pub fn cost(&self) -> TransferCost {
-        self.spans().iter().fold(TransferCost::default(), |cost, span| cost.plus(span.cost()))
+        self.spans()
+            .iter()
+            .fold(TransferCost::default(), |cost, span| cost.plus(span.cost()))
     }
 }
 
@@ -95,16 +367,29 @@ impl SpanPlan {
 /// Keep the old single span on a tie, avoiding extra transactions for no saving.
 pub fn dirty_spans(previous: &[u8], next: &[u8], force: bool) -> SpanPlan {
     let mut plan = SpanPlan::new();
-    let Some((first, last)) = dirty_span(previous, next, force) else { return plan; };
-    let single = Span { start: first as u8, end: last as u8 };
-    if force { plan.push(single); return plan; }
+    let Some((first, last)) = dirty_span(previous, next, force) else {
+        return plan;
+    };
+    let single = Span {
+        start: first as u8,
+        end: last as u8,
+    };
+    if force {
+        plan.push(single);
+        return plan;
+    }
     let mut groups = [Span { start: 0, end: 0 }; MAX_SPAN_GROUPS];
     let mut count = 0;
     let mut column = first;
     while column < last {
-        if previous[column] == next[column] { column += 1; continue; }
+        if previous[column] == next[column] {
+            column += 1;
+            continue;
+        }
         let start = column;
-        while column < last && previous[column] != next[column] { column += 1; }
+        while column < last && previous[column] != next[column] {
+            column += 1;
+        }
         plan.dirty_runs += 1;
         // Merging two spans across <=6 unchanged columns cannot cost more:
         // a separate command costs 8 bus bytes, whereas merging adds <=6 data
@@ -114,12 +399,18 @@ pub fn dirty_spans(previous: &[u8], next: &[u8], force: bool) -> SpanPlan {
             groups[count - 1].end = column as u8;
         } else {
             assert!(count < MAX_SPAN_GROUPS, "OLED span-group bound exceeded");
-            groups[count] = Span { start: start as u8, end: column as u8 };
+            groups[count] = Span {
+                start: start as u8,
+                end: column as u8,
+            };
             count += 1;
         }
     }
     plan.candidate_groups = count as u8;
-    if count == 1 { plan.push(single); return plan; }
+    if count == 1 {
+        plan.push(single);
+        return plan;
+    }
     // At most 64 original runs; after the safe merges there are at most 16
     // groups (one changed column + >=7 gap columns each), so <=136 candidates.
     let mut best = [0u16; MAX_SPAN_GROUPS + 1];
@@ -138,11 +429,17 @@ pub fn dirty_spans(previous: &[u8], next: &[u8], force: bool) -> SpanPlan {
             }
         }
     }
-    if best[count] >= single.cost().bus_bytes() { plan.push(single); return plan; }
+    if best[count] >= single.cost().bus_bytes() {
+        plan.push(single);
+        return plan;
+    }
     let mut end = count;
     while end != 0 {
         let start = starts[end] as usize;
-        plan.push(Span { start: groups[start].start, end: groups[end - 1].end });
+        plan.push(Span {
+            start: groups[start].start,
+            end: groups[end - 1].end,
+        });
         end = start;
     }
     plan.spans[..plan.len as usize].reverse();

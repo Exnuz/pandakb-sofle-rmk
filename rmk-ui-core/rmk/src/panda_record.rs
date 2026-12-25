@@ -1,21 +1,70 @@
 //! Power-loss-tolerant records stored in two independent 4096-byte pages.
-pub const PAYLOAD:usize=4038;
-pub const PAGE:usize=4096;
-pub fn crc(bytes:&[u8])->u32{let mut c=!0u32;for b in bytes{c^=*b as u32;for _ in 0..8{c=(c>>1)^(0xedb88320u32&0u32.wrapping_sub(c&1));}}!c}
-pub fn newer(a:u32,b:u32)->bool{a!=b&&a.wrapping_sub(b)<0x8000_0000}
+pub const PAYLOAD: usize = 4038;
+pub const PAGE: usize = 4096;
+pub fn crc(bytes: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for b in bytes {
+        c ^= *b as u32;
+        for _ in 0..8 {
+            c = (c >> 1) ^ (0xedb88320u32 & 0u32.wrapping_sub(c & 1));
+        }
+    }
+    !c
+}
+pub fn newer(a: u32, b: u32) -> bool {
+    a != b && a.wrapping_sub(b) < 0x8000_0000
+}
 
-pub const LIGHTING: Format = Format::new(*b"PC04", PAYLOAD);
+// PC04 header and the 4038-byte core stay backward readable. The old writer
+// left these 38 bytes erased; new records use a separately CRC-protected tail.
+pub const LIGHTING_TAIL_START: usize = 16 + PAYLOAD;
+pub const LIGHTING_TAIL_DATA: usize = 34;
+pub const LIGHTING_TAIL_BYTES: usize = PAGE - 4 - LIGHTING_TAIL_START;
+const _: () = core::assert!(LIGHTING_TAIL_BYTES == LIGHTING_TAIL_DATA + 4);
+pub const LEGACY_LIGHTING: Format = Format::new(*b"PC04", PAYLOAD);
+pub const LIGHTING: Format = Format {
+    magic: *b"PC04",
+    payload: PAYLOAD,
+    lighting_tail: true,
+};
+
+pub fn lighting_tail(buf: &[u8; PAGE]) -> Option<&[u8; LIGHTING_TAIL_DATA]> {
+    let tail = &buf[LIGHTING_TAIL_START..PAGE - 4];
+    let data: &[u8; LIGHTING_TAIL_DATA] = tail[..LIGHTING_TAIL_DATA].try_into().unwrap();
+    (data[30] & 0xf8 == 0xa8
+        && data[30] & 7 < 5
+        && crc(data) == u32::from_le_bytes(tail[LIGHTING_TAIL_DATA..].try_into().unwrap()))
+    .then_some(data)
+}
+pub fn seal_lighting_tail(buf: &mut [u8; PAGE], data: &[u8; LIGHTING_TAIL_DATA]) {
+    let tail = &mut buf[LIGHTING_TAIL_START..PAGE - 4];
+    tail[..LIGHTING_TAIL_DATA].copy_from_slice(data);
+    tail[LIGHTING_TAIL_DATA..].copy_from_slice(&crc(data).to_le_bytes());
+}
 
 #[derive(Clone, Copy)]
 pub struct Format {
     magic: [u8; 4],
     payload: usize,
+    lighting_tail: bool,
 }
 
 impl Format {
     pub const fn new(magic: [u8; 4], payload: usize) -> Self {
         core::assert!(payload <= PAGE - 20);
-        Self { magic, payload }
+        Self {
+            magic,
+            payload,
+            lighting_tail: false,
+        }
+    }
+
+    fn body_end(self) -> usize {
+        if self.lighting_tail {
+            PAGE - 4
+        } else {
+            (16 + self.payload).next_multiple_of(4)
+        }
     }
 
     fn checksum(self, buf: &[u8; PAGE]) -> u32 {
@@ -43,6 +92,9 @@ impl Format {
             || buf[8..12] != (self.payload as u32).to_le_bytes()
             || buf[PAGE - 4..] != [0; 4]
             || u32::from_le_bytes(buf[12..16].try_into().unwrap()) != self.checksum(buf)
+            || self.lighting_tail
+                && !buf[LIGHTING_TAIL_START..PAGE - 4].iter().all(|v| *v == 255)
+                && lighting_tail(buf).is_none()
         {
             return None;
         }
@@ -60,7 +112,11 @@ impl Format {
 
     #[cfg(feature = "storage")]
     pub async fn commit<F: embedded_storage_async::nor_flash::NorFlash>(
-        self, f: &mut F, base: u32, old: &mut [u8; PAGE], buf: &mut [u8; PAGE],
+        self,
+        f: &mut F,
+        base: u32,
+        old: &mut [u8; PAGE],
+        buf: &mut [u8; PAGE],
         snapshot: impl FnOnce(&mut [u8; PAGE]),
     ) -> bool {
         if f.read(base, old).await.is_err() || f.read(base + PAGE as u32, buf).await.is_err() {
@@ -79,13 +135,15 @@ impl Format {
         buf.fill(255);
         snapshot(buf);
         self.seal(buf, sequence);
-        if (a.is_some() || b.is_some()) && old[16..16 + self.payload] == buf[16..16 + self.payload] {
+        if (a.is_some() || b.is_some()) && old[16..self.body_end()] == buf[16..self.body_end()] {
             return true;
         }
-        let body_end = (16 + self.payload).next_multiple_of(4);
+        let body_end = self.body_end();
         if f.erase(target, target + PAGE as u32).await.is_err()
             || f.write(target, &buf[..body_end]).await.is_err()
-            || f.write(target + (PAGE - 4) as u32, &buf[PAGE - 4..]).await.is_err()
+            || f.write(target + (PAGE - 4) as u32, &buf[PAGE - 4..])
+                .await
+                .is_err()
             || f.read(target, old).await.is_err()
         {
             return false;
