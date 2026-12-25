@@ -30,6 +30,9 @@ Outputs are in `build/uf2/`, with checksums and a build manifest. UF2 family,
 block framing and address bounds are validated before packaging. The manifest
 records the exact core patch, recursive submodule commits and complete captured
 source digest. See [offline rebuild](OFFLINE_BUILD.md) for the complete source ZIP.
+The inherited empty `info.json` beside `keyboard.json` causes QMK metadata
+warnings; the captured build uses the existing `config.h`/`keyboard.json` values.
+They are retained here to preserve the reviewed board configuration.
 
 ## Backup, install and recovery
 
@@ -51,6 +54,7 @@ Firmware retains GPL notices, including Luna/HellSingCoder artwork and the
 authors named in source files. See LICENSE-QMK. Build helper code is MIT under
 LICENSE-TOOLS. No kolbenhans/qmk-webgui files are bundled. The independent
 editor is maintained in [tools/colors](../tools/colors/README.md).
+See [component credits](CREDITS.md) for upstream authors and source links.
 
 ## Сборка
 

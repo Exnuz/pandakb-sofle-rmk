@@ -73,14 +73,43 @@ class QmkProvenanceTests(unittest.TestCase):
             self.assertIn(build.OVERLAYS[0] + '/source.c', files)
 
     def test_submodule_commit_mismatch_rejected(self):
-        with mock.patch.object(build, 'git', return_value=b'+abcdef lib/submodule (heads/test)\n'):
+        with mock.patch.object(build, 'tree_gitlinks', side_effect=[{'lib/submodule': 'pinned'}]), mock.patch.object(build, 'index_gitlinks', return_value={'lib/submodule': 'pinned'}), mock.patch.object(build, 'git', return_value=b'different\n'):
             with self.assertRaisesRegex(ValueError, 'pinned gitlink'):
                 build.submodules(Path('.'))
 
     def test_dirty_pinned_submodule_rejected(self):
-        with mock.patch.object(build, 'git', side_effect=[b' abcdef lib/submodule (heads/test)\n', b' M source.c\n']):
+        with mock.patch.object(build, 'tree_gitlinks', return_value={'lib/submodule': 'pinned'}), mock.patch.object(build, 'index_gitlinks', return_value={'lib/submodule': 'pinned'}), mock.patch.object(build, 'git', side_effect=[b'pinned\n', b' M source.c\n']):
             with self.assertRaisesRegex(ValueError, 'Dirty QMK submodule'):
                 build.submodules(Path('.'))
+
+    def test_staged_gitlink_drift_cannot_redefine_the_pinned_parent_tree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            module, checkout = root / 'module', root / 'checkout'
+            for path in (module, checkout):
+                path.mkdir()
+                subprocess.run(['git', 'init', '-q'], cwd=path, check=True)
+                for key, value in (('user.name', 'Test'), ('user.email', 'test@example.com'), ('core.autocrlf', 'false')):
+                    subprocess.run(['git', 'config', key, value], cwd=path, check=True)
+            commits = []
+            for content in ('first', 'second'):
+                (module / 'source.c').write_text(content, encoding='utf-8')
+                subprocess.run(['git', 'add', '.'], cwd=module, check=True)
+                subprocess.run(['git', 'commit', '-qm', content], cwd=module, check=True)
+                commits.append(build.git(module, 'rev-parse', 'HEAD').decode().strip())
+            subprocess.run(['git', '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', str(module), 'lib/sub'], cwd=checkout, check=True)
+            subprocess.run(['git', 'checkout', '-q', commits[0]], cwd=checkout / 'lib/sub', check=True)
+            subprocess.run(['git', 'add', '.'], cwd=checkout, check=True)
+            subprocess.run(['git', 'commit', '-qm', 'pinned module'], cwd=checkout, check=True)
+            base = build.git(checkout, 'rev-parse', 'HEAD').decode().strip()
+            with mock.patch.object(build, 'BASE', base):
+                self.assertEqual(build.submodules(checkout), {'lib/sub': commits[0]})
+                subprocess.run(['git', 'checkout', '-q', commits[1]], cwd=checkout / 'lib/sub', check=True)
+                subprocess.run(['git', 'add', 'lib/sub'], cwd=checkout, check=True)
+                # This fools the former status-prefix check: status follows index.
+                self.assertTrue(build.git(checkout, 'submodule', 'status').startswith(b' '))
+                with self.assertRaisesRegex(ValueError, 'index differs from pinned gitlinks'):
+                    build.submodules(checkout)
 
     def test_uf2_storage_boundary_is_preserved(self):
         def block(address):
@@ -97,6 +126,13 @@ class QmkProvenanceTests(unittest.TestCase):
         for version in ('12.2.1', '12.3.0', '13.2.0'):
             with self.subTest(version=version), mock.patch.object(build.subprocess, 'check_output', side_effect=[identity + '\n', version + '\n']), self.assertRaisesRegex(SystemExit, 'ARM GCC 12.2.0'):
                 build.check_compiler('gcc')
+
+
+    def test_inherited_make_flags_cannot_override_verified_compiler(self):
+        build.check_build_environment({'PATH': 'toolchain', 'PANDA_BUILD_ID': 'caller value will be overridden'})
+        for name in ('MAKEFLAGS', 'MFLAGS', 'MAKEOVERRIDES', 'MAKEFILES', 'GNUMAKEFLAGS'):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                build.check_build_environment({name: 'CC=unverified-compiler OPT_DEFS=-DUNREVIEWED'})
 
 
 if __name__ == '__main__':

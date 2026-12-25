@@ -29,7 +29,7 @@ def run(*args, cwd=None, env=None):
 
 
 def git(checkout, *args):
-    return subprocess.check_output(['git', *args], cwd=checkout)
+    return subprocess.check_output(['git', '-c', 'core.longpaths=true', *args], cwd=checkout)
 
 
 def overlay_files(root=None):
@@ -72,17 +72,55 @@ def expected_patch_files(checkout):
         return {name: canonical((directory / name).read_bytes()) for name in paths}
 
 
+def tree_gitlinks(repository, commit):
+    links = {}
+    for record in git(repository, 'ls-tree', '-r', '-z', commit).split(b'\0'):
+        if not record:
+            continue
+        metadata, raw_name = record.split(b'\t', 1)
+        mode, kind, object_id = metadata.decode('ascii').split()
+        if mode == '160000':
+            links[raw_name.decode('utf-8')] = object_id
+    return links
+
+
+def index_gitlinks(repository):
+    links = {}
+    for record in git(repository, 'ls-files', '--stage', '-z').split(b'\0'):
+        if not record:
+            continue
+        metadata, raw_name = record.split(b'\t', 1)
+        mode, object_id, stage = metadata.decode('ascii').split()
+        if mode == '160000':
+            if stage != '0':
+                raise ValueError('Unmerged QMK submodule gitlink')
+            links[raw_name.decode('utf-8')] = object_id
+    return links
+
+
 def submodules(checkout):
     result = {}
-    for line in git(checkout, 'submodule', 'status', '--recursive').decode('utf-8').splitlines():
-        if not line.startswith(' '):
-            raise ValueError('QMK submodule is uninitialized or differs from its pinned gitlink: ' + line)
-        commit, name = line[1:].split()[:2]
-        if Path(name).is_absolute() or '..' in Path(name).parts:
-            raise ValueError('Unsafe submodule path')
-        if git(checkout / name, 'status', '--porcelain', '--untracked-files=no').strip():
-            raise ValueError(f'Dirty QMK submodule: {name}')
-        result[name] = commit
+
+    def visit(repository, commit, prefix=''):
+        # `git submodule status` follows the mutable index, not the pinned
+        # parent commit. Compare both the index and actual HEAD to Git trees.
+        expected = tree_gitlinks(repository, commit)
+        if index_gitlinks(repository) != expected:
+            raise ValueError(f'QMK submodule index differs from pinned gitlinks: {prefix or "."}')
+        for name, pinned in sorted(expected.items()):
+            if Path(name).is_absolute() or '..' in Path(name).parts:
+                raise ValueError('Unsafe submodule path')
+            module = repository / name
+            full_name = prefix + name
+            actual = git(module, 'rev-parse', 'HEAD').decode('ascii').strip()
+            if actual != pinned:
+                raise ValueError(f'QMK submodule differs from its pinned gitlink: {full_name}')
+            if git(module, 'status', '--porcelain', '--untracked-files=no').strip():
+                raise ValueError(f'Dirty QMK submodule: {full_name}')
+            result[full_name] = pinned
+            visit(module, pinned, full_name + '/')
+
+    visit(checkout, BASE)
     return result
 
 
@@ -177,6 +215,13 @@ def validate_uf2(data):
         raise SystemExit('Empty or overlapping UF2')
 
 
+def check_build_environment(environ):
+    for key in ('CFLAGS', 'LDFLAGS', 'OPT_DEFS', 'EXTRAFLAGS', 'QMK_USERSPACE', 'QMK_USERSPACE_PATH',
+                'MAKEFLAGS', 'MFLAGS', 'MAKEOVERRIDES', 'MAKEFILES', 'GNUMAKEFLAGS'):
+        if environ.get(key):
+            raise ValueError(f'Remove inherited {key} before a release build; use --jobs for parallelism.')
+
+
 def check_compiler(compiler_path):
     compiler = subprocess.check_output([compiler_path, '--version'], text=True).splitlines()[0]
     version = subprocess.check_output([compiler_path, '-dumpfullversion'], text=True).strip()
@@ -207,9 +252,7 @@ def main():
         provenance = describe_checkout(checkout)
         if args.prepare_only:
             return
-        for key in ('CFLAGS', 'LDFLAGS', 'OPT_DEFS', 'EXTRAFLAGS', 'QMK_USERSPACE', 'QMK_USERSPACE_PATH'):
-            if os.environ.get(key):
-                raise ValueError(f'Remove inherited {key} before a release build.')
+        check_build_environment(os.environ)
         compiler_path = shutil.which('arm-none-eabi-gcc')
         if not compiler_path:
             raise ValueError('ARM GCC 12.2.0 is required')
