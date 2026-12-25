@@ -135,5 +135,27 @@ class QmkProvenanceTests(unittest.TestCase):
                 build.check_build_environment({name: 'CC=unverified-compiler OPT_DEFS=-DUNREVIEWED'})
 
 
+    def test_archive_ignores_host_autocrlf_for_non_utf8_text(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repository = Path(directory)
+            subprocess.run(['git', 'init', '-q'], cwd=repository, check=True)
+            subprocess.run(['git', 'config', 'core.autocrlf', 'false'], cwd=repository, check=True)
+            text = b'/* caf\xe9 */\nint value;\n'
+            binary = b'binary\0\r\n'
+            (repository / '.gitattributes').write_bytes(b'*.c text\n*.bin -text\n')
+            (repository / 'source.c').write_bytes(text)
+            (repository / 'data.bin').write_bytes(binary)
+            subprocess.run(['git', 'add', '.'], cwd=repository, check=True)
+            subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'non UTF8 input'], cwd=repository, check=True)
+            snapshots = []
+            for setting in ('true', 'false'):
+                subprocess.run(['git', 'config', 'core.autocrlf', setting], cwd=repository, check=True)
+                snapshots.append(build.git_archive(repository, 'HEAD'))
+            self.assertEqual(snapshots[0], snapshots[1])
+            self.assertEqual(snapshots[0]['source.c'], text)
+            self.assertEqual(snapshots[0]['data.bin'], binary)
+            self.assertEqual(snapshots[0].modes, snapshots[1].modes)
+
+
 if __name__ == '__main__':
     unittest.main()

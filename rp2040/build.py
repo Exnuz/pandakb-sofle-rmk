@@ -153,7 +153,10 @@ class SourceSnapshot(dict):
 
 
 def git_archive(checkout, commit):
-    raw = git(checkout, 'archive', '--format=zip', commit)
+    # Archive conversion otherwise inherits the host's core.autocrlf/core.eol
+    # policy, including for non-UTF8 text which canonical() must not rewrite.
+    raw = git(checkout, '-c', 'core.autocrlf=false', '-c', 'core.eol=lf',
+              'archive', '--format=zip', commit)
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         files = SourceSnapshot()
         for item in archive.infolist():

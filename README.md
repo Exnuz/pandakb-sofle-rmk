@@ -7,6 +7,8 @@ The [software audit](docs/SOFTWARE_AUDIT_RC8_3.md) records independent findings
 against the local RC8.3 candidate and proposed corrections.
 
 UI RC8.4 is the software-audit candidate for the nRF52840 profile below.
+[Download the separate candidate packages](https://github.com/Exnuz/pandakb-sofle-rmk/releases/tag/ui-rc8.4)
+and select the controller/role described in the tables below.
 It includes receiver recovery, consistent lighting controls, and a separate
 color editor with verified writes. Hardware acceptance remains pending.
 See [audit results](docs/SOFTWARE_AUDIT_RC8_4.md), [credits](ACKNOWLEDGEMENTS.md)
