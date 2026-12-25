@@ -18,7 +18,7 @@ from release_io import (sha, canonical, files_digest, exclusive_lock, atomic_wri
 
 ROOT = Path(__file__).resolve().parent
 BASE = 'dd43959ae5c08d8a28d38a1acf7b04e86b14a344'
-GCC_VERSION = '12.2.1'
+GCC_VERSION = '12.2.0'
 BUILD_ID = '0xC02012'
 FILENAME = 'PandaKB_Sofle_RP2040_QMK_COLORS_RC1_1.uf2'
 OVERLAYS = ('keyboards/pandakb/sofle', 'modules/kolbenhans/key_colors')
@@ -177,6 +177,14 @@ def validate_uf2(data):
         raise SystemExit('Empty or overlapping UF2')
 
 
+def check_compiler(compiler_path):
+    compiler = subprocess.check_output([compiler_path, '--version'], text=True).splitlines()[0]
+    version = subprocess.check_output([compiler_path, '-dumpfullversion'], text=True).strip()
+    if version != GCC_VERSION:
+        raise SystemExit(f'This candidate is pinned to ARM GCC {GCC_VERSION}')
+    return compiler, version
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--checkout', type=Path, default=ROOT / 'build/qmk')
@@ -204,11 +212,8 @@ def main():
                 raise ValueError(f'Remove inherited {key} before a release build.')
         compiler_path = shutil.which('arm-none-eabi-gcc')
         if not compiler_path:
-            raise ValueError('ARM GCC 12.2.1 is required')
-        compiler = subprocess.check_output([compiler_path, '--version'], text=True).splitlines()[0]
-        version = subprocess.check_output([compiler_path, '-dumpfullversion'], text=True).strip()
-        if version != GCC_VERSION:
-            raise SystemExit('This candidate is pinned to ARM GCC 12.2.1')
+            raise ValueError('ARM GCC 12.2.0 is required')
+        compiler, version = check_compiler(compiler_path)
         files = source_snapshot(checkout, provenance)
         snapshot_hash = files_digest(files)
         snapshot_modes_hash = files_digest({name: str(mode).encode('ascii') for name, mode in files.modes.items()})

@@ -8,7 +8,7 @@ The **complete-qmk-source.zip** contains the captured core, all pinned recursive
 submodules, the applied patch, the board/module overlay and the recipe under
 `pandakb-source-recipe/`. To compile these expanded sources without fetching Git
 repositories, use QMK MSYS or Linux with the documented QMK Python dependencies,
-GNU Make and ARM GCC **12.2.1**. From the extracted source root:
+GNU Make and ARM GCC **12.2.0**. From the extracted source root:
 
 ```sh
 export QMK_HOME="$PWD"

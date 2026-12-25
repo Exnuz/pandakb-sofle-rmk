@@ -90,5 +90,14 @@ class QmkProvenanceTests(unittest.TestCase):
             build.validate_uf2(block(0x101F6000))
 
 
+    def test_exact_reviewed_compiler_version_is_required(self):
+        identity = 'arm-none-eabi-gcc (MSYS2) 12.2.0'
+        with mock.patch.object(build.subprocess, 'check_output', side_effect=[identity + '\n', '12.2.0\n']):
+            self.assertEqual(build.check_compiler('gcc'), (identity, '12.2.0'))
+        for version in ('12.2.1', '12.3.0', '13.2.0'):
+            with self.subTest(version=version), mock.patch.object(build.subprocess, 'check_output', side_effect=[identity + '\n', version + '\n']), self.assertRaisesRegex(SystemExit, 'ARM GCC 12.2.0'):
+                build.check_compiler('gcc')
+
+
 if __name__ == '__main__':
     unittest.main()

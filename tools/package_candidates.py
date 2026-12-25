@@ -60,6 +60,28 @@ def firmware_snapshot(root):
     return manifest, files
 
 
+def candidate_zip(files):
+    if not hasattr(files, 'modes'):
+        return zip_bytes(files)
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+        for name, content in sorted(files.items()):
+            if name.startswith('/') or '\\' in name or any(part in ('..', '') for part in name.split('/')):
+                raise ValueError(f'Unsafe archive name: {name}')
+            info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            info.create_system = 3  # Unix file modes must survive ZIP creation on Windows.
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = files.modes.get(name, 0o100644) << 16
+            archive.writestr(info, content)
+    data = buffer.getvalue()
+    verify_zip(data, files)
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        for info in archive.infolist():
+            if info.create_system != 3 or info.external_attr >> 16 != files.modes.get(info.filename, 0o100644):
+                raise ValueError('Source ZIP file modes differ from the captured snapshot')
+    return data
+
+
 def binary_notice_files(recipe):
     required = {'LICENSE-QMK', 'LICENSE-TOOLS', 'HARDWARE.md', 'RECOVERY_EN.md', 'RECOVERY_RU.md'}
     if not required.issubset(recipe):
@@ -97,17 +119,7 @@ def main():
         records = []
 
         def add(name, files):
-            if hasattr(files, 'modes'):
-                buffer = io.BytesIO()
-                with zipfile.ZipFile(buffer, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
-                    for entry, content in sorted(files.items()):
-                        info = zipfile.ZipInfo(entry, date_time=(1980, 1, 1, 0, 0, 0))
-                        info.compress_type = zipfile.ZIP_DEFLATED
-                        info.external_attr = files.modes.get(entry, 0o100644) << 16
-                        archive.writestr(info, content)
-                data = buffer.getvalue()
-            else:
-                data = zip_bytes(files)
+            data = candidate_zip(files)
             verify_zip(data, files)
             outputs[name] = data
             records.append({'file': name, 'sha256': sha(data), 'bytes': len(data)})

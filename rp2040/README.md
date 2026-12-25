@@ -14,7 +14,7 @@ operations are therefore not protected by a physical Vial unlock sequence.
 ## Build
 
 Use QMK MSYS or Linux with Vial-QMK build dependencies, Python 3.11+, Git,
-GNU Make and ARM GCC 12.2.1. Run in that environment with its compiler on PATH.
+GNU Make and ARM GCC 12.2.0. Run in that environment with its compiler on PATH.
 
 ```sh
 python build.py --checkout /short/path/panda-qmk
@@ -54,7 +54,7 @@ editor is maintained in [tools/colors](../tools/colors/README.md).
 
 ## Сборка
 
-Используйте Python 3.11+, Git и среду QMK с ARM GCC 12.2.1. Команда выше создаёт
+Используйте Python 3.11+, Git и среду QMK с ARM GCC 12.2.0. Команда выше создаёт
 отдельную рабочую копию фиксированной версии. Готовые файлы, manifest и суммы
 появятся в build/uf2. Прошивка одинаковая для обеих половинок RP2040.
 Перед обновлением сохраните полный `.vil` и цвета. Порядок восстановления

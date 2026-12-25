@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+import io
+import zipfile
 from pathlib import Path
 import tempfile
 import unittest
@@ -33,6 +35,22 @@ class CandidateTests(unittest.TestCase):
         del recipe['RECOVERY_RU.md']
         with self.assertRaisesRegex(ValueError, 'missing licence/hardware/recovery'):
             package.binary_notice_files(recipe)
+
+
+    def test_complete_source_zip_declares_unix_and_preserves_executable_bits(self):
+        files = package.qmk.SourceSnapshot()
+        files['util/build.sh'] = b'#!/bin/sh\n'
+        files.modes['util/build.sh'] = 0o100755
+        files['pandakb-source-recipe/README.md'] = b'new metadata uses regular default mode'
+        data = package.candidate_zip(files)
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            info = archive.getinfo('util/build.sh')
+            self.assertEqual(info.create_system, 3)
+            self.assertEqual(info.external_attr >> 16, 0o100755)
+            self.assertEqual(archive.getinfo('pandakb-source-recipe/README.md').external_attr >> 16, 0o100644)
+        plain = package.candidate_zip({'README.md': b'documentation'})
+        with zipfile.ZipFile(io.BytesIO(plain)) as archive:
+            self.assertEqual(archive.getinfo('README.md').create_system, 3)
 
 
 if __name__ == '__main__':

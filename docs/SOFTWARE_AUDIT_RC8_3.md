@@ -1,5 +1,8 @@
 # Software audit of the local RC8.3 candidate
 
+Historical baseline. See the [RC8.4 follow-up](SOFTWARE_AUDIT_RC8_4.md) for
+implemented corrections and the current verification limits.
+
 ## Scope and evidence
 
 Three independent agents reviewed firmware runtime behavior, the independent
