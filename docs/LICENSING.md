@@ -1,5 +1,12 @@
 # Release licensing decisions
 
+RC8.2 update. The user authorized replacing Luna. The current assets.rs
+contains newly drawn Panda Face frames and original geometric layer tiles,
+generated from the included Python source under MIT. This replaces both Luna
+and BASE/RAISE/LOWER/ADJUST QMK artwork in this variant. Earlier descriptions
+below are historical review context. render.rs and ui.rs still carry GPL
+headers, so application licensing remains under review.
+
 ## Existing source
 
 The application currently declares GPL-2.0-or-later. RMK's retained code stays

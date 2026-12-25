@@ -39,6 +39,7 @@ fn block_on<T>(f:impl Future<Output=T>)->T{let mut f=std::pin::pin!(f);let w=std
 fn key(row:u8,col:u8,pressed:bool)->event::KeyboardEvent{event::KeyboardEvent{pos:event::KeyboardEventPos::Key(event::KeyPos{row,col}),pressed}}
 fn image(path:&str,f:&render::Frame){let mut bytes=b"P4\n32 128\n".to_vec();for y in 0..128{for byte in 0..4{let mut b=0;for bit in 0..8{let x=byte*8+bit;let on=f.pixels[(y/8)*32+x]&(1<<(y%8))!=0;if !on{b|=1<<(7-bit)}}bytes.push(b);}}std::fs::write(path,bytes).unwrap();}
 fn main(){
+ assert_eq!(pixel_font::glyph('.'),(1,[0,0,0,0,1]),"Release separator must be visible");
  assert_eq!(menu::RGB.load(Relaxed),3,"Default must be dim white");
  assert_eq!(block_on(menu::intercept(key(1,1,true))),0);
  // EC11 is fully passed through, including a five-second press.

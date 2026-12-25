@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Approved 32x128 design, with the preserved PandaKB/QMK pet and layer assets.
+// Approved 32x128 layout, with original Panda Face and geometric layer tiles.
 use super::{assets,pixel_font::glyph};
 use core::fmt::Write;
 use super::types::{ble::BleState, connection::{ConnectionStatus, ConnectionType}};

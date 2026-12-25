@@ -1,5 +1,11 @@
 # PandaKB Sofle RMK
 
+UI RC8.2 replaces Luna and the QMK layer artwork with original Panda Face
+sprites and geometric tiles. Their source is `firmware/generate_assets.py`,
+with MIT terms in licenses/ORIGINAL-ASSETS-MIT.txt.
+The [source provenance analysis](docs/RC8.2-PROVENANCE.md) records the remaining
+GPL application declarations and the owner-reported shared-power result.
+
 UI RC8.1 release preparation adds read-only color capabilities for the independent
 PandaKB Colors editor. RP2040/Vial-QMK is a separate package. Existing UI RC8
 display behavior and storage build hashes are retained. The candidate requires
@@ -10,7 +16,7 @@ Experimental RMK firmware for the PandaKB Sofle with nice!nano v2–compatible n
 
 ## OLED displays
 
-![Left status display, right typing-speed display and the connection menu](docs/oled-preview.png)
+![Left status display, right typing-speed display and the connection menu](docs/panda-face-preview.png)
 
 *Firmware-rendered preview of the left display, right display and connection menu.*
 
@@ -43,9 +49,9 @@ Run `python tools/test_build_provenance.py` to check this safeguard.
 
 | Board | Firmware |
 | --- | --- |
-| Left half | `PandaKB_Sofle_LEFT_UI_RC8_1.uf2` |
-| Right half | `PandaKB_Sofle_RIGHT_UI_RC8_1.uf2` |
-| USB receiver | `PandaKB_Sofle_RECEIVER_UI_RC8_1.uf2` |
+| Left half | `PandaKB_Sofle_LEFT_UI_RC8_2.uf2` |
+| Right half | `PandaKB_Sofle_RIGHT_UI_RC8_2.uf2` |
+| USB receiver | `PandaKB_Sofle_RECEIVER_UI_RC8_2.uf2` |
 
 1. Back up your layout in Vial using **File → Save current layout**.
 2. Connect each board individually and double-press Reset to open the `NICENANO` drive.

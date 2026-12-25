@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 APP_START = 0x1000
 APP_END = 0xE0000
 UF2_FAMILY = 0xADA52840
-RELEASE = "UI_RC8_1"
+RELEASE = "UI_RC8_2"
 
 
 def source_hash(root):
@@ -131,7 +131,7 @@ def main():
             data = bytes(memory.get(address, 255) for address in range(APP_START, max(memory) + 1))
             if struct.pack("<I", int(build_hash, 16)) not in data:
                 raise ValueError(f"Unexpected storage build hash for {role}")
-            if role != "RECEIVER" and b"UI RC8" not in data:
+            if role != "RECEIVER" and b"RC8.2" not in data:
                 raise ValueError(f"Unexpected display version for {role}")
             uf2 = make_uf2(memory)
             out = args.out / f"PandaKB_Sofle_{role}_{RELEASE}.uf2"

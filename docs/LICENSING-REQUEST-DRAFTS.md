@@ -1,5 +1,9 @@
 # Licensing request drafts
 
+Historical drafts. The owner selected original replacement artwork, implemented
+in RC8.2. The Luna permission draft is retained for reference and is no longer
+the selected action. See RC8.2-PROVENANCE.md for the current review.
+
 These are local drafts for the project owner's review. The proposed recipients
 have not been contacted by these drafts. No additional permission has been
 received. Existing licenses remain in effect.
