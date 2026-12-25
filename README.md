@@ -1,5 +1,11 @@
 # PandaKB Sofle RMK
 
+See [acknowledgements and source lineage](ACKNOWLEDGEMENTS.md) for upstream
+authors, references and component credits.
+
+The [software audit](docs/SOFTWARE_AUDIT_RC8_3.md) records independent findings
+against the local RC8.3 candidate and proposed corrections.
+
 UI RC8.3 uses MIT for the original application, with the Nordic components
 retaining their separate terms. The complete binary package includes all
 license notices. See [license scope](LICENSE-SCOPE.md) and
