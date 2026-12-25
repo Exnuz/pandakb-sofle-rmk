@@ -24,10 +24,24 @@ essential. Requests are serialized. Read responses must match subcommand,
 layer, offset and count. Timeout invalidates the session. Simultaneous Vial
 and editor access is unsupported on the shared interface.
 
-The editor validates the full project before writes, sends RGB in 9-LED blocks,
-uses single-LED flag writes for both adapters, reads back the complete live
-palette, then activates it. Save is a separate user action. A successful live
-readback does not establish flash persistence or second-half delivery.
+The editor validates the full project before writes and sends changed RGB/blink
+blocks of up to 9 LEDs. QMK flag writes are single-LED; RMK flag writes are counted
+chunks of up to 27 LEDs. Full Apply reads back the complete live palette and then
+activates it. The optional local-development Preview reads back only the blocks
+it changed, then activates. Unchanged fields in that preview remain a cached
+baseline, not a new verification of every device entry.
+
+Save is a separate user action. In local RC8.5 it rereads the complete palette
+after either Preview or Apply, compares it to the captured project, and sends A6
+only on a complete match. Failure invalidates the session without automatically
+repairing the palette or retrying flash writes. This is not an atomic transaction
+with independent clients: keep Vial closed. A live readback and A6 acknowledgement
+do not establish physical flash persistence or second-half delivery.
+
+Transport diagnostics retain counters and at most 64 successful round-trip timing
+samples. They do not retain raw reports or typed text. The USB endpoint role and
+the color target role are separate: a receiver PID can forward capabilities from
+LEFT. Capabilities v1 do not identify the exact installed firmware revision.
 
 AC response bytes 0–11 are `02 AC 50 43 4F 4C 01 platform role 08 48 01`.
 Platform 1 is QMK and 2 is RMK. Role 0 means hardware-handed QMK and 1 means

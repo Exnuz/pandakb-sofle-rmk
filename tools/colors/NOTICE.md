@@ -15,3 +15,8 @@ was extracted from the prepared Vial-QMK Panda Sofle RGB metadata, with the
 same mapping independently compared against the prepared RMK metadata.
 
 Firmware source and its licenses remain in the separate platform packages.
+
+The legacy import module is an independent conversion of the historical
+`webgui-key-colors-v1` exported data schema. Only the schema and field semantics
+were examined for compatibility. No historical editor implementation or assets
+are redistributed by that converter. See LEGACY-FORMAT.md.

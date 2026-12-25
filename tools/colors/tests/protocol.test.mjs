@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { profiles, newProject, validateProject, Transport, Colors } from '../web/protocol.mjs';
+import { profiles, newProject, validateProject, Transport, Colors, changedBlocks } from '../web/protocol.mjs';
 
 class Device extends EventTarget {
   constructor(platform) {
@@ -192,3 +192,306 @@ test('strict import rejects foreign maps, malformed layers and flags before muta
   reordered.layers[0][0] = { flags: 0, blink: [0, 0, 0], rgb: [32, 32, 32] };
   assert.deepEqual(validateProject(reordered), newProject('qmk'));
 });
+
+
+for (const platform of ['qmk', 'rmk']) {
+  test(`${platform} preview uses only changed block SET/GET plus activation, unchanged costs zero after activation`, async () => {
+    const device = new Device(platform), colors = new Colors(new Transport(device), platform);
+    await colors.identify();
+    const project = newProject(platform);
+    device.requests.length = 0;
+    await colors.preview(project);
+    assert.deepEqual(device.requests.map(r => r.slice(0, 2)), [[2, 0xa4]]);
+    device.requests.length = 0;
+    await colors.preview(project);
+    assert.equal(device.requests.length, 0);
+    project.layers[0][0].rgb = [9, 8, 7];
+    await colors.preview(project);
+    assert.deepEqual(device.requests.map(r => r.slice(0, 5)), [[2, 0xa5, 0, 0, 9], [2, 0xa7, 0, 0, 9], [2, 0xa4, 0, 0, 0]]);
+    assert.deepEqual(device.project, project);
+    assert.equal(colors.getDiagnostics().canSave, true);
+    assert.equal(colors.getDiagnostics().lastOperation.verification, 'changed-blocks');
+    assert.equal(colors.getDiagnostics().lastOperation.changedBlocks, 1);
+    // Save re-reads every palette field, even after a three-exchange preview.
+    device.requests.length = 0;
+    await colors.save(project);
+    assert.equal(device.requests.length, 153);
+    assert.equal(device.requests.at(-1)[1], 0xa6);
+    assert.ok(device.requests.slice(0, -1).every(r => [0xa7, 0xa9, 0xab].includes(r[1])));
+    assert.equal(colors.getDiagnostics().lastOperation.verification, 'full-palette');
+  });
+
+  test(`${platform} preview verifies RGB, blink and exact flag wire formats without changing other fields`, async () => {
+    const device = new Device(platform), colors = new Colors(new Transport(device), platform);
+    await colors.identify();
+    const project = newProject(platform);
+    project.layers[0][0].rgb = [11, 12, 13];
+    project.layers[3][44].blink = [21, 22, 23];
+    project.layers[7][71].flags = 15;
+    device.requests.length = 0;
+    await colors.preview(project);
+    assert.equal(device.requests.length, 7);
+    assert.deepEqual(device.project, project);
+    const flags = device.requests.filter(r => r[1] === 0xa8 || r[1] === 0xa9);
+    assert.deepEqual(flags.map(r => r.slice(0, 5)), platform === 'qmk'
+      ? [[2, 0xa8, 7, 71, 15], [2, 0xa9, 7, 71, 1]]
+      : [[2, 0xa8, 7, 54, 18], [2, 0xa9, 7, 54, 18]]);
+    assert.equal(colors.getDiagnostics().lastOperation.changedBlocks, 3);
+  });
+
+  for (const command of [0xa5, 0xaa, 0xa8]) {
+    test(`${platform} preview mismatch for ${command.toString(16)} stops without retries, activation or Save`, async () => {
+      const device = new Device(platform), colors = new Colors(new Transport(device), platform);
+      await colors.identify();
+      const project = newProject(platform), key = command === 0xa5 ? 'rgb' : command === 0xaa ? 'blink' : 'flags';
+      project.layers[0][0][key] = key === 'flags' ? 3 : [1, 2, 3];
+      const send = device.sendReport.bind(device);
+      device.sendReport = async (id, request) => {
+        if (request[1] !== command) return send(id, request);
+        device.requests.push(Array.from(request));
+        // Device ACKs the write but deliberately leaves its palette unchanged.
+        const event = new Event('inputreport'); event.data = new DataView(request.slice().buffer); device.dispatchEvent(event);
+      };
+      device.requests.length = 0;
+      await assert.rejects(colors.preview(project), /Preview readback mismatch/);
+      assert.equal(device.requests.filter(r => r[1] === command).length, 1);
+      assert.equal(device.requests.length, 2);
+      assert.equal(colors.verified, false);
+      assert.equal(colors.snapshot, undefined);
+      assert.equal(colors.appliedSnapshot, undefined);
+      assert.equal(colors.getDiagnostics().canSave, false);
+      assert.equal(colors.getDiagnostics().lastOperation.status, 'failed');
+      const count = device.requests.length;
+      await assert.rejects(colors.save(project), /Apply and verify/);
+      await assert.rejects(colors.preview(project), /Identify and read/);
+      assert.equal(device.requests.length, count);
+    });
+  }
+
+  for (const method of ['apply', 'preview']) {
+    test(`${platform} Save detects an external writer after ${method}, reads all fields and never persists a mismatch`, async () => {
+      const device = new Device(platform), colors = new Colors(new Transport(device), platform);
+      await colors.identify();
+      const project = newProject(platform); project.layers[0][0].rgb = [1, 2, 3];
+      await colors[method](project);
+      // A different client changes a field outside the preview's changed block.
+      device.project.layers[7][71].blink = [90, 91, 92];
+      device.requests.length = 0;
+      const writes = device.writes;
+      await assert.rejects(colors.save(project), /Live palette changed/);
+      assert.equal(device.requests.length, 152);
+      assert.ok(device.requests.every(r => [0xa7, 0xa9, 0xab].includes(r[1])));
+      assert.equal(device.writes, writes);
+      assert.equal(colors.getDiagnostics().canSave, false);
+      assert.equal(colors.verified, false);
+      await assert.rejects(colors.save(project), /Apply and verify/);
+      assert.equal(device.requests.length, 152);
+    });
+  }
+
+  test(`${platform} palette operations reject competing callers while preserving the active session`, async () => {
+    const device = new Device(platform), colors = new Colors(new Transport(device), platform);
+    await colors.identify();
+    const project = newProject(platform); project.layers[0][0].rgb = [4, 5, 6];
+    const expected = structuredClone(project), send = device.sendReport.bind(device);
+    let release, entered;
+    const gate = new Promise(resolve => { release = resolve; });
+    const started = new Promise(resolve => { entered = resolve; });
+    device.sendReport = async (id, request) => {
+      if (request[1] === 0xa5) { entered(); await gate; }
+      return send(id, request);
+    };
+    device.requests.length = 0;
+    const pending = colors.preview(project);
+    await started;
+    project.layers[0][0].rgb = [100, 101, 102];
+    await assert.rejects(colors.preview(project), /in progress/);
+    await assert.rejects(colors.apply(project), /in progress/);
+    await assert.rejects(colors.save(expected), /in progress/);
+    await assert.rejects(colors.identify(), /in progress/);
+    await assert.rejects(colors.read(), /in progress/);
+    assert.equal(colors.getDiagnostics().lastOperation.name, 'preview');
+    assert.equal(colors.getDiagnostics().lastOperation.status, 'running');
+    release(); await pending;
+    assert.deepEqual(device.project, expected);
+    assert.equal(device.requests.length, 3);
+    assert.equal(colors.getDiagnostics().canSave, true);
+    await colors.save(expected);
+  });
+}
+
+test('differential block planning is pure and keeps complete bounded flag blocks', () => {
+  const baseline = newProject('rmk'), project = structuredClone(baseline);
+  project.layers[7][71].flags = 1;
+  const before = JSON.stringify({ project, baseline });
+  const blocks = changedBlocks(project, baseline, 'rmk');
+  assert.equal(blocks.length, 1);
+  assert.deepEqual([blocks[0].layer, blocks[0].offset, blocks[0].count], [7, 54, 18]);
+  assert.equal(JSON.stringify({ project, baseline }), before);
+  blocks[0].values[17] = 9;
+  assert.equal(project.layers[7][71].flags, 1);
+});
+
+test('transport diagnostics are bounded metadata and retain stable median/p95 of the latest 64 successful RTTs', async () => {
+  const device = new EventTarget(); let time = 0, count = 0;
+  device.sendReport = async (id, request) => {
+    time += ++count;
+    const event = new Event('inputreport'); event.data = new DataView(request.slice().buffer); device.dispatchEvent(event);
+  };
+  const transport = new Transport(device, 2500, () => time);
+  assert.equal(transport.getDiagnostics().requests, 0);
+  for (let i = 0; i < 70; i++) await transport.exchange([2, 0xa4], r => r[0] === 2 && r[1] === 0xa4);
+  const diagnostics = transport.getDiagnostics();
+  assert.equal(diagnostics.requests, 70);
+  assert.equal(diagnostics.successes, 70);
+  assert.equal(diagnostics.pending, 0);
+  assert.equal(diagnostics.rttSamples, 64);
+  assert.equal(diagnostics.rttMedianMs, 38.5);
+  assert.equal(diagnostics.rttP95Ms, 67);
+  assert.equal(transport.samples.length, 64);
+  assert.ok(Object.values(diagnostics).every(value => value === null || typeof value === 'number'));
+  diagnostics.requests = 9999;
+  assert.equal(transport.getDiagnostics().requests, 70);
+});
+
+test('transport diagnostics count stale success/FF, short reports, timeouts, rejections and send failures once', async () => {
+  const device = new EventTarget();
+  const emit = bytes => { const event = new Event('inputreport'); event.data = new DataView(bytes.buffer); device.dispatchEvent(event); };
+  device.sendReport = async (id, request) => {
+    emit(new Uint8Array(4));
+    const stale = request.slice(); stale[5] = 99; emit(stale);
+    stale[0] = 255; emit(stale);
+    emit(request);
+    throw new Error('Late send rejection after reply must not double count');
+  };
+  const colors = new Colors(new Transport(device), 'rmk');
+  await colors.chunk(0xa5, 0, 0, 1, [1, 2, 3]);
+  await new Promise(resolve => setImmediate(resolve));
+  let diagnostics = colors.transport.getDiagnostics();
+  assert.equal(diagnostics.ignoredReplies, 3);
+  assert.equal(diagnostics.successes, 1);
+  assert.equal(diagnostics.sendErrors, 0);
+  device.sendReport = async () => {};
+  await assert.rejects(colors.transport.exchange([2, 0xa4], r => r[0] === 2 && r[1] === 0xa4, 5), /timeout/);
+  emit(new Uint8Array(4)); // No active listener: idle HID traffic is not recorded.
+  device.sendReport = async (id, request) => { const error = request.slice(); error[0] = 255; emit(error); };
+  await assert.rejects(colors.transport.exchange([2, 0xa4], r => r[0] === 2 && r[1] === 0xa4), /rejected/);
+  device.sendReport = async () => { throw new Error('send failed'); };
+  await assert.rejects(colors.transport.exchange([2, 0xa4], r => r[0] === 2 && r[1] === 0xa4), /send failed/);
+  diagnostics = colors.transport.getDiagnostics();
+  assert.deepEqual([diagnostics.requests, diagnostics.successes, diagnostics.timeouts, diagnostics.rejections, diagnostics.sendErrors, diagnostics.ignoredReplies, diagnostics.pending], [4, 1, 1, 1, 1, 3, 0]);
+});
+
+test('diagnostics do not query private USB fields or store palette/report contents before or after identification', async () => {
+  const device = new Device('qmk');
+  for (const key of ['serialNumber', 'productName', 'manufacturerName']) Object.defineProperty(device, key, { get() { throw new Error('Private USB data must not be read'); } });
+  const colors = new Colors(new Transport(device), 'qmk');
+  assert.equal(colors.getDiagnostics().transport.requests, 0);
+  assert.equal(colors.getDiagnostics().capability, null);
+  assert.equal(device.requests.length, 0);
+  await colors.identify();
+  const diagnostics = colors.getDiagnostics();
+  assert.deepEqual(diagnostics.usb, { vendorId: profiles.qmk.vid, productId: profiles.qmk.pids[0] });
+  assert.deepEqual(diagnostics.capability, { version: 1, layers: 8, ledsPerLayer: 72, ledMap: profiles.qmk.map, flagWrite: 'single' });
+  assert.equal(diagnostics.transport.pending, 0);
+  const serialized = JSON.stringify(diagnostics);
+  assert.ok(!/"(?:serialNumber|productName|manufacturerName|rgb|blink|payload|report|keycode)"/i.test(serialized));
+  diagnostics.capability.layers = 99;
+  assert.equal(colors.getDiagnostics().capability.layers, 8);
+});
+
+test('queued transport reports capture caller bytes before another request completes', async () => {
+  const device = new EventTarget(), seen = [];
+  let release, entered;
+  const gate = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { entered = resolve; });
+  device.sendReport = async (id, request) => {
+    seen.push(request.slice());
+    if (request[0] === 1) { entered(); await gate; }
+    const event = new Event('inputreport'); event.data = new DataView(request.slice().buffer); device.dispatchEvent(event);
+  };
+  const transport = new Transport(device);
+  const first = transport.exchange([1], r => r[0] === 1);
+  await started;
+  const bytes = [2, 7];
+  const second = transport.exchange(bytes, r => r[0] === 2);
+  bytes[1] = 99;
+  assert.equal(transport.getDiagnostics().pending, 2);
+  release(); await Promise.all([first, second]);
+  assert.equal(seen[1][1], 7);
+  assert.equal(transport.getDiagnostics().pending, 0);
+});
+
+
+test('receiver USB endpoint and forwarded LEFT color target are separate diagnostic roles', async () => {
+  const device = new Device('rmk'); device.productId = 0x5351;
+  const colors = new Colors(new Transport(device), 'rmk');
+  assert.equal(colors.getDiagnostics().usbEndpointRole, 'receiver');
+  assert.equal(colors.getDiagnostics().colorTargetRole, null);
+  await colors.identify();
+  assert.equal(colors.getDiagnostics().usbEndpointRole, 'receiver');
+  assert.equal(colors.getDiagnostics().colorTargetRole, 'left-central');
+  assert.equal(colors.getDiagnostics().capability.version, 1);
+  assert.equal('firmwareVersion' in colors.getDiagnostics(), false);
+});
+
+test('Save captures the verified project before asynchronous re-read and does not use mutable caller data', async () => {
+  const device = new Device('qmk'), colors = new Colors(new Transport(device), 'qmk');
+  await colors.identify();
+  const project = newProject('qmk'); project.layers[0][0].rgb = [1, 2, 3];
+  await colors.preview(project);
+  const expected = structuredClone(project), send = device.sendReport.bind(device);
+  let release, entered, delayed = false;
+  const gate = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { entered = resolve; });
+  device.sendReport = async (id, request) => {
+    if (!delayed && request[1] === 0xa7) { delayed = true; entered(); await gate; }
+    return send(id, request);
+  };
+  device.requests.length = 0;
+  const saving = colors.save(project);
+  await started;
+  project.layers[0][0].rgb = [100, 101, 102];
+  release(); await saving;
+  assert.deepEqual(device.project, expected);
+  assert.equal(device.requests.length, 153);
+  assert.equal(device.requests.at(-1)[1], 0xa6);
+  assert.deepEqual(colors.snapshot, expected);
+  await assert.rejects(colors.save(project), /changed since Apply/);
+});
+
+
+for (const platform of ['qmk', 'rmk']) {
+  test(`${platform} Preview cannot bypass identification or foreign-device gates`, async () => {
+    const device = new Device(platform), colors = new Colors(new Transport(device), platform);
+    await assert.rejects(colors.preview(newProject(platform)), /Identify and read/);
+    assert.equal(device.requests.length, 0);
+    device.vendorId = 1;
+    await assert.rejects(colors.identify(), /USB identity/);
+    await assert.rejects(colors.preview(newProject(platform)), /Identify and read/);
+    assert.equal(device.requests.length, 0);
+  });
+
+  test(`${platform} preview read timeout never retries writes and requires a fresh identification`, async () => {
+    const device = new Device(platform), colors = new Colors(new Transport(device), platform);
+    await colors.identify();
+    const project = newProject(platform); project.layers[0][0].rgb = [1, 2, 3];
+    const send = device.sendReport.bind(device);
+    device.sendReport = async (id, request) => {
+      if (request[1] !== 0xa7) return send(id, request);
+      device.requests.push(Array.from(request));
+    };
+    colors.transport.timeout = 5;
+    device.requests.length = 0;
+    await assert.rejects(colors.preview(project), /timeout/);
+    assert.deepEqual(device.requests.map(r => r[1]), [0xa5, 0xa7]);
+    assert.equal(colors.getDiagnostics().canSave, false);
+    assert.equal(colors.getDiagnostics().transport.timeouts, 1);
+    await assert.rejects(colors.save(project), /Apply and verify/);
+    assert.equal(device.requests.length, 2);
+    colors.transport.timeout = 2500; device.sendReport = send;
+    await colors.identify();
+    await colors.preview(project);
+    await colors.save(project);
+  });
+}

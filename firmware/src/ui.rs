@@ -20,9 +20,11 @@ async fn display(i2c:&mut twim::Twim<'static>,frame:&[u8;512],previous:&[u8;512]
  }
  for page in 0..4{
   let base=page*128;
-  let Some((start,end))=display_update::dirty_span(&previous[base..base+128],&frame[base..base+128],force)else{continue;};
-  if !command(i2c,&[0x21,start as u8,(end-1)as u8,0x22,page as u8,page as u8]).await{*initialized=false;return false;}
-  for bytes in frame[base+start..base+end].chunks(16){let mut b=[0x40;17];b[1..1+bytes.len()].copy_from_slice(bytes);if !embassy_time::with_timeout(Duration::from_millis(15),i2c.write(0x3c,&b[..bytes.len()+1])).await.is_ok_and(|r|r.is_ok()){*initialized=false;return false;}}
+  let plan=display_update::dirty_spans(&previous[base..base+128],&frame[base..base+128],force);
+  for span in plan.spans(){
+   if !command(i2c,&span.page_command(page as u8)).await{*initialized=false;return false;}
+   for bytes in frame[base+span.start as usize..base+span.end as usize].chunks(display_update::DATA_CHUNK_BYTES){let mut b=[0x40;display_update::DATA_CHUNK_BYTES+1];b[1..1+bytes.len()].copy_from_slice(bytes);if !embassy_time::with_timeout(Duration::from_millis(15),i2c.write(0x3c,&b[..bytes.len()+1])).await.is_ok_and(|r|r.is_ok()){*initialized=false;return false;}}
+  }
  }
  true
 }
@@ -79,7 +81,7 @@ async fn ui_task(mut i2c:twim::Twim<'static>,_power:Output<'static>){
   let live_history=history.live(shown);
   let battery=match state::battery(){BatteryStatus::Available{level,..}=>level,_=>None};
   let model=render::Model{wpm:shown,layer:state::LAYER.load(Relaxed),mods:state::MODS.load(Relaxed),leds:state::LEDS.load(Relaxed),battery,usb:state::usb_powered(),mode,link,page:if left{state::PAGE.load(Relaxed)}else{0},selection:state::SELECTION.load(Relaxed),brightness:state::BRIGHT.load(Relaxed),history:&live_history};
-  let frame=if tick<2500 {let mut f=render::Frame::new();f.center("RC8.4",36,1);f.center(if left{"LEFT"}else{"RIGHT"},52,1);f.hardware()}else{render::Frame::draw(left,&model,tick).hardware()};
+  let frame=if tick<2500 {let mut f=render::Frame::new();f.center("RC8.5L",36,1);f.center(if left{"LEFT"}else{"RIGHT"},52,1);f.hardware()}else{render::Frame::draw(left,&model,tick).hardware()};
   if frame!=previous||!initialized{if display(&mut i2c,&frame,&previous,&mut initialized).await{previous=frame;}}
   ui_tick.next().await;
  }

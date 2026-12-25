@@ -1,5 +1,9 @@
 # PandaKB Sofle RMK
 
+Local development on `work/local-rc8.5` is documented in
+[local work](docs/LOCAL_RC8_5.md) and the [home test checklist](docs/LOCAL_TEST_CHECKLIST_RU.md).
+These changes are not published. The RC8.4 links below describe the released baseline.
+
 See [acknowledgements and source lineage](ACKNOWLEDGEMENTS.md) for upstream
 authors, references and component credits.
 

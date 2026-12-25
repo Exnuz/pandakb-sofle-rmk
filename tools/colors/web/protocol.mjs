@@ -28,38 +28,93 @@ export function validateProject(value, platform = value?.platform) {
   return project;
 }
 
+const clock = () => globalThis.performance?.now() ?? Date.now();
+const sameProject = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+const endpointRole = device => device.vendorId === profiles.qmk.vid && profiles.qmk.pids.includes(device.productId)
+  ? 'hardware-handed-qmk'
+  : device.vendorId === profiles.rmk.vid && device.productId === 0x5350 ? 'left-central'
+    : device.vendorId === profiles.rmk.vid && device.productId === 0x5351 ? 'receiver' : 'unknown';
+
 export class Transport {
-  constructor(device, timeout = 2500) { this.device = device; this.timeout = timeout; this.tail = Promise.resolve(); }
+  constructor(device, timeout = 2500, now = clock) {
+    this.device = device;
+    this.timeout = timeout;
+    this.tail = Promise.resolve();
+    this.now = now;
+    this.started = now();
+    this.samples = [];
+    this.measurements = { requests: 0, successes: 0, timeouts: 0, rejections: 0, sendErrors: 0, ignoredReplies: 0, pending: 0 };
+  }
   exchange(bytes, match, timeout = this.timeout) {
-    const operation = this.tail.then(() => this.request(bytes, match, timeout));
+    if (bytes.length > 32) return Promise.reject(new Error('Report too large'));
+    // Capture queued arguments now; callers cannot alter a later request.
+    const captured = Array.from(bytes);
+    this.measurements.pending++;
+    const operation = this.tail.then(() => this.request(captured, match, timeout)).then(
+      reply => { this.measurements.pending--; return reply; },
+      error => { this.measurements.pending--; throw error; },
+    );
     this.tail = operation.catch(() => {});
     return operation;
   }
+  getDiagnostics() {
+    const samples = [...this.samples].sort((a, b) => a - b), length = samples.length;
+    const median = length ? (samples[Math.floor((length - 1) / 2)] + samples[Math.floor(length / 2)]) / 2 : null;
+    return { ...this.measurements, sessionElapsedMs: Math.max(0, this.now() - this.started), rttSamples: length,
+      rttMedianMs: median, rttP95Ms: length ? samples[Math.ceil(length * 0.95) - 1] : null };
+  }
   request(bytes, match, timeout) {
-    if (bytes.length > 32) return Promise.reject(new Error('Report too large'));
     const report = new Uint8Array(32); report.set(bytes);
+    this.measurements.requests++;
+    const started = this.now();
     return new Promise((resolve, reject) => {
+      let settled = false;
       const cleanup = () => { clearTimeout(timer); this.device.removeEventListener('inputreport', receive); };
-      const fail = error => { cleanup(); reject(error); };
+      const fail = (error, counter) => {
+        if (settled) return;
+        settled = true; cleanup(); this.measurements[counter]++; reject(error);
+      };
       const receive = event => {
         const reply = new Uint8Array(event.data.buffer, event.data.byteOffset, event.data.byteLength);
-        if (reply.length !== 32) return;
+        if (reply.length !== 32) { this.measurements.ignoredReplies++; return; }
         if (reply[0] === 255) {
           // Errors echo the complete request except its command byte. A
           // same-header error for older write data must not reject this write.
           if (report.every((value, index) => index === 0 || reply[index] === value)) {
-            fail(new Error('Firmware rejected request. Close Vial and reconnect before retrying.'));
-          }
+            fail(new Error('Firmware rejected request. Close Vial and reconnect before retrying.'), 'rejections');
+          } else this.measurements.ignoredReplies++;
           return;
         }
-        if (!match(reply)) return;
-        cleanup(); resolve(reply.slice());
+        if (!match(reply)) { this.measurements.ignoredReplies++; return; }
+        if (settled) return;
+        settled = true; cleanup(); this.measurements.successes++;
+        this.samples.push(Math.max(0, this.now() - started));
+        if (this.samples.length > 64) this.samples.shift();
+        resolve(reply.slice());
       };
-      const timer = setTimeout(() => fail(new Error('HID timeout. Close Vial and reconnect.')), timeout);
+      const timer = setTimeout(() => fail(new Error('HID timeout. Close Vial and reconnect.'), 'timeouts'), timeout);
       this.device.addEventListener('inputreport', receive);
-      Promise.resolve().then(() => this.device.sendReport(0, report)).catch(fail);
+      Promise.resolve().then(() => this.device.sendReport(0, report)).catch(error => fail(error, 'sendErrors'));
     });
   }
+}
+
+// A block describes one wire write and its corresponding readback. QMK A8
+// writes a single flag in byte 4; RMK writes a counted flag chunk in byte 5+.
+export function changedBlocks(project, baseline, platform) {
+  const blocks = [];
+  for (let layer = 0; layer < 8; layer++) {
+    for (const [command, readCommand, key, width, size] of [[0xa5, 0xa7, 'rgb', 3, 9], [0xaa, 0xab, 'blink', 3, 9], [0xa8, 0xa9, 'flags', 1, platform === 'rmk' ? 27 : 1]]) {
+      for (let offset = 0; offset < 72; offset += size) {
+        const values = project.layers[layer].slice(offset, offset + size).flatMap(led => led[key]);
+        const old = baseline.layers[layer].slice(offset, offset + size).flatMap(led => led[key]);
+        if (values.some((value, index) => value !== old[index])) {
+          blocks.push({ command, readCommand, layer, offset, count: values.length / width, values });
+        }
+      }
+    }
+  }
+  return blocks;
 }
 
 export class Colors {
@@ -69,32 +124,77 @@ export class Colors {
     this.verified = false;
     this.snapshot = undefined;
     this.appliedSnapshot = undefined;
+    this.capability = null;
+    this.colorTargetRole = null;
+    this.activated = false;
+    this.busy = false;
+    this.lastOperation = null;
   }
-  async identify() {
+  getDiagnostics() {
+    const device = this.transport.device;
+    return { schemaVersion: 1, platform: this.platform,
+      usb: { vendorId: device.vendorId, productId: device.productId },
+      usbEndpointRole: endpointRole(device), colorTargetRole: this.colorTargetRole,
+      capability: this.capability ? { ...this.capability } : null,
+      verified: this.verified,
+      canSave: !this.busy && this.verified && !!this.appliedSnapshot && sameProject(this.snapshot, this.appliedSnapshot),
+      lastOperation: this.lastOperation ? { ...this.lastOperation } : null,
+      transport: this.transport.getDiagnostics() };
+  }
+  invalidate() {
     this.verified = false;
     this.snapshot = undefined;
     this.appliedSnapshot = undefined;
-    const profile = profiles[this.platform], device = this.transport.device;
-    if (device.vendorId !== profile.vid || !profile.pids.includes(device.productId)) throw new Error('USB identity does not match selected platform');
-    if (!device.collections.some(c => c.usagePage === 0xff60 && c.usage === 0x61)) throw new Error('Color HID interface missing');
-    const identity = await this.transport.exchange([0xfe, 0], r => r[0] >= 1 && r[0] <= 9 && r[1] === 0 && r[2] === 0 && r[3] === 0);
-    const uid = Array.from(identity.slice(4, 12), n => n.toString(16).padStart(2, '0')).join('');
-    if (uid !== profile.uid) throw new Error('Unsupported Vial keyboard UID');
-    const layers = await this.transport.exchange([0x11], r => r[0] === 0x11);
-    if (layers[1] !== 8) throw new Error('Expected 8 firmware layers');
-    const capability = await this.transport.exchange([2, 0xac], r => r[0] === 2 && r[1] === 0xac);
-    const expected = [80, 67, 79, 76, 1, this.platform === 'qmk' ? 1 : 2, this.platform === 'qmk' ? 0 : 1, 8, 72, 1];
-    if (!expected.every((v, i) => capability[i + 2] === v)) throw new Error('Firmware needs Panda Colors capabilities v1. Install the matching prepared firmware.');
-    const snapshot = await this.read();
-    this.verified = true;
-    return snapshot;
+    this.activated = false;
+  }
+  async operation(name, verification, action) {
+    // Serialize whole palette operations, not just individual HID packets.
+    // A competing caller must retry explicitly; no writes are auto-retried.
+    if (this.busy) throw new Error('Another palette operation is in progress. Wait for it to finish.');
+    this.busy = true;
+    const started = clock();
+    this.lastOperation = { name, status: 'running', verification, elapsedMs: 0, changedBlocks: 0 };
+    try {
+      const value = await action();
+      this.lastOperation.status = 'success';
+      return value;
+    } catch (error) {
+      this.invalidate();
+      this.lastOperation.status = 'failed';
+      throw error;
+    } finally {
+      this.lastOperation.elapsedMs = Math.max(0, clock() - started);
+      this.busy = false;
+    }
+  }
+  async identify() {
+    return this.operation('identify', 'full-palette', async () => {
+      this.invalidate(); this.capability = null; this.colorTargetRole = null;
+      const profile = profiles[this.platform], device = this.transport.device;
+      if (!profile || device.vendorId !== profile.vid || !profile.pids.includes(device.productId)) throw new Error('USB identity does not match selected platform');
+      if (!device.collections.some(c => c.usagePage === 0xff60 && c.usage === 0x61)) throw new Error('Color HID interface missing');
+      const identity = await this.transport.exchange([0xfe, 0], r => r[0] >= 1 && r[0] <= 9 && r[1] === 0 && r[2] === 0 && r[3] === 0);
+      const uid = Array.from(identity.slice(4, 12), n => n.toString(16).padStart(2, '0')).join('');
+      if (uid !== profile.uid) throw new Error('Unsupported Vial keyboard UID');
+      const layers = await this.transport.exchange([0x11], r => r[0] === 0x11);
+      if (layers[1] !== 8) throw new Error('Expected 8 firmware layers');
+      const capability = await this.transport.exchange([2, 0xac], r => r[0] === 2 && r[1] === 0xac);
+      const expected = [80, 67, 79, 76, 1, this.platform === 'qmk' ? 1 : 2, this.platform === 'qmk' ? 0 : 1, 8, 72, 1];
+      if (!expected.every((v, i) => capability[i + 2] === v)) throw new Error('Firmware needs Panda Colors capabilities v1. Install the matching prepared firmware.');
+      this.colorTargetRole = capability[8] === 0 ? 'hardware-handed-qmk' : 'left-central';
+      this.capability = { version: 1, layers: 8, ledsPerLayer: 72, ledMap: profile.map, flagWrite: this.platform === 'qmk' ? 'single' : 'chunked' };
+      const snapshot = await this.readPalette();
+      this.snapshot = structuredClone(snapshot);
+      this.verified = true;
+      return snapshot;
+    });
   }
   chunk(command, layer, offset, count, data = []) {
     const bytes = [2, command, layer, offset, count, ...data];
     if ([0xa5, 0xaa, 0xa8].includes(command)) return this.transport.exchange(bytes, echoOf(bytes));
     return this.transport.exchange(bytes, r => r[0] === 2 && r[1] === command && r[2] === layer && r[3] === offset && r[4] === count);
   }
-  async read(progress = () => {}) {
+  async readPalette(progress = () => {}) {
     const project = newProject(this.platform);
     for (let layer = 0; layer < 8; layer++) {
       for (const [command, key, width, size] of [[0xa7, 'rgb', 3, 9], [0xab, 'blink', 3, 9], [0xa9, 'flags', 1, 27]]) {
@@ -105,56 +205,86 @@ export class Colors {
       }
       progress(layer + 1, 8);
     }
-    const snapshot = validateProject(project, this.platform);
-    this.snapshot = structuredClone(snapshot);
-    return snapshot;
+    return validateProject(project, this.platform);
+  }
+  async read(progress = () => {}) {
+    return this.operation('read', 'full-palette', async () => {
+      const snapshot = await this.readPalette(progress);
+      this.snapshot = structuredClone(snapshot);
+      this.appliedSnapshot = undefined;
+      return snapshot;
+    });
+  }
+  requireBaseline() {
+    if (!this.verified || !this.snapshot) throw new Error('Identify and read the device first');
+  }
+  async writeBlock(block) {
+    if (this.platform === 'qmk' && block.command === 0xa8) {
+      const bytes = [2, 0xa8, block.layer, block.offset, block.values[0]];
+      await this.transport.exchange(bytes, echoOf(bytes));
+    } else await this.chunk(block.command, block.layer, block.offset, block.count, block.values);
+  }
+  async activate() {
+    await this.transport.exchange([2, 0xa4], r => r[0] === 2 && r[1] === 0xa4);
+    this.activated = true;
   }
   async apply(value, progress = () => {}) {
     const project = validateProject(value, this.platform);
-    if (!this.verified || !this.snapshot) throw new Error('Identify and read the device first');
-    const baseline = this.snapshot;
-    this.appliedSnapshot = undefined;
-    try {
+    return this.operation('apply', 'full-palette', async () => {
+      this.requireBaseline();
+      const blocks = changedBlocks(project, this.snapshot, this.platform);
+      this.lastOperation.changedBlocks = blocks.length;
+      this.appliedSnapshot = undefined;
       for (let layer = 0; layer < 8; layer++) {
-        for (const [command, key] of [[0xa5, 'rgb'], [0xaa, 'blink']]) {
-          for (let offset = 0; offset < 72; offset += 9) {
-            const block = project.layers[layer].slice(offset, offset + 9);
-            const changed = block.some((led, i) => led[key].some((value, channel) => value !== baseline.layers[layer][offset + i][key][channel]));
-            if (changed) await this.chunk(command, layer, offset, 9, block.flatMap(led => led[key]));
-          }
-        }
-        const flagSize = this.platform === 'rmk' ? 27 : 1;
-        for (let offset = 0; offset < 72; offset += flagSize) {
-          const block = project.layers[layer].slice(offset, offset + flagSize);
-          if (!block.some((led, i) => led.flags !== baseline.layers[layer][offset + i].flags)) continue;
-          const flags = block.map(led => led.flags);
-          if (this.platform === 'rmk') {
-            await this.chunk(0xa8, layer, offset, block.length, flags);
-          } else {
-            // QMK A8 carries one flag value in byte 4, not a count.
-            const bytes = [2, 0xa8, layer, offset, flags[0]];
-            await this.transport.exchange(bytes, echoOf(bytes));
+        for (const block of blocks.filter(block => block.layer === layer)) await this.writeBlock(block);
+        progress(layer + 1, 8);
+      }
+      const actual = await this.readPalette();
+      if (!sameProject(actual, project)) throw new Error('Live readback mismatch. Reconnect and read the keyboard.');
+      await this.activate();
+      this.snapshot = structuredClone(actual);
+      this.appliedSnapshot = structuredClone(actual);
+    });
+  }
+  async preview(value, progress = () => {}) {
+    return this.operation('preview', 'changed-blocks', async () => {
+      const project = validateProject(value, this.platform);
+      this.requireBaseline();
+      const blocks = changedBlocks(project, this.snapshot, this.platform);
+      this.lastOperation.changedBlocks = blocks.length;
+      this.appliedSnapshot = undefined;
+      for (let layer = 0; layer < 8; layer++) {
+        for (const block of blocks.filter(block => block.layer === layer)) {
+          await this.writeBlock(block);
+          const reply = await this.chunk(block.readCommand, block.layer, block.offset, block.count);
+          if (!block.values.every((value, index) => reply[5 + index] === value)) {
+            throw new Error('Preview readback mismatch. Reconnect and read the keyboard.');
           }
         }
         progress(layer + 1, 8);
       }
-      const actual = await this.read();
-      if (JSON.stringify(actual) !== JSON.stringify(project)) throw new Error('Live readback mismatch. Reconnect and read the keyboard.');
-      await this.transport.exchange([2, 0xa4], r => r[0] === 2 && r[1] === 0xa4);
-      this.appliedSnapshot = structuredClone(actual);
-    } catch (error) {
-      this.verified = false;
-      this.snapshot = undefined;
-      throw error;
-    }
+      // Changed previews always activate. An unchanged preview activates once
+      // per identified session, then needs no HID exchanges until an edit.
+      if (blocks.length || !this.activated) await this.activate();
+      this.snapshot = structuredClone(project);
+      this.appliedSnapshot = structuredClone(project);
+    });
   }
   async save(value = this.appliedSnapshot) {
+    if (this.busy) throw new Error('Another palette operation is in progress. Wait for it to finish.');
     if (!this.verified || !this.appliedSnapshot) throw new Error('Apply and verify the project before saving');
-    if (JSON.stringify(this.snapshot) !== JSON.stringify(this.appliedSnapshot)
-        || JSON.stringify(validateProject(value, this.platform)) !== JSON.stringify(this.appliedSnapshot)) {
+    const project = validateProject(value, this.platform);
+    if (!sameProject(this.snapshot, this.appliedSnapshot) || !sameProject(project, this.appliedSnapshot)) {
       throw new Error('Project or device palette changed since Apply. Apply and verify it again.');
     }
-    await this.transport.exchange([2, 0xa6], r => r[0] === 2 && r[1] === 0xa6, 15000);
+    return this.operation('save', 'full-palette', async () => {
+      // Both Preview and Apply must reverify all fields immediately before A6.
+      // No automatic write retry, repair, activation or other command intervenes.
+      const actual = await this.readPalette();
+      if (!sameProject(actual, project)) throw new Error('Live palette changed since Apply or Preview. Reconnect and read the keyboard before saving.');
+      await this.transport.exchange([2, 0xa6], r => r[0] === 2 && r[1] === 0xa6, 15000);
+      this.snapshot = structuredClone(actual);
+    });
   }
 }
 

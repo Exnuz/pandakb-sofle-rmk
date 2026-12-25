@@ -20,7 +20,8 @@ ROOT = Path(__file__).resolve().parents[1]
 APP_START = 0x1000
 APP_END = 0xE0000
 UF2_FAMILY = 0xADA52840
-RELEASE = "UI_RC8_4"
+RELEASE = "UI_RC8_5_LOCAL"
+DISPLAY_VERSION = b"RC8.5L"
 RUST_VERSION = "1.99.1"
 RUST_COMMIT = "58cf8f9c35b355199727627d07ae34a4e2846d67"
 TARGET = "thumbv7em-none-eabihf"
@@ -418,7 +419,7 @@ def main():
                     data = bytes(memory.get(address, 255) for address in range(APP_START, max(memory) + 1))
                     if struct.pack('<I', int(build_hash, 16)) not in data:
                         raise ValueError(f'Unexpected storage build hash for {role}')
-                    if role != 'RECEIVER' and b'RC8.4' not in data:
+                    if role != 'RECEIVER' and DISPLAY_VERSION not in data:
                         raise ValueError(f'Unexpected display version for {role}')
                     name = f'PandaKB_Sofle_{role}_{RELEASE}.uf2'
                     uf2_files[name] = make_uf2(memory)
