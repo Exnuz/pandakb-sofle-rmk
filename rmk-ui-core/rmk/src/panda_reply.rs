@@ -6,7 +6,7 @@ pub fn matches(req:&[u8;32],reply:&[u8;32])->bool{
   (1,_)=>reply[0]==1,
   (0x11,_)=>reply[0]==0x11,
   (7|8,_)=>reply[0]==req[0]&&reply[1]==req[1],
-  (2,0xa4..=0xab)=>reply[0]==2&&reply[1]==req[1]||reply[0]==255&&reply[1]==req[1],
+  (2,0xa4..=0xac)=>reply[0]==2&&reply[1]==req[1]||reply[0]==255&&reply[1]==req[1],
   _=>true
  }
 }

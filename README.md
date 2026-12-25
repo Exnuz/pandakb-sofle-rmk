@@ -1,5 +1,11 @@
 # PandaKB Sofle RMK
 
+UI RC8.1 release preparation adds read-only color capabilities for the independent
+PandaKB Colors editor. RP2040/Vial-QMK is a separate package. Existing UI RC8
+display behavior and storage build hashes are retained. The candidate requires
+hardware acceptance. See [recovery EN](docs/RECOVERY_EN.md) and
+[recovery RU](docs/RECOVERY_RU.md).
+
 Experimental RMK firmware for the PandaKB Sofle with nice!nano v2–compatible nRF52840 controllers. The keyboard works over USB, Bluetooth or an optional USB receiver built with a 3rd controller.
 
 ## OLED displays
@@ -28,19 +34,26 @@ rustup target add thumbv7em-none-eabihf
 python tools/build_firmware.py
 ```
 
-The script checks the application addresses and writes 3 UF2 files to `build/uf2/`.
+The script requires Rust 1.99.1, checks the application addresses and writes
+3 UF2 files, a source-digest manifest and SHA256SUMS to `build/uf2/`.
 
 | Board | Firmware |
 | --- | --- |
-| Left half | `PandaKB_Sofle_LEFT_UI_RC8.uf2` |
-| Right half | `PandaKB_Sofle_RIGHT_UI_RC8.uf2` |
-| USB receiver | `PandaKB_Sofle_RECEIVER_UI_RC8.uf2` |
+| Left half | `PandaKB_Sofle_LEFT_UI_RC8_1.uf2` |
+| Right half | `PandaKB_Sofle_RIGHT_UI_RC8_1.uf2` |
+| USB receiver | `PandaKB_Sofle_RECEIVER_UI_RC8_1.uf2` |
 
 1. Back up your layout in Vial using **File → Save current layout**.
 2. Connect each board individually and double-press Reset to open the `NICENANO` drive.
 3. Copy the matching UF2 to the drive and reopen Vial after the keyboard restarts.
 
 From RC7, update LEFT to get Key Overrides. From RC4–RC6, update both halves. From RC3 or earlier, update all 3 boards.
+
+For the independent editor through a receiver, update LEFT and RECEIVER to
+RC8.1. Prior RC8 binaries lack the new capabilities response. Binary publication
+is gated by [licensing issue 1](https://github.com/Exnuz/pandakb-sofle-rmk/issues/1).
+The existing release/verification.json describes the older RC8 binaries.
+New manifests are generated in build/uf2 and mark hardware acceptance pending.
 
 ## Tools and verification
 

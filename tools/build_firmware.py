@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 APP_START = 0x1000
 APP_END = 0xE0000
 UF2_FAMILY = 0xADA52840
+RELEASE = "UI_RC8_1"
 
 
 def load_hex(path):
@@ -69,6 +70,9 @@ def main():
     parser.add_argument("--out", type=Path, default=ROOT / "build" / "uf2")
     parser.add_argument("--package-only", action="store_true", help="use previously built ELF files")
     args = parser.parse_args()
+    rust_version = subprocess.check_output(["rustc", "--version"], text=True).strip()
+    if rust_version.split()[1] != "1.99.1":
+        raise SystemExit("This candidate requires Rust 1.99.1. Install/select that compiler before building.")
     target = args.target_dir.resolve()
     env = {**os.environ, "CARGO_TARGET_DIR": str(target)}
     jobs = [
@@ -94,9 +98,25 @@ def main():
             if role != "RECEIVER" and b"UI RC8" not in data:
                 raise ValueError(f"Unexpected display version for {role}")
             uf2 = make_uf2(memory)
-            out = args.out / f"PandaKB_Sofle_{role}_UI_RC8.uf2"
+            out = args.out / f"PandaKB_Sofle_{role}_{RELEASE}.uf2"
             out.write_bytes(uf2)
             print(f"{hashlib.sha256(uf2).hexdigest()}  {out}")
+    import json
+    source_files = sorted(p for directory in (ROOT / 'firmware', ROOT / 'rmk-ui-core', ROOT / 'tools')
+                          for p in directory.rglob('*') if p.is_file()
+                          and not any(part in ('target', '__pycache__') for part in p.parts)
+                          and p.suffix not in ('.hex', '.uf2', '.pyc'))
+    source_digest = hashlib.sha256()
+    for path in source_files:
+        source_digest.update(path.relative_to(ROOT).as_posix().encode() + b'\0' + path.read_bytes())
+    artifacts = [{"file": p.name, "sha256": hashlib.sha256(p.read_bytes()).hexdigest(), "bytes": p.stat().st_size}
+                 for p in sorted(args.out.glob(f'*_{RELEASE}.uf2'))]
+    manifest = {"release": RELEASE, "platform": "nrf52840-rmk", "source_tree_sha256": source_digest.hexdigest(),
+                "compiler": rust_version, "roles": ["LEFT", "RIGHT", "RECEIVER"], "color_capabilities": 1,
+                "hardware_tested": False, "binary_publication_gate": "https://github.com/Exnuz/pandakb-sofle-rmk/issues/1",
+                "artifacts": artifacts}
+    (args.out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+    (args.out / 'SHA256SUMS').write_text(''.join(f"{a['sha256']}  {a['file']}\n" for a in artifacts), encoding='ascii')
 
 
 if __name__ == "__main__":
