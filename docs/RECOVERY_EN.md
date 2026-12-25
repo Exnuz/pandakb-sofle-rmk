@@ -15,10 +15,11 @@ Export colors independently. Keep the known-working UF2 for each role and its
 SHA256. Neither backup contains a proven portable copy of all BLE bonds.
 Do not clear bonds or reset storage as part of a routine firmware update.
 
-UI RC8.1 adds color capabilities to LEFT and reply correlation to RECEIVER.
-Update both when using the editor through a receiver. RIGHT firmware behavior
-is otherwise unchanged. Existing storage build hashes and layout geometry are
-preserved. These are implementation guarantees, with upgrade hardware tests pending.
+Use matching RC8.4 images for the roles in your setup. RC8.1 introduced color
+capabilities and is only the minimum editor protocol version. RC8.4 changes
+receiver routing and lighting behavior. Storage identifiers and layout geometry
+are preserved in source; migration hardware tests remain pending.
+See [migration](MIGRATION.md) for role selection and checkpoints.
 
 ## Update
 

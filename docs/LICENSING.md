@@ -1,4 +1,4 @@
-# Licensing resolution for UI RC8.3
+# Licensing evidence and distribution scope
 
 The reviewed nRF application now uses MIT for its original project code. The
 owner authorized replacing Luna and resolving licensing for binary releases.
@@ -24,9 +24,9 @@ https://github.com/alexmoon/nrf-sdc#license
 
 The build checks the resolved target/build dependency graph, rejects GPL
 license declarations or unreviewed missing declarations, and bundles the
-available crate license files. Missing published standalone files are covered
-by pinned upstream license texts or explicitly recorded published Cargo/README
-license declarations and matching terms. The latter records preserve package
+available crate license files. Missing published standalone files are classified separately: pinned upstream
+texts versus published Cargo/README declarations with supplemental standard terms.
+The latter are not independent permissions. The latter records preserve package
 authorship and the reason a supplement was needed. This is a source and
 license-distribution audit, not an independent legal opinion or a radio/hardware
 certification.
@@ -43,3 +43,16 @@ inventory and license-bundle hashes into the manifest.
 Nordic. Старые GPL-версии, QMK и данные отдельного редактора сохраняют свои
 лицензии. Перед публикацией проверяются состав комплекта и контрольные суммы.
 Аппаратная приёмка отдельно обозначается в manifest.
+
+## RC8.4 evidence corrections
+
+The inventory now records package authors/repositories and distinct evidence
+classes. An arbitrary file in a supplement directory cannot satisfy the gate.
+The nrf-pac notice is extracted from the exact published revision's nRF52840 SVD,
+replacing the earlier substitute from a different Nordic tree. Four declaration
+supplements remain explicitly identified as standard terms rather than original
+upstream license files. See [component provenance](COMPONENT-PROVENANCE.md).
+
+A successful software gate verifies recorded evidence and bytes, not exclusive
+ownership or a legal opinion. Historical creation hashes support project history
+but do not independently establish a right to relicense every expression.

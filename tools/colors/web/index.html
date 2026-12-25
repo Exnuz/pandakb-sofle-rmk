@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PandaKB Colors</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<header><h1>PandaKB Colors <small>0.1 development</small></h1><p>Color projects for PandaKB Sofle. Keep Vial closed during USB operations.</p></header>
+<section class="toolbar"><label>Firmware <select id="platform"><option value="qmk">RP2040 / QMK COLORS RC1.1+</option><option value="rmk">nRF52840 / RMK UI RC8.1+</option></select></label><button id="connect">Connect and read</button><button id="disconnect" disabled>Disconnect</button></section>
+<p id="status" role="status" aria-live="polite">Offline project. Choose a firmware profile before connecting.</p>
+<section class="toolbar"><button id="import">Import project</button><input id="file" type="file" accept=".json,application/json" hidden><button id="export">Export project</button><button id="backup" disabled>Export connection backup</button><button id="undo" disabled>Undo</button></section>
+<section class="toolbar"><label>Layer <select id="layer"></select></label><label>Primary <input type="color" id="color" value="#202020"></label><button id="paint">Apply primary</button><label>Blink <input type="color" id="blink" value="#000000"></label><button id="paint-blink">Apply blink</button><label>Flags <select id="flags"><option value="0">Always on</option><option value="1">Num Lock</option><option value="2">Caps Lock</option><option value="4">Scroll Lock</option><option value="8">Blink</option><option value="10">Caps Lock + blink</option></select></label><button id="paint-flags">Apply flags</button></section>
+<section class="toolbar"><button id="all">Select all LEDs</button><button id="none">Clear selection</button><span id="selection">0 selected</span></section>
+<div class="board-scroll"><div id="leds" aria-label="LED selection"></div></div>
+<p>Physical keys above, underglow below. Numbers identify firmware LEDs. Hover or focus a key for its matrix position. Encoder push buttons have no dedicated LED.</p>
+<section class="toolbar"><button id="apply" disabled>Apply and verify</button><button id="save" disabled>Save to keyboard</button></section>
+<p>Apply updates the live palette. Save requests persistent storage. QMK cannot guarantee atomic storage across both controllers. Verify after a power cycle before relying on a backup.</p>
+<details><summary>Help / Справка</summary><p>Keep a Vial .vil backup separately. Import edits this project only. Export the connection backup before applying. After a timeout, reconnect and read the actual keyboard before continuing.</p><p>Сохраните раскладку Vial в .vil отдельно. Импорт меняет проект в редакторе. Перед применением экспортируйте резервную копию подключения. После ошибки переподключитесь и прочитайте фактические цвета. Для nRF используйте LEFT или RECEIVER по USB.</p></details>
+</main><script type="module" src="app.mjs"></script></body></html>

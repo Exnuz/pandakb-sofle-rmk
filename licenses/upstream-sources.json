@@ -443,8 +443,16 @@
   },
   {
     "package": "nrf-pac-0.4.0",
-    "files": [],
-    "reason": ""
+    "files": [
+      {
+        "file": "licenses/upstream/nrf-pac-0.4.0/LICENSE-TERMS.txt",
+        "url": "https://raw.githubusercontent.com/embassy-rs/nrf-pac/3cf1e6ffa16d4f1950217c32f1dad30cc8c3e3bb/svd/nrf52840.svd",
+        "sha256": "74a7d51f12f125cd6ef19eb340415f670f1affc656fd3b57b6ecf2fda4764ecf",
+        "extraction": "XML device/licenseText, whitespace trimmed at boundaries",
+        "source_sha256": "23b532bcae4f44db5834b1b44a689eee502aa9ece1c8684feb24da5af82c40f8"
+      }
+    ],
+    "reason": "Crate README delegates to underlying SVD. Exact nrf52840.svd at published crate VCS revision contains BSD-3-Clause licenseText; extracted verbatim."
   },
   {
     "package": "p256-cortex-m4-0.1.0-alpha.6",
@@ -457,7 +465,9 @@
       {
         "file": "licenses/upstream/p256-cortex-m4-sys-0.1.0/P256-Cortex-M4/LICENSE.txt",
         "url": "https://raw.githubusercontent.com/ycrypto/p256-cortex-m4-sys/82779255af57178ca736b6d5ec034f78f048c4cf/P256-Cortex-M4/LICENSE.txt",
-        "sha256": "d523fe829a7e4a6eb5440aca2ef8b2db811403185a461dab810cc5ca820613ea"
+        "sha256": "6031b4c5f095c46cbeace9767c57ff1bfdde02ee1c352529233af2f43951163b",
+        "downloaded_bytes_sha256": "d523fe829a7e4a6eb5440aca2ef8b2db811403185a461dab810cc5ca820613ea",
+        "normalization": "CRLF to LF only; source archive follows repository text convention"
       }
     ],
     "reason": ""

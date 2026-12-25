@@ -24,10 +24,10 @@ pub async fn command(id:u8){
  touch();match id {
   16=>{if PAGE.load(Relaxed)==0{open(1)}else{PAGE.store(0,Relaxed)}},
   17=>rotate(false),18=>rotate(true),19=>select().await,20=>{match PAGE.load(Relaxed){3=>open(2),2=>open(1),_=>PAGE.store(0,Relaxed)}},
-  21=>{RGB.store((RGB.load(Relaxed)+1)%5,Relaxed);},
+  21=>crate::panda_lighting::step(true),
   22=>crate::panda_lighting::adjust_brightness(true),
   23=>crate::panda_lighting::adjust_brightness(false),
-  24=>{RGB.store(if RGB.load(Relaxed)==0{3}else{0},Relaxed);},
+  24=>crate::panda_lighting::guide_toggle(),
   25=>open(2),_=>{}
  }
 }
@@ -52,7 +52,7 @@ pub async fn select(){
    6=>{crate::channel::BLE_PROFILE_CHANNEL.send(crate::ble::profile::BleProfileAction::ClearBond).await;PAGE.store(0,Relaxed);},
    _=>{PAGE.store(0,Relaxed);}
   },
-  2=>{if choice<5{RGB.store(choice,Relaxed);PAGE.store(0,Relaxed);}else if choice==5{PAGE.store(3,Relaxed);}else{open(1);}},
+  2=>{if choice<5{crate::panda_lighting::set_mode(choice);PAGE.store(0,Relaxed);}else if choice==5{PAGE.store(3,Relaxed);}else{open(1);}},
   3=>open(2),_=>open(1)
  }
 }

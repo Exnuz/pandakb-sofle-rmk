@@ -1,0 +1,7 @@
+:root{color-scheme:dark;font:16px system-ui;background:#11151c;color:#e4e9f1}body{margin:0}main{max-width:1080px;margin:auto;padding:28px}h1{font-size:28px}small{font-size:14px;color:#99aac2}p{line-height:1.55;color:#b9c5d5}.toolbar{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin:18px 0}button,select{font:inherit;border:1px solid #536078;border-radius:8px;padding:10px;background:#202a39;color:inherit}button{cursor:pointer}button:disabled{opacity:.45;cursor:default}button:focus-visible,select:focus-visible{outline:3px solid #5de3c0}label{display:flex;gap:8px;align-items:center}.halves{display:grid;grid-template-columns:1fr 1fr;gap:28px}.half{display:grid;grid-template-columns:repeat(6,1fr);gap:8px}.led{min-height:48px;color:white;text-shadow:0 1px 3px black;border:2px solid #617089}.led[aria-pressed=true]{border:3px solid #52f0ba;outline:1px solid white}#status{padding:14px;background:#202a39;border-radius:8px}details{margin-top:24px}@media(max-width:650px){.halves{grid-template-columns:1fr}main{padding:16px}}
+.board-scroll { overflow-x: auto; }
+#leds { min-width: 640px; }
+.keyboard { position: relative; height: 310px; }
+.keyboard .led { position: absolute; width: 5.8%; height: 44px; min-height: 44px; padding: 4px; }
+.underglow { display: grid; grid-template-columns: repeat(14, 1fr); gap: 8px; margin: 20px 0; }
+.underglow .led { padding: 4px; min-height: 40px; }

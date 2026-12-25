@@ -22,5 +22,34 @@
   "custom_binary_packages": {
     "nrf-sdc-sys-0.3.0": "LicenseRef-Nordic-5-Clause with bundled Nordic/ARM notices",
     "nrf-mpsl-sys-0.3.0": "LicenseRef-Nordic-5-Clause with bundled Nordic/ARM notices"
+  },
+  "declaration_supplements": {
+    "btuuid-0.1.1": {
+      "ATTRIBUTION.json": "2bdeb53175dea2f01064939424b8bb58ee34a929d872ba8d1873e6a3f2d2dafb",
+      "Cargo.toml": "1f96d753f958ff7401f72f629f59a93b5274384712db9cf497073041c0e59649",
+      "Cargo.toml.orig": "43e9ad16ac59c65f910215da6e2e8bccbe50767b5623a9818267c8387da85721",
+      "LICENSE-TERMS.txt": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+      "README.md": "bdf6e20763c0124ae3ecd7943c9cb8ded7ad4f5ed5136cc5102c9835c5a52dcc"
+    },
+    "const-gen-derive-1.1.7": {
+      "ATTRIBUTION.json": "36d6c2295f8e3c399155648995c5f5ddcf2e6c30d3aacf51b079c894b52304e3",
+      "Cargo.toml": "fb2cc5a11b60c9665cc70c63248ad37c2cf1f0c1b5c6f79f481788ab53d2b0a2",
+      "Cargo.toml.orig": "936cc029238006eb68078e7688ececeb654a753e9a70bb894d15a37010efe22e",
+      "LICENSE-TERMS.txt": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+      "README.md": "e61e8780a4cac6f8e82fe2bd56181e8f1947db784b8732c7ae9831be410557cd"
+    },
+    "p256-cortex-m4-0.1.0-alpha.6": {
+      "ATTRIBUTION.json": "e5a2be417a98b8ad6aa5d1a9cf3550b73d5fae2ca29baeaf6c6ae7f5264bf3dc",
+      "Cargo.toml": "6dc476ba13a093ad673502cf8bad902e49ba7729c0570b07ef5e4df9f4bd4b2e",
+      "Cargo.toml.orig": "7ab77f4eacc6d7af88220cfacde9c33462afb5444784121d560912e13749af77",
+      "LICENSE-TERMS.txt": "3eae600c232e72e191a0d63767c7e0f737fdc370b4002c110edeea648419a74a",
+      "README.md": "e33892a55245d725a7f9fa0774be4a6ceed0ea63f833506854b11c957523d255"
+    },
+    "void-1.0.2": {
+      "ATTRIBUTION.json": "6eda625152c80c5d80281703cb0606ab7ddae77e99f1651c417d456cbc8074f9",
+      "Cargo.toml": "ea686f87a150a8e43c4b7db57c56d3eda2a4963420d5570d91d99d7d610dd3fb",
+      "LICENSE-TERMS.txt": "3eae600c232e72e191a0d63767c7e0f737fdc370b4002c110edeea648419a74a",
+      "README.md": "f85783a6fcf9ecc19edabd710775a88430d9e886f46728bfd7d65cef55ff3e73"
+    }
   }
 }

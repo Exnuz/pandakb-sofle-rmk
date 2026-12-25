@@ -6,5 +6,7 @@
     "Griffin O'Neill <gsoneill1003@gmail.com>"
   ],
   "repository": "https://github.com/Eolu/const-gen-derive",
-  "basis": "Published crate Cargo license declaration; packaged README and manifest retained. Standalone license file absent in the audited upstream tree."
+  "basis": "Published crate Cargo license declaration; packaged README and manifest retained. Standalone license file absent in the audited upstream tree.",
+  "evidence_type": "published_declaration_with_standard_terms",
+  "limitation": "Standard terms supplement is not an upstream permission letter or an original upstream copyright notice."
 }

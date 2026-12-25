@@ -2,6 +2,33 @@ use super::*;
 use rmk_types::action::{Action,KeyAction,LightAction};
 fn packet(payload:&[u8])->[u8;32]{let mut req=[0u8;32];req[..payload.len()].copy_from_slice(payload);let mut reply=req;panda_lighting::packet(&req,&mut reply);reply}
 pub fn verify(){
+ // OFF and GUIDE behave identically across menu, Vial packets and RGB actions.
+ for mode in 1..panda_lighting::MODE_COUNT {
+  if mode==4 {continue;}
+  panda_lighting::set_mode(mode);
+  block_on(menu::command(25));menu::SELECTION.store(4,Relaxed);block_on(menu::command(19));
+  assert_eq!(menu::RGB.load(Relaxed),4);
+  panda_lighting::action(LightAction::RgbTog);assert_eq!(menu::RGB.load(Relaxed),mode);
+  packet(&[7,0x41,0,0]);panda_lighting::action(LightAction::BacklightOn);assert_eq!(menu::RGB.load(Relaxed),mode);
+  block_on(menu::command(24));assert_eq!(menu::RGB.load(Relaxed),0);
+  block_on(menu::command(24));assert_eq!(menu::RGB.load(Relaxed),mode);
+ }
+ panda_lighting::set_mode(7);panda_lighting::set_mode(4);block_on(menu::command(24));block_on(menu::command(24));assert_eq!(menu::RGB.load(Relaxed),4,"GUIDE restores OFF too");
+ panda_lighting::toggle();assert_eq!(menu::RGB.load(Relaxed),7,"temporary GUIDE preserves the effect remembered before OFF");
+ for mode in [1,2,3,5,6,7,8] {
+  panda_lighting::set_mode(mode);block_on(menu::command(24));
+  panda_lighting::action(LightAction::BacklightOff);panda_lighting::action(LightAction::BacklightOn);
+  assert_eq!(menu::RGB.load(Relaxed),0,"OFF/ON resumes GUIDE");
+  // Vial repeats the active effect while changing brightness/saturation.
+  packet(&[7,0x41,3,0,128,0,255,90]);
+  block_on(menu::command(24));assert_eq!(menu::RGB.load(Relaxed),mode,"GUIDE retains original effect across OFF/ON and Vial edits");
+ }
+ for mode in 0..panda_lighting::MODE_COUNT {
+  panda_lighting::set_mode(mode);block_on(menu::command(21));let custom=menu::RGB.load(Relaxed);
+  panda_lighting::set_mode(mode);panda_lighting::action(LightAction::RgbModeForward);assert_eq!(menu::RGB.load(Relaxed),custom);
+  panda_lighting::action(LightAction::RgbModeReverse);assert_eq!(menu::RGB.load(Relaxed),mode);
+ }
+ println!("PASS lighting transitions: menu/Vial OFF restore, GUIDE restore, matching forward/reverse cycles");
  // Use the real Vial keycode decoder AND encoder. A saved RGB key must read back unchanged.
  for code in (0x7800..=0x7806).chain(0x7820..=0x782e){let decoded=keycode_convert::from_via_keycode(code);assert!(matches!(decoded,KeyAction::Single(Action::Light(_))));assert_eq!(keycode_convert::to_via_keycode(decoded),code);}
  let info=packet(&[8,0x40]);assert_eq!(&info[2..5],&[1,0,255]);

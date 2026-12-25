@@ -5,8 +5,7 @@ This document records which work was used, which work served as a reference,
 and which components belong to historical versions. It supplements the actual
 copyright and license notices rather than replacing them.
 
-The public historical source release and the locally prepared RC8.3 candidate
-have different contents. RP2040/QMK, nRF52840/RMK and the independent color
+Historical tags and the current RC8.4 candidate have different contents. RP2040/QMK, nRF52840/RMK and the independent color
 editor are separate packages. Attribution here does not establish hardware
 compatibility or permission to relicense another author's contribution.
 
@@ -36,7 +35,7 @@ compatibility or permission to relicense another author's contribution.
 
 | Project or contributor | Contribution to this project | Source |
 | --- | --- | --- |
-| HellSingCoder | Luna keyboard pet used in historical nRF versions and retained RP2040 variants. The local nRF RC8.2/RC8.3 candidate replaces these frames and the former QMK layer bitmaps with newly generated Panda Face and geometric tiles. Historical credits and license conditions remain applicable to the historical material. | [Luna Sofle keymap](https://github.com/HellSingCoder/qmk_firmware/tree/master/keyboards/sofle/keymaps/helltm) |
+| HellSingCoder | Luna keyboard pet used in historical nRF versions and retained RP2040 variants. The nRF RC8.2 and later candidates replaces these frames and the former QMK layer bitmaps with newly generated Panda Face and geometric tiles. Historical credits and license conditions remain applicable to the historical material. | [Luna Sofle keymap](https://github.com/HellSingCoder/qmk_firmware/tree/master/keyboards/sofle/keymaps/helltm) |
 | Exnuz project contributions | Project-specific firmware additions, display/menu integration, WPM presentation, build/recovery tools, original Panda Face generator and independent color editor. File-level notices and the provenance review describe the asserted scope. A tool-created file alone is not proof of ownership or permission to relicense third-party material. | [PandaKB Sofle project](https://github.com/Exnuz/pandakb-sofle-rmk) |
 
 ## Embedded runtime and radio dependencies

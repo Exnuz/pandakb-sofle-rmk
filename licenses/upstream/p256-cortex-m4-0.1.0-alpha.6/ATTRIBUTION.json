@@ -6,5 +6,7 @@
     "Nicolas Stalder <n@stalder.io>"
   ],
   "repository": "https://github.com/ycrypto/p256-cortex-m4",
-  "basis": "Published crate Cargo license declaration; packaged README and manifest retained. Standalone license file absent in the audited upstream tree."
+  "basis": "Published crate Cargo license declaration; packaged README and manifest retained. Standalone license file absent in the audited upstream tree.",
+  "evidence_type": "published_declaration_with_standard_terms",
+  "limitation": "Standard terms supplement is not an upstream permission letter or an original upstream copyright notice."
 }

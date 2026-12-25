@@ -79,7 +79,7 @@ async fn ui_task(mut i2c:twim::Twim<'static>,_power:Output<'static>){
   let live_history=history.live(shown);
   let battery=match state::battery(){BatteryStatus::Available{level,..}=>level,_=>None};
   let model=render::Model{wpm:shown,layer:state::LAYER.load(Relaxed),mods:state::MODS.load(Relaxed),leds:state::LEDS.load(Relaxed),battery,usb:state::usb_powered(),mode,link,page:if left{state::PAGE.load(Relaxed)}else{0},selection:state::SELECTION.load(Relaxed),brightness:state::BRIGHT.load(Relaxed),history:&live_history};
-  let frame=if tick<2500 {let mut f=render::Frame::new();f.center("RC8.3",36,1);f.center(if left{"LEFT"}else{"RIGHT"},52,1);f.hardware()}else{render::Frame::draw(left,&model,tick).hardware()};
+  let frame=if tick<2500 {let mut f=render::Frame::new();f.center("RC8.4",36,1);f.center(if left{"LEFT"}else{"RIGHT"},52,1);f.hardware()}else{render::Frame::draw(left,&model,tick).hardware()};
   if frame!=previous||!initialized{if display(&mut i2c,&frame,&previous,&mut initialized).await{previous=frame;}}
   ui_tick.next().await;
  }
