@@ -64,7 +64,7 @@ def binary_snapshot(root, manifest, approved):
                  'ACKNOWLEDGEMENTS.md', 'docs/COMPONENT-PROVENANCE.md', 'docs/MIGRATION.md',
                  'docs/LOCAL_RC8_8_RU.md', 'docs/RC9_5.md', 'docs/RC9_5_RU.md', 'docs/RC9_5_AUDIT.md',
                  'docs/SOFTWARE_AUDIT_RC8_4.md', 'docs/RECOVERY_EN.md', 'docs/RECOVERY_RU.md',
-                 'docs/HARDWARE.md', 'docs/LICENSING.md']:
+                 'docs/HARDWARE.md', 'docs/LICENSING.md', 'docs/rc95-preview.png']:
         files[name] = approved[name]
     for name, data in approved.items():
         if name.startswith('licenses/'):

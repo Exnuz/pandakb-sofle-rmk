@@ -27,6 +27,10 @@ impl GuiGuard {
             self.blocked &= modifiers & 0x88;
         }
         self.locked = locked;
+        self.visible(modifiers, locked)
+    }
+    /// Observe the report mask without changing the release/rearm state.
+    pub fn visible(&self, modifiers: u8, locked: bool) -> u8 {
         modifiers & !(if locked { 0x88 } else { self.blocked })
     }
 }
@@ -38,8 +42,11 @@ mod tests {
         let mut g = GuiGuard::default();
         assert_eq!(g.filter(0x89, false), 0x89);
         assert_eq!(g.filter(0x89, true), 1);
+        assert_eq!(g.visible(0x88, true), 0);
+        assert_eq!(g.visible(0x89, false), 1);
         assert_eq!(g.filter(0x89, false), 1);
         assert_eq!(g.filter(1, false), 1);
+        assert_eq!(g.visible(0x88, false), 0x88);
         assert_eq!(g.filter(0x89, false), 0x89);
     }
     #[test]

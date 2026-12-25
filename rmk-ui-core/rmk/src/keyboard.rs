@@ -2028,8 +2028,12 @@ impl<'a> Keyboard<'a> {
 
         if let Some(slot) = slot {
             if matches!(event.pos, crate::event::KeyboardEventPos::Key(_)) {
-                crate::panda_wpm::record(key as u8, self.held_modifiers.into_bits());
-                crate::panda_stats::record(key as u8,self.held_modifiers.into_bits(),Instant::now().as_millis()as u32);
+                let mods = self.gui_guard.visible(
+                    self.held_modifiers.into_bits(),
+                    crate::panda_input::WIN_LOCK.load(core::sync::atomic::Ordering::Relaxed),
+                );
+                crate::panda_wpm::record(key as u8, mods);
+                crate::panda_stats::record(key as u8, mods, Instant::now().as_millis() as u32);
             }
             self.held_keycodes[slot] = key;
             self.registered_keys[slot] = Some(event);
