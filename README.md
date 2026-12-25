@@ -1,5 +1,7 @@
 # PandaKB Sofle RMK
 
+See [acknowledgements and source lineage](ACKNOWLEDGEMENTS.md) for upstream authors, references and component credits.
+
 Experimental RMK firmware for the PandaKB Sofle with nice!nano v2–compatible nRF52840 controllers. The keyboard works over USB, Bluetooth or an optional USB receiver built with a 3rd controller.
 
 ## OLED displays
