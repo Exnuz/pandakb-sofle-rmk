@@ -16,7 +16,7 @@ pub fn verify() {
     assert_eq!(capabilities_reply[15], 1);
     assert_eq!(capabilities_reply[16], 1);
     assert_eq!(capabilities_reply[17], 1);
-    assert_eq!(capabilities_reply[18],17);
+    assert_eq!(capabilities_reply[18], 17);
     assert!(capabilities_reply[19..].iter().all(|v| *v == 0));
     assert!(panda_reply::matches(
         &capabilities_request,
@@ -348,6 +348,7 @@ fn link_policy_and_telemetry() {
     assert_eq!(link::mv(false), 4100);
     assert!(!link::right_visible());
     assert!(crate::panda_system::RIGHT_BATTERY.load(Relaxed) > 80);
+    assert_eq!(link::right_rgb(), None);
     let old_version = panda_system::RIGHT_VERSION.swap(panda_system::VERSION, Relaxed);
     let since = CLOCK.load(Relaxed);
     let mut ad = [0; 32];
@@ -364,10 +365,23 @@ fn link_policy_and_telemetry() {
     assert_eq!(right_level(), 255);
     link::receive_report([1, 0, 0x04, 0x10, 0, 0, 0, 0]);
     assert_eq!(right_level(), 89);
+    for level in [0, 1, 99, 100] {
+        link::receive_report([128 + level, 0, 0x04, 0x10, 0, 0, 0, 0]);
+        assert_eq!(link::right_rgb(), Some(level));
+    }
+    CLOCK.store(since.wrapping_add(3999), Relaxed);
+    link::receive_report([229, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(link::right_rgb(), Some(100));
     CLOCK.store(since.wrapping_add(4000), Relaxed);
+    assert_eq!(link::right_rgb(), None);
     assert_eq!(right_level(), 255);
     CLOCK.store(since, Relaxed);
+    link::receive_config(link::config_frame());
+    link::APPLIED_RGB.store(78, Relaxed);
+    assert_eq!(link::report_frame()[0], 128 + 78);
     link::forget_peer();
+    assert_eq!(link::report_frame()[0], 1);
+    assert_eq!(link::right_rgb(), None);
     assert!(!link::peer_fresh());
     assert_eq!(right_level(), 255);
     panda_system::RIGHT_VERSION.store(old_version, Relaxed);

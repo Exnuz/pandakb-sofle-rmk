@@ -186,6 +186,7 @@ pub struct Diagnostics {
     pub wire_presses: u16,
     pub ble_presses: u16,
     pub mv: [u16; 2],
+    pub right_rgb: Option<u8>,
     pub usb: [bool; 2],
     pub shared: bool,
 }
@@ -335,6 +336,8 @@ pub fn frame_key(left: bool, m: &Model, s: &SystemModel, tick: u64) -> FrameKey 
             screen,
             usb: [false, s.diagnostics.usb[1]],
             mv: s.diagnostics.mv,
+            right_rgb: s.diagnostics.right_rgb,
+            mode: s.diagnostics.mode,
             ..Default::default()
         };
     } else if screen == 2 {
@@ -562,28 +565,60 @@ impl Frame {
     }
     fn compact(&mut self, m: &Model, s: &SystemModel) {
         let d = s.diagnostics;
-        let mut text = heapless::String::<10>::new();
-        self.voltage("L", d.mv[0], 12);
-        if m.brightness == 0 {
-            text.push_str("OFF").ok();
+        // The two columns show the available transport and the configured policy.
+        let route = if s.wired_active {
+            "TRRS"
+        } else if s.split_connected {
+            "BLE"
         } else {
-            write!(text, "{}%", m.brightness.min(100)).ok();
+            "--"
+        };
+        let policy = match d.mode {
+            1 => "BT",
+            2 => "TR",
+            _ => "AU",
+        };
+        self.text(route, 1, 1, 1, true);
+        self.text("P:", 18, 1, 1, true);
+        self.text(policy, 24, 1, 1, true);
+        if s.route_progress > 0 {
+            self.rect(1, 7, s.route_progress.min(16) as i16, 1, true);
         }
-        self.pair("RGB", &text, 21);
-        self.rect(0, 29, 32, 1, true);
-        text.clear();
-        if !s.split_connected && !s.wired_active {
-            text.push_str("OFF").ok();
-        } else if d.usb[1] {
-            text.push_str("USB").ok();
-        } else if let Some(v) = s.right_battery {
-            write!(text, "{}%", v.min(100)).ok();
-        } else {
-            text.push_str("--").ok();
+        for y in [35, 62] {
+            self.rect(1, y, 30, 1, true);
         }
-        self.pair("R", &text, 34);
-        self.voltage("R", d.mv[1], 43);
-        self.rect(0, 53, 32, 1, true);
+        for i in 0..2 {
+            let y = 11 + i as i16 * 28;
+            let online = i == 0 || s.split_connected || s.wired_active;
+            let (side, usb, bat, rgb) = if i == 0 {
+                ("L", m.usb, m.battery, Some(m.brightness))
+            } else {
+                ("R", d.usb[1], s.right_battery, d.right_rgb)
+            };
+            let mut t = heapless::String::<10>::new();
+            if online && (1000..=9999).contains(&d.mv[i]) {
+                let cv = (d.mv[i] + 5) / 10;
+                write!(t, "{}.{:02}V", cv / 100, cv % 100).ok();
+            } else {
+                t.push_str("--").ok();
+            }
+            for (row, label, value) in [(0, side, None), (8, "BAT", bat), (16, "RGB", rgb)] {
+                if row != 0 {
+                    t.clear();
+                    if !online {
+                        t.push_str("OFF").ok();
+                    } else if row == 8 && usb {
+                        t.push_str("USB").ok();
+                    } else if let Some(v) = value {
+                        write!(t, "{}%", v.min(100)).ok();
+                    } else {
+                        t.push_str("--").ok();
+                    }
+                }
+                self.text(label, 1, y + row, 1, true);
+                self.text(&t, 31 - Self::text_width(&t, 1), y + row, 1, true);
+            }
+        }
     }
     fn diagnostic(&mut self, s: &SystemModel) {
         let d = s.diagnostics;
@@ -667,14 +702,14 @@ impl Frame {
             _ => m.layer % 3,
         };
         let labels: [&str; 3] = if m.layer < 3 {
-            ["L", "B", "R"]
+            ["L", "C", "R"]
         } else if m.layer < 6 {
             ["3", "4", "5"]
         } else {
             ["6", "7", "-"]
         };
         for (index, label) in labels.iter().enumerate() {
-            let x = index as i16 * 11;
+            let x = [1, 12, 22][index];
             let on = if m.layer < 3 {
                 index as u8 == active
             } else {
@@ -685,7 +720,7 @@ impl Frame {
                         m.layer - 6
                     }
             };
-            self.tile(label, x, 59, 10, 11, on);
+            self.tile(label, x, 65, [9, 8, 9][index], 11, on);
         }
         for (index, label) in ["WIN", "ALT", "CTL", "SFT"].iter().enumerate() {
             let on = match index {
@@ -696,14 +731,17 @@ impl Frame {
             };
             self.tile(
                 label,
-                (index % 2) as i16 * 17,
-                74 + (index / 2) as i16 * 11,
-                15,
+                1 + (index % 2) as i16 * 16,
+                78 + (index / 2) as i16 * 11,
+                14,
                 9,
                 on,
             );
         }
-        self.badge("CAPS", 96, m.leds & 2 != 0);
+        self.tile("CAPS", 1, 100, 30, 9, m.leds & 2 != 0);
+        if versions_differ(s) {
+            return;
+        }
         self.center(
             match m.layer {
                 0 => "BASE",
@@ -716,11 +754,11 @@ impl Frame {
                 7 => "MOUSE",
                 _ => "LAYER?",
             },
-            109,
+            111,
             1,
         );
     }
-    fn tile(&mut self, text: &str, x: i16, y: i16, width: i16, height: i16, on: bool) {
+    pub(crate) fn tile(&mut self, text: &str, x: i16, y: i16, width: i16, height: i16, on: bool) {
         self.rect(x, y, width, height, true);
         if !on {
             self.rect(x + 1, y + 1, width - 2, height - 2, false);
@@ -742,7 +780,7 @@ impl Frame {
             _ => "USB",
         };
         let on = m.link == 2 || (m.link == 1 && (tick / 500) % 2 == 0);
-        self.badge(name, 117, on);
+        self.tile(name, 1, 118, 30, 9, on);
     }
     fn window_text(&mut self, t: &str, y: i16, width: i16, offset: i16, on: bool) {
         let mut x = (32 - width) / 2 - offset;
@@ -958,7 +996,9 @@ impl Frame {
     pub fn draw_keyed(m: &Model, s: &SystemModel, tick: u64, key: &FrameKey) -> Self {
         let left = key.left;
         let mut f = Self::new();
-        f.header(m, s);
+        if !(left && m.page == 0 && s.diagnostics.screen() == 1) {
+            f.header(m, s);
+        }
         if m.page != 0 {
             f.menu(m, s, tick);
         } else if left {
@@ -978,7 +1018,11 @@ impl Frame {
             && versions_differ(s)
             && (left || ((s.split_connected || s.control_ready) && !statistics::award_active(s)))
         {
-            f.badge("VER!", 105, true);
+            if left && s.diagnostics.screen() != 2 {
+                f.center("VER!", 111, 1);
+            } else {
+                f.badge("VER!", 105, true);
+            }
         }
         if !left && !s.split_connected && !s.control_ready {
             // Wired input can remain live without a current host-status feed.

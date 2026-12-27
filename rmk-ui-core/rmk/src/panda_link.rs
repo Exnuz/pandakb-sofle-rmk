@@ -10,6 +10,14 @@ static LEFT: AtomicBool = AtomicBool::new(true);
 static PEER: AtomicU8 = AtomicU8::new(0);
 static SEEN: AtomicBool = AtomicBool::new(false);
 static LAST: AtomicU32 = AtomicU32::new(0);
+// LEFT requests the extended report via the unused config flag 7.
+// Older LEFT boards always receive the original v1 report.
+pub static APPLIED_RGB: AtomicU8 = AtomicU8::new(0);
+static REMOTE_RGB: AtomicU8 = AtomicU8::new(255);
+pub fn right_rgb() -> Option<u8> {
+    let v = REMOTE_RGB.load(Relaxed);
+    (v <= 100 && fresh()).then_some(v)
+}
 static VISIBLE: AtomicBool = AtomicBool::new(true);
 static VOLTS: [AtomicU16; 2] = [const { AtomicU16::new(0) }; 2];
 static FILTER: AtomicU16 = AtomicU16::new(0);
@@ -217,6 +225,7 @@ fn fresh() -> bool {
 pub fn forget_peer() {
     SEEN.store(false, Relaxed);
     PEER.store(0, Relaxed);
+    REMOTE_RGB.store(255, Relaxed);
     VOLTS[1].store(0, Relaxed);
     PEER_SCAN.store(0, Relaxed);
     PEER_STACK.store(0, Relaxed);
@@ -361,7 +370,7 @@ pub fn scan(us: u64, _edge: bool) {
 pub fn config_frame() -> [u8; 12] {
     let mut d = [0; 12];
     d[..11].copy_from_slice(&settings());
-    d[11] = u8::from(supply_usb()) | (u8::from(!idle()) << 1) | (u8::from(shared()) << 2);
+    d[11] = 0x80 | u8::from(supply_usb()) | (u8::from(!idle()) << 1) | (u8::from(shared()) << 2);
     d
 }
 pub fn receive_config(d: [u8; 12]) {
@@ -378,7 +387,11 @@ pub fn receive_config(d: [u8; 12]) {
 }
 pub fn report_frame() -> [u8; 8] {
     let mut d = [0; 8];
-    d[0] = 1;
+    d[0] = if fresh() && PEER.load(Relaxed) & 0x80 != 0 {
+        0x80 | APPLIED_RGB.load(Relaxed).min(100)
+    } else {
+        1
+    };
     d[1] = u8::from(supply_usb())
         | (u8::from(VISIBLE.load(Relaxed)) << 1)
         | 8
@@ -390,9 +403,15 @@ pub fn report_frame() -> [u8; 8] {
 }
 pub fn receive_report(d: [u8; 8]) {
     let v = u16::from_le_bytes([d[2], d[3]]);
-    if d[0] != 1 || v > 6000 {
+    if v > 6000 {
         return;
     }
+    let rgb = match d[0] {
+        1 => 255,
+        128..=228 => d[0] & 127,
+        _ => return,
+    };
+    REMOTE_RGB.store(rgb, Relaxed);
     observe(d[1]);
     VOLTS[1].store(v, Relaxed);
     let level = if d[1] & 1 == 0 {

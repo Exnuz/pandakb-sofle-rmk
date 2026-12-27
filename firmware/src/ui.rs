@@ -25,7 +25,7 @@ use rmk::types::{self, battery::BatteryStatus};
 pub static PHASE: AtomicU8 = AtomicU8::new(1);
 // Last applied brightness after per-half adjustment, sleep, mode and safety cap.
 // A lit LED can still be dark in a black palette or during a layer fade.
-static APPLIED_RGB: AtomicU8 = AtomicU8::new(0);
+use rmk::panda_link::APPLIED_RGB;
 fn battery_percent(left: bool) -> Option<u8> {
     match link_config::battery_level(left) {
         v @ 0..=100 => Some(v),
@@ -194,8 +194,11 @@ fn system_model(
             diagnostics.usb[1] = false;
             diagnostics.mv[1] = 0;
         }
+        diagnostics.mode = link_config::mode();
+        if left && dashboard == 1 && (split_connected || wired) {
+            diagnostics.right_rgb = link_config::right_rgb();
+        }
         if dashboard == 2 {
-            diagnostics.mode = link_config::mode();
             (diagnostics.quality, diagnostics.rtt_tenth_ms) = meter.read(
                 now,
                 wired && diagnostics.mode != 1,
@@ -765,7 +768,7 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
                         render::Frame::draw_keyed(&model, &system, tick, cached).hardware()
                     } else {
                         let mut f = render::Frame::new();
-                        f.center("RC9.38", 36, 1);
+                        f.center("RC9.39", 36, 1);
                         f.center(if left { "LEFT" } else { "RIGHT" }, 52, 1);
                         f.hardware()
                     };
