@@ -13,6 +13,10 @@ pub mod ble;
 pub mod central;
 /// Common abstraction layer of split driver
 pub(crate) mod driver;
+#[cfg(feature = "_ble")]
+pub mod hybrid;
+#[cfg(feature = "_ble")]
+mod hybrid_model;
 pub(crate) mod panda_sync;
 pub mod peripheral;
 #[cfg(feature = "rp2040")]
@@ -198,6 +202,13 @@ pub(crate) enum SplitMessage {
     PandaRightPreferences {
         flags: u16,
     },
+    // Appended for wire compatibility with preceding builds. Each notification
+    // represents an entire 30-bit matrix plus its wrapping edge sequence.
+    PandaHybridStart {
+        cookie: u16,
+        frame: [u8; 6],
+    },
+    PandaHybridFrame([u8; 6]),
 }
 
 // -----------------------------------------------------------------------

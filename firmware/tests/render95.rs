@@ -1,4 +1,4 @@
-//! Standalone tests/preview of the actual RC9.13 renderer, without USB/BLE devices.
+//! Standalone tests/preview of the actual RC9.14 renderer, without USB/BLE devices.
 #![allow(dead_code)]
 pub mod panda_colors {
     pub static REVISION: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -66,6 +66,83 @@ fn region(f: &Frame, x: usize, y: usize, w: usize, h: usize) -> Vec<bool> {
     (y..y + h)
         .flat_map(|yy| (x..x + w).map(move |xx| pixel(f, xx, yy)))
         .collect()
+}
+
+#[test]
+fn route_uses_real_split_state_and_preserves_charge_and_host() {
+    let history = [0; 30];
+    let mut m = model(&history);
+    m.battery = Some(100);
+    let s = settings();
+    for left in [true, false] {
+        for mode in 0..=4 {
+            m.mode = mode;
+            for page in [0, 1, 6, 10] {
+                m.page = page;
+                let base = Frame::draw_with_system(left, &m, &s, 0);
+                let base_key = frame_key(left, &m, &s, 0);
+                for (wired_active, split_connected, label) in [
+                    (true, true, "TRRS"),
+                    (false, true, "BLE"),
+                    (true, false, "TRRS"),
+                    (false, false, "--"),
+                ] {
+                    let route = SystemModel {
+                        split_connected,
+                        wired_active,
+                        ..s
+                    };
+                    let frame = Frame::draw_with_system(left, &m, &route, 0);
+                    let mut expected = Frame::new();
+                    expected.text(label, 0, 1, 1, true);
+                    expected.text("100%", 17, 1, 1, true);
+                    assert_eq!(region(&frame, 0, 0, 32, 7), region(&expected, 0, 0, 32, 7));
+                    if left || split_connected {
+                        assert_eq!(
+                            region(&frame, 0, 117, 32, 11),
+                            region(&base, 0, 117, 32, 11)
+                        );
+                    } else {
+                        expected.badge(if wired_active { "HOST?" } else { "NO LEFT" }, 117, false);
+                        assert_eq!(
+                            region(&frame, 0, 117, 32, 11),
+                            region(&expected, 0, 117, 32, 11)
+                        );
+                    }
+                    if frame.pixels != base.pixels {
+                        assert_ne!(frame_key(left, &m, &route, 0), base_key);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn right_without_ble_never_presents_stale_telemetry() {
+    let history = [120; 30];
+    let mut m = model(&history);
+    let mut s = settings();
+    s.split_connected = false;
+    s.wired_active = true;
+    let frame = Frame::draw_with_system(false, &m, &s, 0);
+    let key = frame_key(false, &m, &s, 0);
+    s.stats.award = 2;
+    s.stats.award_ms = 250;
+    s.stats.page = 3;
+    m.wpm += 50;
+    assert_eq!(frame_key(false, &m, &s, 700), key);
+    assert_eq!(
+        Frame::draw_with_system(false, &m, &s, 700).pixels,
+        frame.pixels
+    );
+    s.split_connected = true;
+    let recovered = Frame::draw_with_system(false, &m, &s, 700);
+    assert_ne!(frame_key(false, &m, &s, 700), key);
+    assert_ne!(
+        region(&recovered, 0, 10, 32, 100),
+        region(&frame, 0, 10, 32, 100)
+    );
 }
 
 #[test]
@@ -667,8 +744,33 @@ fn export_actual_framebuffer_preview() {
         examples.push((label, s, 0, 0, page, 100));
     }
     let mut html = String::from(
-        "<!doctype html><meta charset='utf-8'><title>RC9.13 actual framebuffer preview</title><style>body{background:#121720;color:#e8f1fa;font:14px system-ui;margin:28px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}.card{background:#1d2633;border-radius:12px;padding:12px}.pair{display:flex;gap:22px;justify-content:center}svg{width:96px;height:384px;border:6px solid #060a10;image-rendering:pixelated}h2{font-size:14px}</style><h1>RC9.13 · actual Rust framebuffer</h1><p>Original approved panda layout. Fixed 0–180 WPM / 15 × 4-second bars. Logical 32×128 view; hardware rotation is tested separately. No hardware connected.</p><div class='grid'>",
+        "<!doctype html><meta charset='utf-8'><title>RC9.14 actual framebuffer preview</title><style>body{background:#121720;color:#e8f1fa;font:14px system-ui;margin:28px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}.card{background:#1d2633;border-radius:12px;padding:12px}.pair{display:flex;gap:22px;justify-content:center}svg{width:96px;height:384px;border:6px solid #060a10;image-rendering:pixelated}h2{font-size:14px}</style><h1>RC9.14 · actual Rust framebuffer</h1><p>Top left shows the key path between halves (TRRS, BLE, or --). Bottom shows the host. HOST? means RIGHT has no BLE status feed. Default graph shows 15 × 4-second bars. Logical 32×128 view; hardware rotation is tested separately. No hardware connected.</p><div class='grid'>",
     );
+    for (label, wired_active, split_connected) in [
+        ("USB · TRRS keys + BLE control", true, true),
+        ("USB · BLE keys + control", false, true),
+        ("USB · TRRS keys, no BLE control", true, false),
+        ("USB · halves disconnected", false, false),
+    ] {
+        let s = SystemModel {
+            split_connected,
+            wired_active,
+            ..base
+        };
+        let mut m = model(&h);
+        m.usb = true;
+        m.mode = 4;
+        m.battery = Some(100);
+        let l = Frame::draw_with_system(true, &m, &s, 100);
+        m.usb = false;
+        m.battery = Some(76);
+        let r = Frame::draw_with_system(false, &m, &s, 100);
+        html.push_str(&format!(
+            "<section class='card'><h2>{label}</h2><div class='pair'>{}{}</div></section>",
+            svg(&l),
+            svg(&r)
+        ));
+    }
     for (label, s, mods, leds, page, tick) in examples {
         let mut m = model(&h);
         m.mods = mods;

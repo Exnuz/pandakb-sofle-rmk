@@ -5,7 +5,7 @@
 This package targets the documented Panda Sofle nice!nano-v2-derived nRF52840
 pin profile, SSD1306 and 36 LEDs per half. Confirm the actual PCB and controller.
 LEFT is the central, RIGHT is its BLE peripheral, RECEIVER is an optional USB
-dongle. The route is RIGHT → LEFT → RECEIVER. TRRS data is not implemented.
+dongle. The route is RIGHT → LEFT → RECEIVER. RC9.14 adds a parallel key path over TRRS. For recovery use BLE with TRRS disconnected. Check [electrical limits](HARDWARE.md) before connecting a cable.
 Battery percentage calibration and shared-power wiring need hardware validation.
 
 ## Preserve settings
@@ -15,8 +15,8 @@ Export colors independently. Keep the known-working UF2 for each role and its
 SHA256. Neither backup contains a proven portable copy of all BLE bonds.
 Do not clear bonds or reset storage as part of a routine firmware update.
 
-Use matching RC9.13 images for the roles in your setup. RC8.1 introduced color
-capabilities and is only the minimum editor protocol version. RC9.13 changes
+Use matching RC9.14 images for the roles in your setup. RC8.1 introduced color
+capabilities and is only the minimum editor protocol version. RC9.14 changes
 receiver routing and lighting behavior. Storage identifiers and layout geometry
 are preserved in source; migration hardware tests remain pending.
 See [migration](MIGRATION.md) for role selection and checkpoints.

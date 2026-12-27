@@ -242,3 +242,11 @@ These are protocol budgets, not measured response times.
 проверьте изменения через Preview; сохранение во flash всегда отдельное.
 Обычное RGB-сохранение не считает настройки питания/OLED сохранёнными.
 Полный JSON-профиль не содержит раскладку Vial, Bluetooth-привязки и статистику.
+
+## Checking the optional RC9.14 key link
+
+Read LEFT or RECEIVER, then open Operation report. Use Refresh status in the
+RGB preferences section after typing on RIGHT. TRRS ON means recent valid
+wire exchanges. An increase in TRRS first (RIGHT) confirms that the wire
+delivered new key presses before their BLE copies. The count resets on LEFT
+restart and wraps at 65536. The editor never switches power or cable mode.

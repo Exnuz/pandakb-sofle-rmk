@@ -62,6 +62,7 @@ async function createApp(t, initial = newProject('qmk'), applying, options = {})
   Colors.prototype.preview = async value => { calls.previewed.push(structuredClone(value)); await applying?.promise; };
   Colors.prototype.save = async value => { calls.saved.push(structuredClone(value)); };
   Colors.prototype.getDiagnostics = () => ({ platform: 'qmk', verified: true, canSave: true,
+    firmwareStatus:{splitLink:{ble:true,trrs:true,wireFirstPresses:123}},
     usbEndpointRole: 'receiver', colorTargetRole: 'left-central', capability: { version: 1, layers: 8, ledsPerLayer: 72 },
     lastOperation: { name: 'preview', status: 'success', verification: 'changed-blocks', elapsedMs: 42, changedBlocks: 1 },
     transport: { requests: 4, successes: 4, ignoredReplies: 1, timeouts: 0, rejections: 0, sendErrors: 0, rttMedianMs: 2, rttP95Ms: 4 } });
@@ -334,6 +335,7 @@ test('Fast preview enables Save only for its revision and shows operation diagno
   assert.equal(calls.previewed.length, 1); assert.equal(calls.applied.length, 0);
   assert.equal(elements.get('save').disabled, false); assert.match(elements.get('diagnostics').textContent, /changed-blocks/);
   assert.match(elements.get('diagnostics').textContent, /42 ms/); assert.match(elements.get('diagnostics').textContent, /median 2.0 ms/);
+  assert.match(elements.get('diagnostics').textContent, /Split BLE ON .*TRRS ON .*RIGHT.*123/);
   assert.match(elements.get('diagnostics').textContent, /USB endpoint: receiver · color target: left-central/);
   assert.match(elements.get('diagnostics').textContent, /capability version 1/);
   elements.get('export-report').onclick(); assert.match(downloads.at(-1).download, /operation-report.json$/);

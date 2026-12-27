@@ -105,6 +105,10 @@ fn verify_extensions() {
     let mut status = [0; 32];
     status[..2].copy_from_slice(&[2, 0xad]);
     let old = exchange(status);
+    assert_eq!(&old[28..], &[1, 1, 0x34, 0x12]);
+    crate::split::hybrid::ACTIVE.store(true, Relaxed);
+    assert_eq!(&exchange(status)[28..], &[1, 3, 0x34, 0x12]);
+    crate::split::hybrid::ACTIVE.store(false, Relaxed);
     assert_eq!(&old[2..4], &panda_system::VERSION.to_le_bytes());
     let mut prefs = [0; 32];
     prefs[..10].copy_from_slice(&[2, 0xaf, 8, 66, 100, 150, 22, 2, 3, 2]);

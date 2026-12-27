@@ -145,7 +145,7 @@ export class Colors {
     return { schemaVersion: 1, platform: this.platform,
       usb: { vendorId: device.vendorId, productId: device.productId },
       usbEndpointRole: endpointRole(device), colorTargetRole: this.colorTargetRole,
-      firmwareStatus: this.statusSnapshot ? {versions:{...this.statusSnapshot.versions},rightSync:this.statusSnapshot.rightSync,profile:this.statusSnapshot.profile,activeLayer:this.statusSnapshot.activeLayer,revision:this.statusSnapshot.revision,batteries:{...this.statusSnapshot.batteries},flashFault:this.statusSnapshot.flashFault,reconnects:this.statusSnapshot.reconnects,retries:this.statusSnapshot.retries} : null,
+      firmwareStatus: this.statusSnapshot ? {versions:{...this.statusSnapshot.versions},rightSync:this.statusSnapshot.rightSync,profile:this.statusSnapshot.profile,activeLayer:this.statusSnapshot.activeLayer,revision:this.statusSnapshot.revision,batteries:{...this.statusSnapshot.batteries},flashFault:this.statusSnapshot.flashFault,reconnects:this.statusSnapshot.reconnects,retries:this.statusSnapshot.retries,splitLink:this.statusSnapshot.splitLink ? {...this.statusSnapshot.splitLink} : null} : null,
       capability: this.capability ? { ...this.capability } : null,
       verified: this.verified,
       canSave: !this.busy && this.verified && !!this.appliedSnapshot && sameProject(this.snapshot, this.appliedSnapshot),
@@ -293,7 +293,9 @@ export class Colors {
     const limits={mode:9,brightness:100,hue:255,saturation:255,speed:255,zone:2,flags:3,timeout:3};
     for(const [key,max] of Object.entries(limits))if(preferences[key]>max)throw new Error('Firmware returned invalid RGB preferences.');
     if(r[8]>3||r[17]>4||r[18]>7)throw new Error('Firmware returned invalid status.');
-    this.statusSnapshot={versions:{left:r[2]|r[3]<<8,right:r[4]|r[5]<<8,receiver:r[6]|r[7]<<8},rightSync:r[8],preferences,profile:r[17],activeLayer:r[18],revision:u32(r,19),batteries:{left:this.capability.advanced?r[23]:255,right:this.capability.advanced?r[24]:255},flashFault:this.capability.advanced?r[25]:null,reconnects:this.capability.advanced?r[26]:null,retries:this.capability.advanced?r[27]:null};
+    this.statusSnapshot={versions:{left:r[2]|r[3]<<8,right:r[4]|r[5]<<8,receiver:r[6]|r[7]<<8},rightSync:r[8],preferences,profile:r[17],activeLayer:r[18],revision:u32(r,19),batteries:{left:this.capability.advanced?r[23]:255,right:this.capability.advanced?r[24]:255},flashFault:this.capability.advanced?r[25]:null,reconnects:this.capability.advanced?r[26]:null,retries:this.capability.advanced?r[27]:null,
+      splitLink:this.capability.advanced && r[28]===1 && (r[2]|r[3]<<8)>=0x090e
+        ? {ble:!!(r[29]&1),trrs:!!(r[29]&2),wireFirstPresses:r[30]|r[31]<<8} : null};
     return structuredClone(this.statusSnapshot);
   }
   async refreshStatus(){return this.operation('status','none',async()=>{this.requireBaseline();return this.statusRequest();});}

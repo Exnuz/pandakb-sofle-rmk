@@ -158,7 +158,10 @@ pub struct SystemModel {
     pub test_row: u8,
     pub test_col: u8,
     pub test_encoder: u8,
+    /// BLE availability determines whether RIGHT has current host/telemetry state.
     pub split_connected: bool,
+    /// Validated inter-half key transport, independent of the host connection.
+    pub wired_active: bool,
     pub title: &'static str,
     pub lines: [&'static str; 16],
     pub current: u16,
@@ -186,6 +189,7 @@ impl Default for SystemModel {
             test_col: 255,
             test_encoder: 255,
             split_connected: true,
+            wired_active: false,
             title: "",
             lines: [""; 16],
             current: 0,
@@ -282,9 +286,10 @@ pub fn frame_key(left: bool, m: &Model, s: &SystemModel, tick: u64) -> FrameKey 
     if m.page == 16 {
         significant.stats.total = s.stats.total;
     }
-    let award = m.page == 0 && !left && statistics::award_active(s);
-    let speed = m.page == 0 && !left && !award && s.stats.page.min(7) == 0;
-    if m.page == 0 && !left {
+    let telemetry = m.page == 0 && !left && s.split_connected;
+    let award = telemetry && statistics::award_active(s);
+    let speed = telemetry && !award && s.stats.page == 0;
+    if telemetry {
         if award {
             significant.stats.award = s.stats.award;
             significant.stats.award_value = s.stats.award_value;
@@ -375,7 +380,7 @@ pub fn frame_key(left: bool, m: &Model, s: &SystemModel, tick: u64) -> FrameKey 
             } else {
                 0
             },
-            if !left && m.page == 0 && statistics::award_active(s) {
+            if award {
                 if s.animation == 2 {
                     6
                 } else {
@@ -384,7 +389,7 @@ pub fn frame_key(left: bool, m: &Model, s: &SystemModel, tick: u64) -> FrameKey 
             } else {
                 0
             },
-            if !left && m.page == 0 && statistics::award_active(s) {
+            if award {
                 statistics::award_bar(s.stats.award_ms)
             } else {
                 0
@@ -469,13 +474,16 @@ impl Frame {
         let x = (32 - Self::text_width(t, 1)) / 2;
         self.text(t, x, y + 2, 1, !on);
     }
-    fn battery(&mut self, m: &Model) {
-        self.rect(1, 0, 12, 7, true);
-        self.rect(2, 1, 10, 5, false);
-        self.rect(13, 2, 1, 3, true);
-        if let Some(value) = m.battery {
-            self.rect(3, 2, (value.min(100) as i16 * 8 / 100).max(0), 3, true);
-        }
+    fn header(&mut self, m: &Model, s: &SystemModel) {
+        // TRRS and 100% each occupy 15 pixels. Keep columns 15 and 16 clear.
+        let route = if s.wired_active {
+            "TRRS"
+        } else if s.split_connected {
+            "BLE"
+        } else {
+            "--"
+        };
+        self.text(route, 0, 1, 1, true);
         let mut text = heapless::String::<5>::new();
         if let Some(value) = m.battery {
             write!(text, "{}%", value.min(100)).ok();
@@ -760,19 +768,31 @@ impl Frame {
     }
     pub fn draw_with_system(left: bool, m: &Model, s: &SystemModel, tick: u64) -> Self {
         let mut f = Self::new();
-        f.battery(m);
+        f.header(m, s);
         if m.page != 0 {
             f.menu(m, s, tick);
         } else if left {
             f.home_left(m, s, tick);
-        } else {
+        } else if s.split_connected {
             statistics::draw(&mut f, m, s);
+        } else {
+            // Telemetry and host status arrive via BLE even while key data use TRRS.
+            // Never display an old WPM, level or award as if it were current.
+            f.badge("KEYS", 18, s.wired_active);
+            f.center(if s.wired_active { "ON" } else { "OFF" }, 35, 2);
+            f.rect(2, 60, 28, 1, true);
+            f.center("NO BLE", 74, 1);
+            f.center("NO SYNC", 87, 1);
         }
-        if m.page == 0 && versions_differ(s) && (left || !statistics::award_active(s)) {
+        if m.page == 0
+            && versions_differ(s)
+            && (left || (s.split_connected && !statistics::award_active(s)))
+        {
             f.badge("VER!", 105, true);
         }
         if !left && !s.split_connected {
-            f.badge("NO LEFT", 117, false);
+            // Wired input can remain live without a BLE host-status feed.
+            f.badge(if s.wired_active { "HOST?" } else { "NO LEFT" }, 117, false);
         } else if m.page != 0 && s.dirty {
             f.badge("UNSAVED", 117, true);
         } else if m.page != 0 && s.saved {

@@ -14,6 +14,18 @@ use std::{
         atomic::{AtomicU32, Ordering::Relaxed},
     },
 };
+mod split {
+    pub mod hybrid {
+        pub static ACTIVE: core::sync::atomic::AtomicBool =
+            core::sync::atomic::AtomicBool::new(false);
+        pub fn wired_active() -> bool {
+            ACTIVE.load(core::sync::atomic::Ordering::Relaxed)
+        }
+        pub fn wired_presses() -> u16 {
+            0x1234
+        }
+    }
+}
 static DIAGNOSTIC_SPLIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static CLOCK: AtomicU32 = AtomicU32::new(100);
 pub struct Instant(u32);

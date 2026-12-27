@@ -316,6 +316,9 @@ pub(crate) async fn run_peripheral_session<
             error!("BLE central error: {:?}", e);
         }
         set_peripheral_connected(id, false);
+        if id == 0 {
+            crate::split::hybrid::left_disconnect();
+        }
         #[cfg(feature = "host_lock")]
         for row in 0..matrix_config.rows {
             for col in 0..matrix_config.cols {

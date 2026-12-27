@@ -133,6 +133,15 @@ pub fn packet(req: &[u8; 32], reply: &mut [u8; 32]) -> bool {
                     sys::RECONNECTS.load(Relaxed),
                     sys::RETRIES.load(Relaxed),
                 ]);
+                reply[28..].fill(0);
+                #[cfg(all(feature = "split", feature = "_ble"))]
+                {
+                    use crate::split::hybrid;
+                    reply[28] = 1;
+                    reply[29] = u8::from(crate::DIAGNOSTIC_SPLIT.load(Relaxed))
+                        | (u8::from(hybrid::wired_active()) << 1);
+                    reply[30..].copy_from_slice(&hybrid::wired_presses().to_le_bytes());
+                }
             }
             0xae if req[2] < 8 => {
                 reply[3..].fill(0);

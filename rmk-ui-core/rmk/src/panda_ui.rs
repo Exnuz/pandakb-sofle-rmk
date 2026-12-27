@@ -616,6 +616,20 @@ pub async fn select() {
     }
     track_changes(before);
 }
+/// Drop a captured button without confirming a menu action on transport loss.
+pub fn cancel_recovery(row: u8, col: u8) -> bool {
+    if row >= 10 || col >= 6 {
+        return false;
+    }
+    let position = row * 6 + col;
+    let bit = 1u32 << (position % 32);
+    let captured = TEST_HELD[usize::from(position / 32)].fetch_and(!bit, Relaxed) & bit != 0;
+    let button = (row == 4 || row == 9)
+        && col == 5
+        && MENU_BUTTONS[usize::from(row == 9)].swap(0, Relaxed) != 0;
+    captured || button
+}
+
 /// Keep releases on the same path as their presses, even across a timeout.
 /// A key already held before test mode must still release on the host.
 pub async fn intercept(event: KeyboardEvent) -> u8 {
@@ -689,7 +703,16 @@ pub async fn intercept(event: KeyboardEvent) -> u8 {
                     if captured == target
                         && menu
                         && !testing
-                        && (k.row == 4 || crate::DIAGNOSTIC_SPLIT.load(Relaxed))
+                        && (k.row == 4 || crate::DIAGNOSTIC_SPLIT.load(Relaxed) || {
+                            #[cfg(all(feature = "split", feature = "_ble"))]
+                            {
+                                crate::split::hybrid::wired_active()
+                            }
+                            #[cfg(not(all(feature = "split", feature = "_ble")))]
+                            {
+                                false
+                            }
+                        })
                     {
                         select().await;
                     }

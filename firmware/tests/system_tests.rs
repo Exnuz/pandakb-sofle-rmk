@@ -160,8 +160,19 @@ pub fn verify() {
     assert_eq!(block_on(menu::intercept(key(9, 5, true))), 1);
     DIAGNOSTIC_SPLIT.store(false, Relaxed);
     assert_eq!(block_on(menu::intercept(key(9, 5, false))), 1);
-    DIAGNOSTIC_SPLIT.store(true, Relaxed);
     assert!(LOG.lock().unwrap().is_empty());
+    assert_eq!(block_on(menu::intercept(key(9, 5, true))), 1);
+    assert!(menu::cancel_recovery(9, 5));
+    assert!(!menu::cancel_recovery(9, 5));
+    assert!(LOG.lock().unwrap().is_empty());
+    crate::split::hybrid::ACTIVE.store(true, Relaxed);
+    assert_eq!(block_on(menu::intercept(key(9, 5, true))), 1);
+    assert_eq!(block_on(menu::intercept(key(9, 5, false))), 1);
+    assert_eq!(LOG.lock().unwrap().len(), 1);
+    LOG.lock().unwrap().clear();
+    crate::split::hybrid::ACTIVE.store(false, Relaxed);
+    DIAGNOSTIC_SPLIT.store(true, Relaxed);
+    root();
     pick(0);
     pick(6);
     pick(1);
@@ -312,7 +323,7 @@ pub fn verify() {
     assert_eq!(panda_wpm::take(), 6);
     assert_eq!(panda_wpm::take(), 0);
     println!(
-        "PASS RC9.13: paired encoders, menu & pairing guard, 60-key test isolation, RGB profiles, time wrap, Vial IDs and text-only WPM"
+        "PASS RC9.14: paired encoders, menu & pairing guard, 60-key test isolation, RGB profiles, time wrap, Vial IDs and text-only WPM"
     );
 }
 

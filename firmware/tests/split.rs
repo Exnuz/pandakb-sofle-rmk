@@ -460,3 +460,212 @@ fn burst_rgb_frames_coalesce_under_delayed_ack_without_losing_latest() {
         "coalesced packets {packets}, not4000 full-frame packets"
     );
 }
+
+#[path = "../../rmk-ui-core/rmk/src/split/hybrid_model.rs"]
+mod hybrid_model;
+mod hybrid {
+    use super::hybrid_model::{Edge, Frame, Router, Source};
+    fn pair() -> (Router, Source) {
+        let s = Source::new();
+        let mut r = Router::new();
+        r.hello(321, s.frame, 0);
+        assert!(!r.wire(1, 321, s.frame, s.history));
+        assert!(r.wire(9, 321, s.frame, s.history));
+        (r, s)
+    }
+    fn drain(r: &mut Router) -> Vec<Edge> {
+        core::iter::from_fn(|| r.pop()).collect()
+    }
+    #[test]
+    fn wire_requires_same_session_and_two_recent_responses() {
+        let mut r = Router::new();
+        let f = Frame::default();
+        for t in 0..5 {
+            assert!(!r.wire(t, 1, f, [255; 3]));
+        }
+        r.hello(1, f, 5);
+        assert!(!r.wire(6, 1, f, [255; 3]));
+        assert!(!r.wire(70, 1, f, [255; 3]));
+        assert!(!r.wire(71, 2, f, [255; 3]));
+        assert!(r.wire(72, 1, f, [255; 3]));
+        assert!(r.active(135));
+        assert!(!r.active(136));
+        r.hello(2, f, 137);
+        assert!(!r.wire(138, 1, f, [255; 3]));
+    }
+    #[test]
+    fn fastest_transport_wins_and_no_duplicate_on_crossover() {
+        let (mut r, mut s) = pair();
+        let down = s.update(4, 5, true);
+        assert!(r.wire(10, 321, down, s.history));
+        r.radio(down);
+        let up = s.update(4, 5, false);
+        r.radio(up);
+        assert!(r.wire(12, 321, up, s.history));
+        assert!(!r.wire(13, 321, down, [29, 255, 255]));
+        assert_eq!(
+            drain(&mut r),
+            [
+                Edge {
+                    id: 29,
+                    down: true,
+                    resync: false
+                },
+                Edge {
+                    id: 29,
+                    down: false,
+                    resync: false
+                }
+            ]
+        );
+        assert_eq!(r.wire_count, 1);
+        r.radio(s.update(3, 3, true));
+        assert!(r.wire(14, 321, s.frame, s.history));
+        assert_eq!(r.wire_count, 1);
+    }
+    #[test]
+    fn reversed_history_reconstructs_short_tap_and_chord_before_mirror() {
+        let (mut r, mut s) = pair();
+        let a = s.update(1, 0, true);
+        let b = s.update(1, 0, false);
+        let c = s.update(1, 3, true);
+        assert!(r.wire(17, 321, c, s.history));
+        for v in [a, b, c] {
+            r.radio(v);
+        }
+        assert_eq!(
+            drain(&mut r)
+                .into_iter()
+                .map(|e| (e.id, e.down))
+                .collect::<Vec<_>>(),
+            [(6, true), (6, false), (9, true)]
+        );
+        assert_eq!(r.wire_count, 2);
+    }
+    #[test]
+    fn no_stuck_keys_on_double_disconnect_and_no_click_from_recovery() {
+        let (mut r, mut s) = pair();
+        r.radio(s.update(4, 5, true));
+        assert_eq!(r.pop().unwrap().id, 29);
+        r.disconnect(20);
+        assert_eq!(r.expiry(), Some(73));
+        r.tick(72);
+        assert_eq!(r.pop(), None);
+        r.tick(73);
+        assert_eq!(
+            r.pop(),
+            Some(Edge {
+                id: 29,
+                down: false,
+                resync: true
+            })
+        );
+        r.tick(74);
+        assert_eq!(r.pop(), None);
+        assert!(!r.wire(80, 321, s.frame, s.history));
+        assert!(r.wire(88, 321, s.frame, s.history));
+        assert_eq!(
+            r.pop(),
+            Some(Edge {
+                id: 29,
+                down: true,
+                resync: true
+            })
+        );
+        r.hello(321, s.frame, 91);
+        assert_eq!(r.pop(), None);
+        r.radio(s.update(4, 5, false));
+        assert_eq!(r.pop().unwrap().down, false);
+    }
+    #[test]
+    fn wire_continues_while_ble_absent_and_replayed_tap_is_rejected() {
+        let (mut r, mut s) = pair();
+        r.disconnect(16);
+        let down = s.update(2, 1, true);
+        assert!(r.wire(18, 321, down, s.history));
+        let up = s.update(2, 1, false);
+        assert!(r.wire(26, 321, up, s.history));
+        assert!(r.already_seen(321, up));
+        assert!(!r.already_seen(326, up));
+        r.hello(321, down, 30);
+        assert_eq!(drain(&mut r).len(), 2);
+        r.radio(up);
+        assert!(r.pop().is_none());
+    }
+    #[test]
+    fn bad_history_and_impossible_masks_cannot_press_keys_or_renew_link() {
+        let (mut r, mut s) = pair();
+        let f = s.update(3, 3, true);
+        assert!(!r.wire(14, 321, f, [30, 0, 0]));
+        assert!(!r.wire(18, 321, f, [20, 0, 0]));
+        assert!(!r.wire(22, 321, Frame { seq: 0, held: 4 }, [255; 3]));
+        let invalid = Frame {
+            seq: 1,
+            held: 1 << 30,
+        };
+        assert!(!r.wire(28, 321, invalid, [255; 3]));
+        r.radio(invalid);
+        assert!(!r.active(73));
+        assert!(r.pop().is_none());
+    }
+    #[test]
+    fn gap_over_three_edges_keeps_fifo_but_bounds_held_state_repair() {
+        let (mut r, mut s) = pair();
+        r.radio(s.update(0, 0, true));
+        assert!(r.pop().unwrap().down);
+        s.update(0, 0, false);
+        s.update(0, 1, true);
+        s.update(0, 1, false);
+        s.update(0, 2, true);
+        assert!(r.wire(12, 321, s.frame, s.history));
+        assert!(r.wire(43, 321, s.frame, s.history));
+        assert!(r.pop().is_none());
+        assert!(r.wire(44, 321, s.frame, s.history));
+        assert_eq!(
+            drain(&mut r),
+            [
+                Edge {
+                    id: 0,
+                    down: false,
+                    resync: true
+                },
+                Edge {
+                    id: 2,
+                    down: true,
+                    resync: true
+                }
+            ]
+        );
+        assert_eq!(r.wire_count, 0);
+    }
+    #[test]
+    fn sequence_wrap_and_full_ble_snapshot_are_exact() {
+        let mut r = Router::new();
+        let mut s = Source::new();
+        s.frame.seq = u16::MAX;
+        r.hello(1, s.frame, 0);
+        assert!(!r.wire(1, 1, s.frame, s.history));
+        let f = s.update(4, 5, true);
+        assert_eq!(f.seq, 0);
+        assert_eq!(Frame::unpack(f.pack()), f);
+        assert!(r.wire(9, 1, f, s.history));
+        r.radio(f);
+        assert_eq!(drain(&mut r).len(), 1);
+    }
+    #[test]
+    fn bounded_overload_reconciles_against_last_dispatched_state() {
+        let (mut r, mut s) = pair();
+        r.radio(s.update(0, 0, true));
+        assert!(r.pop().unwrap().down);
+        let mut bits = 1u32;
+        for i in 0..512 {
+            r.radio(s.update(2, 0, i % 2 == 0));
+        }
+        r.radio(s.update(0, 0, false));
+        for edge in drain(&mut r) {
+            assert_ne!(bits & (1 << edge.id) != 0, edge.down);
+            bits ^= 1 << edge.id;
+        }
+        assert_eq!(bits, 0);
+    }
+}

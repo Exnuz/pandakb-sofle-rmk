@@ -129,7 +129,13 @@ fn phase_tick(now: u32, left: bool) -> u32 {
         now.wrapping_add(system::PHASE_OFFSET.load(Relaxed))
     }
 }
-fn system_model(page: u8, eco: bool, now: u32, avg: u16) -> render::SystemModel {
+fn system_model(
+    page: u8,
+    eco: bool,
+    now: u32,
+    avg: u16,
+    split_connected: bool,
+) -> render::SystemModel {
     let v = rmk::panda_stats::snapshot(now);
     let opts = rmk::panda_prefs::extra();
     let duration = [3500u32, 1500, 6000, 0][opts[1] as usize];
@@ -208,7 +214,8 @@ fn system_model(page: u8, eco: bool, now: u32, avg: u16) -> render::SystemModel 
         test_row: system::TEST_ROW.load(Relaxed),
         test_col: system::TEST_COL.load(Relaxed),
         test_encoder: system::TEST_ENCODER.load(Relaxed),
-        split_connected: env!("CARGO_BIN_NAME") == "left" || rmk::DIAGNOSTIC_SPLIT.load(Relaxed),
+        split_connected,
+        wired_active: rmk::split::hybrid::wired_active(),
         current: state::menu_current_mask(page),
         dirty: system::DIRTY.load(Relaxed),
         saved: system::SAVED.load(Relaxed),
@@ -427,7 +434,10 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
         if left {
             state::timeout();
         }
-        let testing = system::TEST.load(Relaxed) && (left || rmk::DIAGNOSTIC_SPLIT.load(Relaxed));
+        // Use the same control-link snapshot throughout this frame.
+        let split_connected = rmk::DIAGNOSTIC_SPLIT.load(Relaxed);
+        let control_available = left || split_connected;
+        let testing = system::TEST.load(Relaxed) && control_available;
         let page = if testing {
             10
         } else if left {
@@ -444,11 +454,8 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
             state::BRIGHT.load(Relaxed),
         );
         let splash = uptime < 2500 && page == 0;
-        let (mode, link) = render::connection_badge(
-            state::connection(),
-            left || rmk::DIAGNOSTIC_SPLIT.load(Relaxed),
-        );
-        let wpm = if left || rmk::DIAGNOSTIC_SPLIT.load(Relaxed) {
+        let (mode, link) = render::connection_badge(state::connection(), control_available);
+        let wpm = if control_available {
             state::WPM.load(Relaxed)
         } else {
             0
@@ -568,6 +575,7 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
                 plan.eco,
                 Instant::now().as_millis() as u32,
                 history.average(),
+                split_connected,
             );
             system.stats.link_ms = link_ms;
             if event != 0 && now.wrapping_sub(event_at) < 2000 {
@@ -590,7 +598,7 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
             if previous_key != Some(key) || !initialized {
                 let frame = if splash {
                     let mut f = render::Frame::new();
-                    f.center("RC9.13", 36, 1);
+                    f.center("RC9.14", 36, 1);
                     f.center(if left { "LEFT" } else { "RIGHT" }, 52, 1);
                     f.hardware()
                 } else {

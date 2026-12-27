@@ -103,6 +103,8 @@ function renderDiagnostics() {
   const rows = [`${client ? 'Current' : 'Last disconnected'} session · profile ${diagnostic.platform} · identity ${diagnostic.verified ? 'verified' : 'unverified'}`];
   if (diagnostic.usbEndpointRole || diagnostic.colorTargetRole) rows.push(`USB endpoint: ${diagnostic.usbEndpointRole ?? 'unknown'} · color target: ${diagnostic.colorTargetRole ?? 'unknown'}`);
   if (diagnostic.capability) rows.push(`Color protocol capability version ${diagnostic.capability.version} · ${diagnostic.capability.layers} layers × ${diagnostic.capability.ledsPerLayer} LEDs (this does not identify a firmware build)`);
+  const link=diagnostic.firmwareStatus?.splitLink;
+  if(link)rows.push(`Split BLE ${link.ble?'ON':'OFF'} / TRRS ${link.trrs?'ON':'OFF'} / TRRS first (RIGHT) ${link.wireFirstPresses}`);
   if(diagnostic.firmwareStatus){const s=diagnostic.firmwareStatus;rows.push(`Batteries LEFT ${s.batteries?.left===255?'unknown':s.batteries?.left??'unknown'}% / RIGHT ${s.batteries?.right===255?'unknown':s.batteries?.right??'unknown'}% / flash fault ${s.flashFault??'unknown'} / reconnects ${s.reconnects??'unknown'} / retries ${s.retries??'unknown'}`);}
   if (operation) rows.push(`Last: ${operation.name} · ${operation.status} · ${operation.verification} · ${Math.round(operation.elapsedMs)} ms · ${operation.changedBlocks} changed blocks`);
   if (transport) rows.push(`USB requests ${transport.requests} · replies ${transport.successes} · ignored ${transport.ignoredReplies} · timeouts ${transport.timeouts} · rejected ${transport.rejections} · send errors ${transport.sendErrors}`,

@@ -597,3 +597,13 @@ test('Save verifies selected slots even without expected active preferences',asy
  await colors.save(project,undefined,colors.slotsSnapshot);
  assert.ok(device.requests.some(r=>r[1]===0xb0));
 });
+
+test('RC9.14 diagnostics distinguish active TRRS from presses received first by wire',async()=>{
+ const device=new AdvancedDevice(),colors=new Colors(new Transport(device),'rmk');
+ await colors.identify();
+ assert.equal(colors.getDiagnostics().firmwareStatus.splitLink,null);
+ const emit=device.emit.bind(device);
+ device.emit=r=>{if(r[1]===0xad){r.set([14,9],2);r.set([1,3,52,18],28);}emit(r);};
+ await colors.statusRequest();
+ assert.deepEqual(colors.getDiagnostics().firmwareStatus.splitLink,{ble:true,trrs:true,wireFirstPresses:4660});
+});

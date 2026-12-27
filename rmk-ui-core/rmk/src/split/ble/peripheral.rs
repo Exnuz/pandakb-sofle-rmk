@@ -332,14 +332,16 @@ static RECONNECT: embassy_sync::blocking_mutex::Mutex<
 ));
 static RECONNECT_REQUEST: embassy_sync::signal::Signal<crate::RawMutex, bool> =
     embassy_sync::signal::Signal::new();
-static RECONNECT_DONE: embassy_sync::signal::Signal<crate::RawMutex, (u64, Option<u8>, u32)> =
-    embassy_sync::signal::Signal::new();
+static RECONNECT_DONE: embassy_sync::signal::Signal<
+    crate::RawMutex,
+    (u64, Option<u8>, u32, [u8; 6]),
+> = embassy_sync::signal::Signal::new();
 pub async fn reconnect_offline() {
     RECONNECT_DONE.reset();
     RECONNECT_REQUEST.signal(false);
     RECONNECT_DONE.wait().await;
 }
-pub async fn reconnect_snapshot() -> (u64, Option<u8>, u32) {
+pub async fn reconnect_snapshot() -> (u64, Option<u8>, u32, [u8; 6]) {
     RECONNECT_DONE.reset();
     RECONNECT_REQUEST.signal(true);
     RECONNECT_DONE.wait().await
@@ -353,7 +355,14 @@ pub async fn track_physical_keys() {
             .await
         {
             embassy_futures::select::Either::First(e) => {
+                let mut frame = None;
                 if let KeyboardEventPos::Key(k) = e.pos {
+                    frame = Some(crate::split::hybrid::record(k.row, k.col, e.pressed));
+                    crate::panda_lighting::wake();
+                    crate::panda_system::LAST_ACTIVITY.store(
+                        embassy_time::Instant::now().as_millis() as u32,
+                        core::sync::atomic::Ordering::Relaxed,
+                    );
                     RECONNECT.lock(|s| {
                         s.borrow_mut().key(
                             k.row,
@@ -371,7 +380,7 @@ pub async fn track_physical_keys() {
                     if let embassy_futures::select::Either::First(next) =
                         embassy_futures::select::select(
                             RECONNECT_REQUEST.wait(),
-                            RECONNECT_EVENTS.send(e),
+                            RECONNECT_EVENTS.send((e, frame)),
                         )
                         .await
                     {
@@ -387,8 +396,11 @@ pub async fn track_physical_keys() {
         }
     }
 }
-static RECONNECT_EVENTS: embassy_sync::channel::Channel<crate::RawMutex, KeyboardEvent, 32> =
-    embassy_sync::channel::Channel::new();
+static RECONNECT_EVENTS: embassy_sync::channel::Channel<
+    crate::RawMutex,
+    (KeyboardEvent, Option<[u8; 6]>),
+    32,
+> = embassy_sync::channel::Channel::new();
 fn complete_reconnect(online: bool) {
     // The same collector owns snapshot and queue cutover: no overlap, gap or duplicate wake tap.
     RECONNECT_EVENTS.clear();
@@ -401,9 +413,11 @@ fn complete_reconnect(online: bool) {
             (0, None)
         }
     });
-    RECONNECT_DONE.signal((snapshot.0, snapshot.1, reconnect_revision()));
+    let (seq, held, _, _) = crate::split::hybrid::right_snapshot();
+    let frame = crate::split::hybrid_model::Frame { seq, held }.pack();
+    RECONNECT_DONE.signal((snapshot.0, snapshot.1, reconnect_revision(), frame));
 }
-pub async fn reconnect_next_key() -> KeyboardEvent {
+pub async fn reconnect_next_key() -> (KeyboardEvent, Option<[u8; 6]>) {
     RECONNECT_EVENTS.receive().await
 }
 

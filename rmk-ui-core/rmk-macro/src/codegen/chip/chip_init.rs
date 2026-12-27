@@ -138,6 +138,7 @@ pub(crate) fn chip_init_default(hardware: &Hardware, peripheral_id: Option<usize
                         SESSION_MEM.init(::nrf_sdc::mpsl::SessionMem::new())
                     )));
                     spawner.spawn(mpsl_task(&*mpsl).unwrap());
+                    crate::start_link(spawner, p.UARTE1, p.P0_08, &*mpsl);
                     let sdc_p = ::nrf_sdc::Peripherals::new(
                         p.PPI_CH17, p.PPI_CH18, p.PPI_CH20, p.PPI_CH21, p.PPI_CH22, p.PPI_CH23, p.PPI_CH24, p.PPI_CH25, p.PPI_CH26,
                         p.PPI_CH27, p.PPI_CH28, p.PPI_CH29,

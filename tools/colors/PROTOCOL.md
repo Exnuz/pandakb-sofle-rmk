@@ -121,3 +121,12 @@ This covers changes to non-active RGB slots between B1 and AD as well as palette
 or system changes during verification. No unchecked palette is committed.
 An ordinary advanced RGB Save can also validate expected slots before B0. It
 leaves system preferences outside its durable-data acknowledgement.
+
+## RC9.14 split status
+
+For advanced LEFT version 0x090e or newer, AD byte 28 equal to 1 enables a
+read-only extension. Byte 29 bit 0 means BLE is connected between halves,
+bit 1 means the TRRS key path is qualified. Bytes 30–31 are a little-endian
+wrapping count of RIGHT down edges accepted from TRRS before BLE, since LEFT
+boot. These are aggregate events only. Recovery holds are excluded. The counter
+does not measure latency or host delivery. Refresh status to sample again.

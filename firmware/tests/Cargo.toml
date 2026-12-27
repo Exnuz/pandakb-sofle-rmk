@@ -48,3 +48,11 @@ path="dance97.rs"
 [[test]]
 name="input1013"
 path="input1013.rs"
+
+[[test]]
+name="wire"
+path="wire.rs"
+
+[[test]]
+name="hybrid_replay"
+path="hybrid_replay.rs"

@@ -117,6 +117,8 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
         #[cfg(feature = "_ble")]
         let mut resync_pending = true;
         #[cfg(feature = "_ble")]
+        let mut hybrid = false;
+        #[cfg(feature = "_ble")]
         let mut first_write: Option<embassy_time::Instant> = None;
         #[cfg(feature = "_ble")]
         let mut pending_wake: Option<(u8, u32, u32)> = None;
@@ -136,15 +138,19 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                 let next_key = async {
                     #[cfg(feature = "_ble")]
                     {
-                        super::ble::peripheral::reconnect_next_key().await
+                        let (key, frame) = super::ble::peripheral::reconnect_next_key().await;
+                        match frame {
+                            Some(image) if hybrid => SplitMessage::PandaHybridFrame(image),
+                            _ => SplitMessage::Key(key),
+                        }
                     }
                     #[cfg(not(feature = "_ble"))]
                     {
-                        key_sub.next_message_pure().await
+                        SplitMessage::Key(key_sub.next_message_pure().await)
                     }
                 };
                 crate::select_biased_with_feature! {
-                    e = next_key.fuse() => SplitMessage::Key(e),
+                    e = next_key.fuse() => e,
                     with_feature("_ble"): _ = async {if resync_pending {if let Some(at)=first_write {embassy_time::Timer::at(at+embassy_time::Duration::from_millis(100)).await;return;}}core::future::pending::<()>().await}.fuse() => SplitMessage::PandaHello{version:0,capabilities:0},
                     ack = async {
                         match pending_ack {
@@ -178,7 +184,7 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                         {
                             resync_pending = false;
 
-                            let (held, tap, revision) =
+                            let (held, tap, revision, frame) =
                                 super::ble::peripheral::reconnect_snapshot().await;
                             pending_wake = tap.map(|id| {
                                 (
@@ -187,6 +193,7 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                                     revision,
                                 )
                             });
+                            hybrid = matches!(split_message,SplitMessage::PandaHello{version,..} if version>=0x090e);
                             let fresh = matches!(split_message,SplitMessage::PandaHello{version,..} if version>=0x090d);
                             if fresh {
                                 if self
@@ -201,8 +208,19 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                                 }
                                 hello_replied = true;
                             }
+                            if hybrid {
+                                let cookie = super::hybrid::begin_right();
+                                if self
+                                    .send(&SplitMessage::PandaHybridStart { cookie, frame })
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            let legacy_holds = if hybrid { 0 } else { held };
                             for id in 0..60u8 {
-                                if held & (1u64 << id) != 0 {
+                                if legacy_holds & (1u64 << id) != 0 {
                                     if self
                                         .send(&if fresh {
                                             SplitMessage::PandaResyncHold { id }
@@ -619,7 +637,7 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                         )
                     {
                         resync_pending = false;
-                        let (held, _, _) = super::ble::peripheral::reconnect_snapshot().await;
+                        let (held, _, _, _) = super::ble::peripheral::reconnect_snapshot().await;
                         for id in 0..60u8 {
                             if held & (1u64 << id) != 0
                                 && self
@@ -637,7 +655,9 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                         continue;
                     }
                     #[cfg(feature = "_ble")]
-                    if matches!(e,SplitMessage::Key(key) if key.pressed) {
+                    if matches!(e,SplitMessage::Key(key) if key.pressed)
+                        || matches!(e, SplitMessage::PandaHybridFrame(_))
+                    {
                         pending_wake = None;
                     }
                     debug!("Writing split message {:?} to central", e);

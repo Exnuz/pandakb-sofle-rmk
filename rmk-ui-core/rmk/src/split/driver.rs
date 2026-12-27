@@ -613,7 +613,13 @@ fn update_slot(id: usize, f: impl FnOnce(&mut PeripheralSlot)) -> bool {
 pub(crate) fn set_peripheral_connected(id: usize, connected: bool) {
     crate::DIAGNOSTIC_SPLIT.store(connected, core::sync::atomic::Ordering::Relaxed);
     if id == 0 && !connected {
-        crate::panda_stats::right_disconnected();
+        #[cfg(feature = "_ble")]
+        let wire = super::hybrid::wired_active();
+        #[cfg(not(feature = "_ble"))]
+        let wire = false;
+        if !wire {
+            crate::panda_stats::right_disconnected();
+        }
         crate::panda_colors::set_sync(false, None);
         crate::panda_system::RIGHT_VERSION.store(0, Relaxed);
         crate::panda_system::RIGHT_BATTERY.store(255, Relaxed);
@@ -760,6 +766,8 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
     ) {
         use crate::event::EventSubscriber;
 
+        #[cfg(feature = "_ble")]
+        let mut hybrid = false;
         let mut indicator_sub = crate::event::LedIndicatorEvent::subscriber();
         let mut layer_sub = crate::event::LayerChangeEvent::subscriber();
         // Subscribe before the initial send so any change racing past the
@@ -858,6 +866,31 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                         }
                         allow_wake = capabilities & super::panda_sync::WAKE_CAPABILITY != 0;
                         panda_sync.hello(capabilities, version);
+                    }
+                    #[cfg(feature = "_ble")]
+                    Ok(SplitMessage::PandaHybridStart { cookie, frame })
+                        if self.id == 0
+                            && cookie != 0
+                            && frame[5] & 0xc0 == 0
+                            && self.matrix_config.rows == 5
+                            && self.matrix_config.cols == 6
+                            && self.matrix_config.row_offset == 5
+                            && self.matrix_config.col_offset == 0 =>
+                    {
+                        hybrid = true;
+                        wake_seen |= super::hybrid::left_begin(cookie, frame);
+                    }
+                    #[cfg(feature = "_ble")]
+                    Ok(SplitMessage::PandaHybridFrame(frame)) => {
+                        // Notifications are ordered. A missing Start (e.g. a
+                        // listener overflow) means the session baseline is
+                        // unknown. Restart the link to reacquire a complete
+                        // snapshot instead of silently ignoring every key.
+                        if !hybrid {
+                            return;
+                        }
+                        wake_seen = true;
+                        super::hybrid::left_frame(frame);
                     }
                     Ok(SplitMessage::PandaResyncHold { id }) if panda_sync.newest => {
                         if id < 30 {
