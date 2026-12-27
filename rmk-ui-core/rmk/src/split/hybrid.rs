@@ -6,6 +6,7 @@ use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering::Relaxed};
 use embassy_sync::channel::Channel;
 
+pub use super::hybrid_model::WireOutcome;
 use super::hybrid_model::{Frame, Router, Source, TIMEOUT};
 use crate::{
     RawMutex,
@@ -18,6 +19,7 @@ static SOURCE: Mutex<RawMutex, RefCell<Source>> = Mutex::new(RefCell::new(Source
 static RIGHT_COOKIE: AtomicU16 = AtomicU16::new(0);
 static ACK: Mutex<RawMutex, RefCell<Option<(u64, u16)>>> = Mutex::new(RefCell::new(None));
 static ROUTER: Mutex<RawMutex, RefCell<Router>> = Mutex::new(RefCell::new(Router::new()));
+pub(crate) static RETIRE_RADIO: Signal<RawMutex, ()> = Signal::new();
 static WORK: Signal<RawMutex, ()> = Signal::new();
 
 static LEGACY: AtomicBool = AtomicBool::new(false);
@@ -67,8 +69,12 @@ pub(super) fn image() -> ([u8; 6], [u8; 8]) {
     })
 }
 
+/// Called once before the wire task starts. Zero is reserved for discovery.
+pub fn seed_right(tag: u16) {
+    let _ = RIGHT_COOKIE.compare_exchange(0, tag.max(1), Relaxed, Relaxed);
+}
 pub fn begin_right() -> u16 {
-    // Random BLE connection timing varies between boots. Zero is reserved.
+    // Fallback for boards without a hardware seed hook.
     let mut tag = RIGHT_COOKIE.load(Relaxed);
     if tag == 0 {
         let t = Instant::now().as_ticks();
@@ -128,31 +134,40 @@ pub fn wired_active() -> bool {
     }
 }
 pub fn wired_presses() -> u16 {
-    ROUTER.lock(|s| s.borrow().wire_count)
+    ROUTER.lock(|s| s.borrow().wire_count.min(u16::MAX as u32) as u16)
 }
 
-pub fn left_receive(seq: u16, keys: u32, cookie: u16, history: [u8; 8]) -> bool {
+pub(crate) fn right_confirmed(row: u8, col: u8, since_ms: u64) -> bool {
+    !allow_wire() || ROUTER.lock(|s| s.borrow().right_confirmed(row, col, since_ms))
+}
+
+pub fn left_receive(seq: u16, keys: u32, cookie: u16, history: [u8; 8]) -> WireOutcome {
     if !allow_wire()
         || crate::panda_link::mode() == 1
         || cookie == 0
         || !super::hybrid_model::valid(keys)
     {
-        return false;
+        return WireOutcome::Rejected;
     }
-    let (active, work) = ROUTER.lock(|s| {
+    let (active, work, retire) = ROUTER.lock(|s| {
         let mut router = s.borrow_mut();
         let need_timer = router.expiry().is_none();
+        let radio = router.ble;
         router.discover(cookie, now());
-        let active = router.wire(now(), cookie, Frame { seq, held: keys }, history);
+        let active = router.receive_wire(now(), cookie, Frame { seq, held: keys }, history);
         (
             active,
             router.pending() || need_timer && router.expiry().is_some(),
+            radio && !router.ble,
         )
     });
+    if retire {
+        RETIRE_RADIO.signal(());
+    }
     if work {
         WORK.signal(());
     }
-    if active && !crate::DIAGNOSTIC_SPLIT.load(Relaxed) {
+    if active.accepted() && !crate::DIAGNOSTIC_SPLIT.load(Relaxed) {
         WIRED_WAKE.signal(());
     }
     active
@@ -189,7 +204,9 @@ pub(crate) fn left_frame(snap: [u8; 6], history: Option<[u8; 8]>) {
     }
 }
 pub(crate) fn left_disconnect() {
+    RETIRE_RADIO.reset();
     ROUTER.lock(|s| s.borrow_mut().disconnect(now()));
+    WIRED_WAKE.signal(());
     WORK.signal(());
 }
 /// Sole publisher for hybrid RIGHT matrix. The shipped Sofle has row offset
@@ -280,8 +297,12 @@ async fn wait_standalone() {
 }
 
 pub async fn control_left() {
-    loop {
+    'session: loop {
         wait_standalone().await;
+        crate::panda_colors::set_sync(false, None);
+        let mut epoch = super::panda_sync::WireEpoch::start(Instant::now().as_ticks() as u32);
+        let mut opening = Instant::now();
+        let mut version = 0;
         let mut sync = super::driver::PandaSync::new();
         sync.hello(
             super::panda_sync::CAPABILITIES,
@@ -298,14 +319,36 @@ pub async fn control_left() {
                     } => sync.acknowledge(generation, checksum),
                     SplitMessage::LinkReport(data) => crate::panda_link::receive_report(data),
                     SplitMessage::BatteryStatus(b) => super::driver::set_peripheral_battery(0, b.0),
-                    SplitMessage::PandaHello { version, .. } => {
+                    SplitMessage::PandaHello { version: peer, .. } => {
+                        if version != 0 && peer != version {
+                            continue 'session;
+                        }
+                        version = peer;
                         crate::panda_system::RIGHT_VERSION.store(version, Relaxed)
+                    }
+                    SplitMessage::WireReady(echo) if version >= 0x091f => {
+                        let was_ready = epoch.ready();
+                        if !epoch.confirm(echo) && was_ready {
+                            // RIGHT re-entered its control loop first. Restart
+                            // all stateful senders, including ACKed palettes.
+                            continue 'session;
+                        }
                     }
                     _ => (),
                 }
             }
             if OUT.is_full() {
                 Timer::after_millis(5).await;
+                continue;
+            }
+            // Keep compact input polls running during the barrier. Older
+            // RIGHT versions announce themselves but do not know WireOpen.
+            if version == 0 || (version >= 0x091f && !epoch.ready()) {
+                if version != 0 && Instant::now() >= opening {
+                    let _ = OUT.try_send(SplitMessage::WireOpen(epoch.token()));
+                    opening = Instant::now() + embassy_time::Duration::from_millis(180);
+                }
+                Timer::after_millis(10).await;
                 continue;
             }
             let status = crate::state::current_connection_status();
@@ -326,6 +369,7 @@ pub async fn control_left() {
             crate::panda_stats::right_disconnected();
             crate::panda_system::RIGHT_VERSION.store(0, Relaxed);
             crate::panda_system::RIGHT_BATTERY.store(255, Relaxed);
+            crate::panda_link::forget_peer();
             crate::panda_colors::set_sync(false, None);
         }
     }
@@ -335,6 +379,7 @@ pub async fn control_right() {
     loop {
         wait_standalone().await;
         // Preserve the last complete screen on a live BLE→wire handoff.
+        let mut epoch = super::panda_sync::WireEpoch::default();
         let mut palette = super::panda_sync::PaletteRx::new();
         palette.enable_delta(true);
         let mut stats = crate::panda_stats_model::RemoteRx::new();
@@ -353,13 +398,14 @@ pub async fn control_right() {
                             version: crate::panda_system::VERSION,
                             capabilities: super::panda_sync::CAPABILITIES,
                         },
-                        1 => SplitMessage::LinkReport(crate::panda_link::report_frame()),
+                        1 => SplitMessage::WireReady(epoch.token()),
+                        2 => SplitMessage::LinkReport(crate::panda_link::report_frame()),
                         _ => SplitMessage::BatteryStatus(
                             crate::input_device::battery::current_battery_status().into(),
                         ),
                     };
                     let _ = OUT.try_send(msg);
-                    report = (report + 1) % 3;
+                    report = (report + 1) % 4;
                     if report == 0 {
                         due = Instant::now() + embassy_time::Duration::from_millis(900);
                     }
@@ -371,6 +417,18 @@ pub async fn control_right() {
                 && standalone()
             {
                 match message {
+                    SplitMessage::WireOpen(token) if token != 0 => {
+                        if epoch.open(token) {
+                            OUT.clear();
+                            palette = super::panda_sync::PaletteRx::new();
+                            palette.enable_delta(true);
+                            stats = crate::panda_stats_model::RemoteRx::new();
+                            stats.extended = true;
+                            stats.fingers_supported = true;
+                            crate::panda_history::reset();
+                        }
+                        ack = Some(SplitMessage::WireReady(token));
+                    }
                     SplitMessage::ConnectionStatus(status) => {
                         crate::state::update_status(|c| *c = status)
                     }

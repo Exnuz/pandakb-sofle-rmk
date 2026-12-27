@@ -1,3 +1,4 @@
+pub(crate) mod dongle_timing;
 #[cfg(feature = "subrating")]
 use bt_hci::cmd::le::LeSubrateRequest;
 use bt_hci::cmd::le::{LeReadLocalSupportedFeatures, LeSetPhy};
@@ -751,6 +752,10 @@ pub(crate) async fn set_conn_params<
     stack: &Stack<'_, C, P>,
     conn: &GattConnection<'a, 'b, P>,
 ) {
+    #[cfg(feature = "dongle")]
+    let receiver = crate::state::current_profile() == crate::ble::profile::DONGLE_PROFILE;
+    #[cfg(not(feature = "dongle"))]
+    let receiver = false;
     let requests = [
         // The first request is what Apple devices accept:
         // https://developer.apple.com/accessories/Accessory-Design-Guidelines.pdf
@@ -760,6 +765,14 @@ pub(crate) async fn set_conn_params<
     ];
 
     for (interval, max_latency, supervision_timeout) in requests {
+        let (max_latency, supervision_timeout) = if receiver {
+            (
+                dongle_timing::bounded_latency(interval.as_micros(), max_latency),
+                Duration::from_millis(dongle_timing::SUPERVISION_MS),
+            )
+        } else {
+            (max_latency, supervision_timeout)
+        };
         // Wait 5 seconds before each request to avoid connection drop
         embassy_time::Timer::after_secs(5).await;
 
@@ -847,7 +860,36 @@ async fn serve_keyboard_connection<
     };
 
     let writer_task = async {
+        #[cfg(all(feature = "dongle", feature = "host"))]
+        let mut held = crate::hid::recovery::Held::default();
+        #[cfg(all(feature = "dongle", feature = "host"))]
+        let mut due = embassy_time::Instant::now() + Duration::from_millis(120);
         loop {
+            #[cfg(all(feature = "dongle", feature = "host"))]
+            let report = if dongle_link {
+                // Serialize repair and HID on one writer. Never reorder a newer
+                // key edge behind an older image from a parallel event task.
+                match select(Timer::at(due), BLE_REPORT_CHANNEL.receive()).await {
+                    Either::First(()) => {
+                        if crate::panda_system::RECEIVER_VERSION.load(core::sync::atomic::Ordering::Relaxed) >= 0x0925 {
+                            let _ = server.dongle_event_service.event.notify_raw(conn, &held.snapshot(), false).await;
+                        }
+                        due = embassy_time::Instant::now() + Duration::from_millis(1000);
+                        continue;
+                    }
+                    Either::Second(r) => {
+                        let old = held;
+                        held.record(&r);
+                        if old != held {
+                            due = due.min(embassy_time::Instant::now() + Duration::from_millis(120));
+                        }
+                        r
+                    }
+                }
+            } else {
+                BLE_REPORT_CHANNEL.receive().await
+            };
+            #[cfg(not(all(feature = "dongle", feature = "host")))]
             let report = BLE_REPORT_CHANNEL.receive().await;
             if let Err(e) = ble_hid_server.write_report(&report).await {
                 error!("Failed to send report: {:?}", e);

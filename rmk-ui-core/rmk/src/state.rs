@@ -15,6 +15,15 @@ use crate::event::{ConnectionStatusChangeEvent, publish_event};
 pub(crate) static CONNECTION_STATUS: Mutex<RawMutex, Cell<ConnectionStatus>> =
     Mutex::new(Cell::new(ConnectionStatus::new()));
 
+/// A reconnect to the same transport is a different destination, too.
+static ROUTE_GENERATION: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub(crate) static ROUTE_CHANGED: embassy_sync::signal::Signal<RawMutex, ()> =
+    embassy_sync::signal::Signal::new();
+
+pub(crate) fn route_generation() -> u32 {
+    ROUTE_GENERATION.load(core::sync::atomic::Ordering::Acquire)
+}
+
 pub(crate) fn active_transport() -> Option<ConnectionType> {
     CONNECTION_STATUS.lock(|c| c.get().decide_active())
 }
@@ -54,6 +63,9 @@ pub(crate) fn update_status(f: impl FnOnce(&mut ConnectionStatus)) {
         if prev == new {
             return None;
         }
+        if prev.decide_active() != new.decide_active() {
+            ROUTE_GENERATION.fetch_add(1, core::sync::atomic::Ordering::Release);
+        }
         c.set(new);
         Some((prev, new))
     }) else {
@@ -72,6 +84,14 @@ pub(crate) fn update_status(f: impl FnOnce(&mut ConnectionStatus)) {
         crate::channel::clear_and_release_report_channel(prev_active);
     }
 
+    if prev_active != new_active {
+        ROUTE_CHANGED.signal(());
+    }
+    #[cfg(not(feature = "_no_usb"))]
+    if prev.usb != new.usb || prev_active != new_active {
+        crate::usb::USB_CHANGED.signal(prev.usb == UsbState::Suspended && new.usb == UsbState::Configured);
+    }
+    crate::panda_lighting::OLED_WAKE.signal(());
     publish_event(ConnectionStatusChangeEvent(new));
 }
 

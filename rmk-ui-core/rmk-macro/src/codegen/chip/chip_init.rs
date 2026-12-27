@@ -116,6 +116,13 @@ pub(crate) fn chip_init_default(hardware: &Hardware, peripheral_id: Option<usize
                     SDC_MEM_UNIBODY
                 }
             };
+            let seed_right = peripheral_id.is_some().then(|| quote! {
+                // Both the wire task and the SDC must see a single boot tag.
+                // Read before either task takes ownership of its peripherals.
+                let mut tag = [0u8; 2];
+                rng.fill_bytes(&mut tag).await;
+                ::rmk::split::hybrid::seed_right(u16::from_le_bytes(tag));
+            });
             let ble_init = match &communication {
                 CommunicationConfig::Ble(_) | CommunicationConfig::Both(_, _) => quote! {
                     // Initialize nrf-sdc and ble stack
@@ -138,12 +145,14 @@ pub(crate) fn chip_init_default(hardware: &Hardware, peripheral_id: Option<usize
                         SESSION_MEM.init(::nrf_sdc::mpsl::SessionMem::new())
                     )));
                     spawner.spawn(mpsl_task(&*mpsl).unwrap());
-                    crate::start_link(spawner, p.UARTE1, p.P0_08, &*mpsl);
+
                     let sdc_p = ::nrf_sdc::Peripherals::new(
                         p.PPI_CH17, p.PPI_CH18, p.PPI_CH20, p.PPI_CH21, p.PPI_CH22, p.PPI_CH23, p.PPI_CH24, p.PPI_CH25, p.PPI_CH26,
                         p.PPI_CH27, p.PPI_CH28, p.PPI_CH29,
                     );
                     let mut rng = ::embassy_nrf::rng::Rng::new(p.RNG, Irqs);
+                    #seed_right
+                    crate::start_link(spawner, p.UARTE1, p.P0_08, &*mpsl);
                     crate::diagnostics::PHASE.store(2, core::sync::atomic::Ordering::Relaxed); ::embassy_time::Timer::after_millis(300).await; let mut sdc_mem = ::nrf_sdc::Mem::<16384>::new();
                     let ble_controller = ::defmt::unwrap!(build_sdc(sdc_p, &mut rng, &*mpsl, &mut sdc_mem));
                     crate::diagnostics::PHASE.store(3, core::sync::atomic::Ordering::Relaxed); let ble_addr = #ble_addr;

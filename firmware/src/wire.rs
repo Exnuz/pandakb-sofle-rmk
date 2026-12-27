@@ -278,19 +278,34 @@ impl Link {
             let result = self.poll(id, cookie, cadence.ack(cookie), long).await;
             let elapsed = start.elapsed().as_micros().min(u32::MAX as u64) as u32;
             let mut accepted = 0;
+            let mut pending = false;
             let fault = match result {
                 Ok(((seq, keys, remote, history), payload))
                     if policy::mode() != 1 && (cookie == 0 || cookie == hybrid::left_cookie()) =>
                 {
-                    if hybrid::left_receive(seq, keys, remote, history) {
+                    let outcome = hybrid::left_receive(seq, keys, remote, history);
+                    pending = outcome == hybrid::WireOutcome::Qualifying;
+                    policy::wire_reply(
+                        outcome.accepted(),
+                        outcome == hybrid::WireOutcome::Duplicate,
+                        pending,
+                    );
+                    if outcome.accepted() {
                         accepted = remote;
                         if cookie != 0 && payload != EMPTY {
                             hybrid::left_control(payload);
                         }
                     }
-                    0
+                    if outcome == hybrid::WireOutcome::Rejected {
+                        2
+                    } else {
+                        0
+                    }
                 }
-                Ok(_) => 6,
+                Ok(_) => {
+                    policy::wire_reply(false, false, false);
+                    6
+                }
                 Err(code) => code,
             };
             let idle = policy::idle();
@@ -300,24 +315,26 @@ impl Link {
                 policy::policy(),
             );
             policy::wire_event(state.status(Instant::now().as_millis(), fault, accepted != 0));
-            policy::sample(
-                fault == 0,
-                elapsed,
-                if fault != 3 && cadence.degraded() {
-                    8
-                } else {
-                    fault
-                },
-            );
+            if !pending {
+                policy::sample(
+                    fault == 0,
+                    elapsed,
+                    if fault != 3 && cadence.degraded() {
+                        8
+                    } else {
+                        fault
+                    },
+                );
+            }
             if fault == 3 {
                 return Err(());
             }
-            if delay > 100 && fault == 1 && state.known() {
+            if delay > 100 && fault != 0 && state.known() {
                 // A failed retry burst can be shorter than the 100 ms lease.
                 // Publish loss at expiry, not at the next multi-second probe.
                 Timer::after_millis(100).await;
                 if policy::mode() != 1 {
-                    policy::wire_event(state.status(Instant::now().as_millis(), fault, false));
+                    policy::wire_event(state.status(Instant::now().as_millis(), 1, false));
                 }
                 Timer::after_millis(delay - 100).await;
             } else {

@@ -214,7 +214,7 @@ impl DongleRouter {
 }
 
 fn request_timeout_ms(request: &VialReport) -> u32 {
-    if request[0] == 9 || (request[0] == 2 && matches!(request[1],0xa6|0xb0|0xb5)) {
+    if request[0] == 9 || (request[0] == 2 && matches!(request[1],0xa6|0xb0|0xb5|0xbc)) {
         12000
     } else {
         2000

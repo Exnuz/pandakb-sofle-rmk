@@ -661,3 +661,75 @@ test('RC9.26 activity reads dates, error ages and 60 counters only on request',a
  assert.deepEqual(a.heat,Array.from({length:60},(_,i)=>i));
  assert.deepEqual(a.errors,[{code:19,age:511}]);
 });
+
+test('RC9.31 stale system, slot or Vial preferences block writes and preserve the connection',async()=>{
+ for(const field of ['system','slot','prefs']){
+   const device=new AdvancedDevice(),c=new Colors(new Transport(device),'rmk');
+   await c.identify();
+   const system=[...c.systemSnapshot],slots=structuredClone(c.slotsSnapshot),prefs=c.statusSnapshot.preferences;
+   if(field==='system')device.system[0]=1;
+   if(field==='slot')device.slotData[2][1]=99;
+   if(field==='prefs')device.prefs[1]=80;
+   device.requests.length=0;
+   await assert.rejects(c.previewExtensions(slots,system,prefs),/changed on the keyboard/);
+   await assert.rejects(c.previewPreferences(prefs),/changed on the keyboard/);
+   assert.ok(device.requests.every(r=>![0xb2,0xb4,0xaf].includes(r[1])));
+   assert.equal(c.verified,true);
+   await c.refreshStatus();
+   assert.deepEqual(c.systemSnapshot,device.system);
+ }
+});
+test('RC9.31 activity retries mixed pages without repeating a clock write',async()=>{
+ const device=new AdvancedDevice(),c=new Colors(new Transport(device),'rmk');
+ await c.identify();c.capability.link=2;
+ let starts=0,clock=0;
+ c.transport.exchange=async bytes=>{
+   if(bytes[1]===187){clock++;return;}
+   const r=new Uint8Array(32);
+   if(bytes[2]===0)r[27]=++starts;
+   else r[30]=starts===1&&bytes[2]===5?9:starts;
+   r[4]=starts;return r;
+ };
+ const report=await c.activity(true,new Date(2026,1,1));
+ assert.equal(clock,1);assert.equal(starts,2);
+ assert.equal(report.heat.length,60);assert.equal(report.heat[0],2);
+});
+test('RC9.31 refresh includes live B6 and wide transport counters',async()=>{
+ const c=new Colors(new Transport(new AdvancedDevice()),'rmk');
+ await c.identify();c.capability.link=2;
+ c.statusRequest=async()=>{};
+ c.transport.exchange=async bytes=>{
+   const r=new Uint8Array(32);r[2]=1;
+   if(bytes[1]===182)r.set([0,3,1,100,100,100,100,0,0,1,45,2,0,1],2);
+   if(bytes[1]===185)r[26]=1;
+   if(bytes[1]===186)new DataView(r.buffer).setUint32(3,70000,true);
+   return r;
+ };
+ await c.readLink();assert.equal(c.linkSettings[1],3);assert.equal(c.linkStats.frames.physical,70000);
+});
+
+test('RC9.37 interrupted preview and checked downgrade never fall back to unguarded writes',async()=>{
+ class Guarded extends AdvancedDevice {
+   async sendReport(id,r){
+     const op=r[1],v=new DataView(r.buffer);
+     if(![0xbd,0xbe,0xbf,0xbc].includes(op))return super.sendReport(id,r);
+     this.requests.push(Array.from(r));
+     if(op===0xbe)this.sysRevision++;
+     const reply=r.slice();
+     if(op===0xbf&&v.getUint16(10,true)!==this.sysRevision)reply[0]=255;
+     if(op===0xbc){
+       assert.equal(v.getUint16(2,true),this.sysRevision);
+       assert.equal(v.getUint32(4,true),this.revision);this.persisted++;
+     }
+     this.emit(reply);
+   }
+ }
+ const device=new Guarded(),c=new Colors(new Transport(device),'rmk');
+ await c.identify();c.capability.guarded=true;device.requests=[];
+ await assert.rejects(c.previewExtensions(c.slotsSnapshot,c.systemSnapshot,c.statusSnapshot.preferences),/Preview rejected/);
+ assert.equal(c.verified,true);
+ assert.deepEqual(device.requests.slice(-3).map(r=>r[1]),[0xbd,0xbe,0xbf]);
+ await c.saveAll(c.snapshot,c.statusSnapshot.preferences,c.slotsSnapshot,c.systemSnapshot,true);
+ assert.equal(device.requests.filter(r=>r[1]===0xae).length,8);
+ assert.equal(device.requests.at(-1)[1],0xbc);assert.equal(device.persisted,1);
+});

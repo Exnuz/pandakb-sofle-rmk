@@ -57,6 +57,7 @@ pub(super) struct PandaSync {
     palette_key: Option<(u32, u32, u8, u8, u64, u8, u8, u8, u8)>,
     blink: bool,
     palette_active: bool,
+    offered_origin: Option<(u32, u8, u8)>,
     system: Option<[u8; 6]>,
     last_activity: u32,
     test: Option<[u8; 4]>,
@@ -106,6 +107,7 @@ impl PandaSync {
             palette_key: None,
             blink: false,
             palette_active: false,
+            offered_origin: None,
             system: None,
             last_activity: 0,
             test: None,
@@ -227,7 +229,7 @@ impl PandaSync {
                 let next = self.tx.next(Instant::now().as_millis() as u32);
                 if self.tx.retries() != previous_retries {
                     let _ = crate::panda_system::RETRIES
-                        .fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_add(1)));
+                        .try_update(Relaxed, Relaxed, |v| Some(v.saturating_add(1)));
                 }
                 if let Some((generation, part, data)) = next {
                     return SplitMessage::PandaPalettePart {
@@ -392,7 +394,7 @@ impl PandaSync {
                             0
                         }
                     } else if self.blink {
-                        now.as_millis() / 800
+                        u64::from(now.as_millis() as u32) / 800
                     } else {
                         0
                     },
@@ -408,15 +410,13 @@ impl PandaSync {
                         rgb.copy_from_slice(&lighting::raw_color(
                             mode,
                             layer,
-                            now.as_millis(),
+                            u64::from(now.as_millis() as u32),
                             36 + index,
                         ));
                     }
                     if self.palette != Some(palette) || (!self.modern && refresh) {
                         self.palette = Some(palette);
-                        if self.modern {
-                            self.tx.offer(palette);
-                        } else {
+                        if !self.modern {
                             self.part = 0;
                         }
                     }
@@ -424,12 +424,22 @@ impl PandaSync {
             } else {
                 self.palette = None;
                 self.palette_key = None;
+                self.offered_origin = None;
                 self.blink = false;
                 self.tx.clear();
             }
             if self.modern {
                 if let Some(palette) = self.palette {
-                    self.tx.offer(palette);
+                    if self.tx.confirmed() {
+                        let origin = self.palette_key.map(|k| (k.0, k.2, k.5));
+                        // Compare against the last offered generation, not a
+                        // newer desired frame still waiting on its predecessor.
+                        let immediate = mode == 8
+                            && origin == self.offered_origin
+                            && crate::panda_system::RIGHT_VERSION.load(Relaxed) >= 0x0925;
+                        self.tx.offer_frame(palette, immediate);
+                        self.offered_origin = origin;
+                    }
                     crate::panda_colors::set_sync(
                         self.tx.confirmed() && self.tx.matches(&palette),
                         self.palette_key.map(|key| (key.0, key.2, key.5)),
@@ -450,6 +460,7 @@ impl PandaSync {
                 use crate::panda_system as system;
                 let flags = u8::from(system::DISPLAY.load(Relaxed))
                     | (u8::from(system::TEST.load(Relaxed)) << 1)
+                    | (u8::from(crate::panda_stats::page_requested(now.as_millis() as u32)) << 2)
                     | (system::RGB_TIMEOUT.load(Relaxed).min(3) << 4)
                     | (system::DEBOUNCE.load(Relaxed).min(3) << 6);
                 let values = [
@@ -705,6 +716,9 @@ fn update_slot(id: usize, f: impl FnOnce(&mut PeripheralSlot)) -> bool {
 /// Latch peripheral `id`'s connected state and broadcast the change.
 pub(crate) fn set_peripheral_connected(id: usize, connected: bool) {
     crate::DIAGNOSTIC_SPLIT.store(connected, core::sync::atomic::Ordering::Relaxed);
+    if id == 0 && connected {
+        crate::panda_colors::set_sync(false, None);
+    }
     if id == 0 && !connected {
         #[cfg(feature = "_ble")]
         let wire = super::hybrid::wired_active();
@@ -717,9 +731,11 @@ pub(crate) fn set_peripheral_connected(id: usize, connected: bool) {
         if !wire {
             crate::panda_system::RIGHT_VERSION.store(0, Relaxed);
             crate::panda_system::RIGHT_BATTERY.store(255, Relaxed);
+            crate::panda_link::forget_peer();
         }
     }
     if update_slot(id, |s| s.connected = connected) {
+        crate::panda_lighting::OLED_WAKE.signal(());
         publish_event(PeripheralConnectedEvent { id, connected });
     }
 }

@@ -9,8 +9,13 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install pinned host Rust
         run: rustup toolchain install 1.99.1 --profile minimal
-      - name: Runtime, editor and release regressions
-        run: python3 tools/verify.py
+      - name: Runtime, editor and release regressions including Chrome
+        env:
+          COLORS_BROWSER_TEST: '1'
+        run: |
+          npm install --prefix "$RUNNER_TEMP/colors" --ignore-scripts --no-audit --no-fund playwright@1.56.1
+          export NODE_PATH="$RUNNER_TEMP/colors/node_modules"
+          python3 tools/verify.py
       - name: Install ARM build tools
         run: |
           rustup target add --toolchain 1.99.1 thumbv7em-none-eabihf

@@ -7,6 +7,39 @@ pub const WAKE_CAPABILITY: u8 = 0x80;
 pub const DELTA_CAPABILITY: u8 = 0x40;
 pub const CAPABILITIES: u8 =
     BASE_CAPABILITIES | STATS_CAPABILITY | LIGHTING_CAPABILITY | DELTA_CAPABILITY | WAKE_CAPABILITY;
+/// Reliable epoch barrier for the ordered standalone TRRS control mailbox.
+/// An opening packet may be lost, and either end can independently leave
+/// the control loop. Never reset a partial palette for an identical retry.
+#[derive(Default)]
+pub struct WireEpoch {
+    token: u32,
+    ready: bool,
+}
+impl WireEpoch {
+    pub fn start(token: u32) -> Self {
+        Self {
+            token: token.max(1),
+            ready: false,
+        }
+    }
+    pub fn token(&self) -> u32 {
+        self.token
+    }
+    pub fn ready(&self) -> bool {
+        self.ready
+    }
+    pub fn confirm(&mut self, echo: u32) -> bool {
+        self.ready = self.token != 0 && self.token == echo;
+        self.ready
+    }
+    pub fn open(&mut self, token: u32) -> bool {
+        if token == 0 || token == self.token {
+            return false;
+        }
+        self.token = token;
+        true
+    }
+}
 pub fn allow_wake_tap(id: u8, held: u8, mods: u8, layer: u8, menu: u8) -> bool {
     id < 30 && held == 0 && mods == 0 && layer == 0 && menu == 0
 }
@@ -43,6 +76,7 @@ pub struct PaletteTx {
     data: Option<[u8; PALETTE_BYTES]>,
     part: u8,
     delta: bool,
+    immediate: bool,
     changed: u8,
     acked: bool,
     sent_at: u32,
@@ -56,6 +90,7 @@ impl PaletteTx {
             data: None,
             part: PARTS,
             delta: false,
+            immediate: false,
             changed: 15,
             acked: true,
             sent_at: 0,
@@ -81,9 +116,14 @@ impl PaletteTx {
         self.data.as_ref() == Some(data)
     }
     /// Keep a generation stable through its ACK; the caller retains latest desired bytes.
+    #[cfg(test)]
     pub fn offer(&mut self, data: [u8; PALETTE_BYTES]) {
-        if self.confirmed() {
+        self.offer_frame(data, false);
+    }
+    pub fn offer_frame(&mut self, data: [u8; PALETTE_BYTES], immediate: bool) {
+        if self.confirmed() && !self.matches(&data) {
             self.update(data);
+            self.immediate = immediate;
         }
     }
     pub fn ready_to_display(&self) -> bool {
@@ -96,6 +136,7 @@ impl PaletteTx {
         if self.data == Some(data) {
             return;
         }
+        self.immediate = false;
         self.generation = self.generation.wrapping_add(1);
         // A delta can only be based on a fully acknowledged generation.
         self.changed = 15;
@@ -154,7 +195,12 @@ impl PaletteTx {
         } else {
             0x80 | self.changed << 2 | part
         };
-        Some((self.generation, wire, chunk))
+        // Bit 6 is reserved in both full and differential part identifiers.
+        Some((
+            self.generation,
+            wire | (u8::from(self.immediate) << 6),
+            chunk,
+        ))
     }
     pub fn acknowledge(&mut self, generation: u16, hash: u32) -> bool {
         if generation != self.generation || self.data.is_none() {
@@ -184,11 +230,13 @@ pub struct PaletteRx {
     generation: Option<u16>,
     mask: u8,
     delta: bool,
+    immediate: bool,
     expected: u8,
     data: [u8; PALETTE_BYTES],
     committed: bool,
 }
 pub struct ReceivedPalette {
+    pub immediate: bool,
     pub apply: Option<[u8; PALETTE_BYTES]>,
     pub ack: Option<(u16, u32)>,
 }
@@ -198,6 +246,7 @@ impl PaletteRx {
             generation: None,
             mask: 0,
             delta: false,
+            immediate: false,
             expected: 15,
             data: [0; PALETTE_BYTES],
             committed: false,
@@ -213,9 +262,12 @@ impl PaletteRx {
         data: [u8; PART_BYTES],
     ) -> ReceivedPalette {
         let empty = ReceivedPalette {
+            immediate: false,
             apply: None,
             ack: None,
         };
+        let immediate = part & 0x40 != 0;
+        let part = part & !0x40;
         let (part, expected) = if part < PARTS {
             (part, 15)
         } else if self.delta && part & 0xc0 == 0x80 {
@@ -247,7 +299,10 @@ impl PaletteRx {
             }
             self.generation = Some(generation);
         }
-        if self.expected != expected {
+        if self.mask == 0 {
+            self.immediate = immediate;
+        }
+        if self.expected != expected || immediate != self.immediate {
             return empty;
         }
         if !self.committed {
@@ -265,6 +320,7 @@ impl PaletteRx {
             Some(self.data)
         };
         ReceivedPalette {
+            immediate,
             apply,
             ack: Some((generation, checksum(&self.data))),
         }

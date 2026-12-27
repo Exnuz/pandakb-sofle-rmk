@@ -42,7 +42,9 @@ use crate::ble::adv::Adv;
 use crate::ble::profile::{ProfileInfo, ProfileManager};
 use crate::ble::scan::{DONGLE_SCAN_WINDOW, scan_config, start_scan};
 use crate::ble::wait_for_stack_started;
-use crate::channel::send_hid_report;
+use crate::channel::USB_REPORT_CHANNEL;
+use crate::hid::recovery::{Held, Relay};
+use rmk_types::connection::ConnectionType;
 use crate::core_traits::Runnable;
 use crate::dongle::event::{DONGLE_EVENT_CHAR_UUID, DONGLE_EVENT_SERVICE_UUID, DongleEvent};
 use crate::event::{EventSubscriber, LedIndicatorEvent, SubscribableEvent, publish_event};
@@ -274,7 +276,7 @@ where
                 min_connection_interval: Duration::from_micros(7500),
                 max_connection_interval: Duration::from_micros(7500),
                 max_latency: 0,
-                supervision_timeout: Duration::from_secs(30),
+                supervision_timeout: Duration::from_millis(crate::ble::dongle_timing::SUPERVISION_MS),
                 ..Default::default()
             },
             scan_config: ScanConfig {
@@ -368,7 +370,8 @@ where
             .await;
 
             self.router.link_down();
-            release_held_keys().await;
+            crate::channel::clear_and_release_report_channel(ConnectionType::Usb);
+            crate::usb::USB_CHANGED.signal(true);
             info!("[dongle] disconnected");
         }
         conn.disconnect();
@@ -387,7 +390,13 @@ where
     }
 
     async fn accept_conn_params(&self, req: ConnectionParamsRequest) {
-        if let Err(e) = req.accept(None, self.stack).await {
+        // A pre-RC9.31 LEFT may request six seconds. Preserve the short
+        // receiver lease on *all* profile renegotiations, including pairing.
+        use crate::ble::dongle_timing::{SUPERVISION_MS, bounded_latency};
+        let mut params = req.params().clone();
+        params.max_latency = bounded_latency(params.max_connection_interval.as_micros(), params.max_latency);
+        params.supervision_timeout = Duration::from_millis(SUPERVISION_MS);
+        if let Err(e) = req.accept(Some(&params), self.stack).await {
             debug!("[dongle] conn param accept error: {:?}", e);
         }
     }
@@ -464,9 +473,10 @@ where
         client: &Client<'_, C>,
     ) -> Option<()> {
         let chars = KeyboardCharacteristics::discover(client).await?;
-        chars.subscribe(client).await?;
+
         // One catch-all listener for every subscription — one queue, routed by handle.
         let mut listener = client.listen_all().ok()?;
+        chars.subscribe(client).await?;
 
         self.router.link_up();
         info!("[dongle] relaying");
@@ -501,6 +511,7 @@ where
         #[cfg(feature = "vial")]
         let receiver_ack = core::sync::atomic::AtomicBool::new(false);
         let keyboard_to_host = async {
+            let mut relay = Relay::default();
             loop {
                 let notification = listener.next().await;
                 let (handle, data) = (notification.handle(), notification.as_ref());
@@ -532,13 +543,24 @@ where
                         Err(_) => warn!("[dongle] non-report-size vial notify dropped"),
                     }
                 } else if chars.event.as_ref().is_some_and(|ch| ch.handle == handle) {
+                    if let Some(image) = Held::decode(data) {
+                        if crate::state::active_transport() == Some(ConnectionType::Usb)
+                            && relay.repair(&USB_REPORT_CHANNEL, crate::state::route_generation(), image)
+                        {
+                            crate::usb::USB_CHANGED.signal(true);
+                        }
+                        continue;
+                    }
                     // One notification is one whole event, so there is nothing to reassemble.
                     match postcard::from_bytes::<DongleEvent>(data) {
                         Ok(event) => publish_event(event),
                         Err(_) => warn!("[dongle] undecodable event notify dropped"),
                     }
-                } else if let Some(report) = chars.report(handle, data) {
-                    send_hid_report(report).await;
+                } else if let Some(report) = chars.report(handle, data)
+                    && crate::state::active_transport() == Some(ConnectionType::Usb)
+                    && relay.forward(&USB_REPORT_CHANNEL, crate::state::route_generation(), report)
+                {
+                    crate::usb::USB_CHANGED.signal(true);
                 }
             }
         };
@@ -781,25 +803,6 @@ impl KeyboardCharacteristics {
         } else {
             None
         }
-    }
-}
-
-/// Release whatever the keyboard was holding when the link dropped, so nothing
-/// stays stuck down on the host.
-async fn release_held_keys() {
-    for report in [
-        Report::KeyboardReport(KeyboardReport::default()),
-        Report::MouseReport(MouseReport {
-            buttons: 0,
-            x: 0,
-            y: 0,
-            wheel: 0,
-            pan: 0,
-        }),
-        Report::MediaKeyboardReport(MediaKeyboardReport { usage_id: 0 }),
-        Report::SystemControlReport(SystemControlReport { usage_id: 0 }),
-    ] {
-        send_hid_report(report).await;
     }
 }
 

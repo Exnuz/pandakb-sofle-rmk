@@ -148,7 +148,7 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                 let next_key = async {
                     #[cfg(feature = "_ble")]
                     {
-                        match super::ble::peripheral::reconnect_next_key(link).await {
+                        match super::ble::peripheral::reconnect_next_key(link, extended_link, repair_due).await {
                             None => SplitMessage::PandaHello {
                                 version: 0,
                                 capabilities: 0,
@@ -522,7 +522,7 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                                 {
                                     1000
                                 } else {
-                                    80
+                                    super::hybrid_model::REPAIR_MS
                                 },
                             );
                         last_image = Some(seq);
@@ -610,6 +610,8 @@ pub(super) fn apply_control(
             );
             if crate::panda_link::shared() {
                 system::LAST_ACTIVITY.store(activity, Relaxed);
+            } else if flags & 5 == 5 {
+                crate::panda_stats::wake_page(local);
             }
             system::POWER.store(power.min(2), Relaxed);
             crate::panda_lighting::wake();
@@ -728,6 +730,9 @@ pub(super) fn apply_control(
                 use core::sync::atomic::Ordering::Relaxed;
                 for (target, value) in crate::panda_colors::REMOTE.iter().zip(palette) {
                     target.store(value, Relaxed);
+                }
+                if !received.immediate {
+                    crate::panda_colors::REMOTE_BLEND.fetch_add(1, Relaxed);
                 }
                 crate::panda_colors::REVISION.fetch_add(1, Relaxed);
             }

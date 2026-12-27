@@ -29,6 +29,9 @@ mod split {
     }
 }
 static DIAGNOSTIC_SPLIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+type RawMutex = embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+#[cfg(test)]
+static UI_FIXTURE: Mutex<()> = Mutex::new(());
 static CLOCK: AtomicU32 = AtomicU32::new(100);
 pub struct Instant(u32);
 impl Instant {
@@ -40,6 +43,7 @@ impl Instant {
     }
 }
 pub mod pac {
+    pub static VBUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     pub struct Power;
     pub static POWER: Power = Power;
     impl Power {
@@ -50,7 +54,7 @@ pub mod pac {
             Power
         }
         pub fn vbusdetect(&self) -> bool {
-            false
+            VBUS.load(std::sync::atomic::Ordering::Relaxed)
         }
     }
 }
@@ -133,6 +137,8 @@ pub mod channel {
     pub static BLE_PROFILE_CHANNEL: Sender = Sender;
 }
 pub mod state {
+    pub static ROUTE:super::AtomicU32=super::AtomicU32::new(0);
+    pub fn route_generation()->u32{ROUTE.load(super::Relaxed)}
     use crate::types::connection::*;
     static PREF: std::sync::Mutex<ConnectionType> = std::sync::Mutex::new(ConnectionType::Usb);
     pub fn set_preferred_connection(v: ConnectionType) {
@@ -158,11 +164,17 @@ mod boot {
 #[path = "../../rmk-ui-core/rmk/src/panda_prefs.rs"]
 mod panda_prefs;
 mod panda_stats {
+    pub static READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    pub fn options_ready() -> bool { READY.load(Relaxed) }
     pub fn sync_day(_:u32,_:u32)->bool{false}
+    pub fn freeze_activity() -> u32 { 1 }
     pub fn activity_page(_:u8,_:&mut [u8;32])->bool{false}
     pub fn set_link(_: [u8; 11]) {}
     pub fn set_duration(_: u8) {}
     pub fn set_options(_: [u8; 16]) {}
+    pub fn preview_page() {
+        if super::panda_prefs::extra()[7] & (1 << PAGE.load(Relaxed)) == 0 { set_page(0); }
+    }
     pub fn set_page(value: u8) {
         PAGE.store(value, Relaxed);
     }
@@ -205,7 +217,13 @@ mod panda_persist {
     pub async fn save_stats() -> bool {
         STATS_OK.load(super::Relaxed)
     }
-    pub async fn save() -> bool {
+    pub static WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    pub async fn save_all(sys:u16,rgb:u32) -> bool {
+        assert_eq!(super::system::SYS_REV.load(super::Relaxed),sys);
+        assert_eq!(super::panda_colors::REVISION.load(super::Relaxed),rgb);
+        if !save_stats().await {return false;}
+        WRITES.fetch_add(1,super::Relaxed);
+        if RESULT.load(super::Relaxed){super::system::mark_saved();}
         assert_eq!(super::panda_system::menu_line(5, 6), "WAIT");
         RESULT.load(super::Relaxed)
     }

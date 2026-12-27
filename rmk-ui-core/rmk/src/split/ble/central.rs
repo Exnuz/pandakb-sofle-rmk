@@ -290,7 +290,7 @@ pub(crate) async fn run_peripheral_session<
     loop {
         let conn = conns.receive().await;
         if previously_connected {
-            let _ = crate::panda_system::RECONNECTS.fetch_update(
+            let _ = crate::panda_system::RECONNECTS.try_update(
                 core::sync::atomic::Ordering::Relaxed,
                 core::sync::atomic::Ordering::Relaxed,
                 |v| Some(v.saturating_add(1)),
@@ -302,16 +302,28 @@ pub(crate) async fn run_peripheral_session<
             MatrixState::new(matrix_config.rows as usize, matrix_config.cols as usize);
         // The wire remains the control transport through GATT discovery.
         // The negotiated manager publishes connected only after Hello/Start.
-        if let Err(e) = run_central_manager_task(
+        let manager = run_central_manager_task(
             id,
             stack,
             &conn,
             matrix_config,
             #[cfg(feature = "host_lock")]
             &mut pressed,
-        )
-        .await
-        {
+        );
+        // Retiring slot zero cancels the entire stale GATT reader (including
+        // queued starts and control messages) before polling it again.
+        let result = if id == 0 {
+            match select(crate::split::hybrid::RETIRE_RADIO.wait(), manager).await {
+                Either::First(()) => {
+                    conn.disconnect();
+                    Ok(())
+                }
+                Either::Second(result) => result,
+            }
+        } else {
+            manager.await
+        };
+        if let Err(e) = result {
             #[cfg(feature = "defmt")]
             let e = defmt::Debug2Format(&e);
             error!("BLE central error: {:?}", e);

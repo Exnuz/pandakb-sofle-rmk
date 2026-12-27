@@ -4,6 +4,10 @@ from firmware_metrics import ROOT, report
 
 BASE = {'left': (563572, 95352), 'right': (389884, 67192), 'dongle': (310036, 57304)}
 LIMIT = (49152, 8192)
+# Same pinned release toolchain. Catch incremental growth even on the roles
+# with substantial headroom in the long-term RC9.14 budget.
+PREVIOUS = {'left': (594332, 98360), 'right': (409900, 69768), 'dongle': (312748, 57920)}
+STEP = (12288, 2048)
 
 
 def compare(metrics):
@@ -12,8 +16,11 @@ def compare(metrics):
         current = metrics["roles"][role]
         df = current["flash"]["address_span_bytes"] - flash
         dr = current["ram"]["static_address_span_bytes"] - ram
+        sf = flash + df - PREVIOUS[role][0]
+        sr = ram + dr - PREVIOUS[role][1]
         result[role] = dict(flash_delta=df, static_ram_delta=dr,
-                            within_budget=df <= LIMIT[0] and dr <= LIMIT[1],
+                            since_rc926=dict(flash=sf, static_ram=sr),
+                            within_budget=df <= LIMIT[0] and dr <= LIMIT[1] and sf <= STEP[0] and sr <= STEP[1],
                             elf_sha256=current["elf_sha256"])
     return result
 
@@ -22,6 +29,6 @@ if __name__ == "__main__":
     data = report(ROOT/"build/target/thumbv7em-none-eabihf/release",
                   ROOT/"firmware/memory.x", "arm-none-eabi-size")
     rows = compare(data)
-    print(json.dumps(dict(baseline="RC9.14", allowed_growth_bytes=dict(
+    print(json.dumps(dict(baseline="RC9.14", step_limit_rc926=dict(flash=STEP[0], static_ram=STEP[1]), allowed_growth_bytes=dict(
         flash=LIMIT[0], static_ram=LIMIT[1]), roles=rows), indent=2))
     raise SystemExit(int(any(not r["within_budget"] for r in rows.values())))

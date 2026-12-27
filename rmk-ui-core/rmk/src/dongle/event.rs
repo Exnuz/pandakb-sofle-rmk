@@ -15,7 +15,12 @@ use crate::event::{ActionEvent, BatteryStatusEvent, LayerChangeEvent, ModifierEv
 pub(crate) const DONGLE_EVENT_SERVICE_UUID: u128 = 0x11b64cc4_93a2_470f_8311_c44fdc48c43c;
 pub(crate) const DONGLE_EVENT_CHAR_UUID: u128 = 0xd171ca7c_971b_41a4_b717_dad40b9582e3;
 
-pub(crate) const DONGLE_EVENT_MAX: usize = DongleEvent::POSTCARD_MAX_SIZE;
+// The optional 13-byte held-state image shares this encrypted attribute.
+pub(crate) const DONGLE_EVENT_MAX: usize = if DongleEvent::POSTCARD_MAX_SIZE < 13 {
+    13
+} else {
+    DongleEvent::POSTCARD_MAX_SIZE
+};
 
 /// Keyboard events which are sent from the keyboard to the dongle.
 #[derive(Event, Serialize, Deserialize, Clone, Copy, MaxSize)]

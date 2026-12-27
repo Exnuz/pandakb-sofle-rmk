@@ -13,6 +13,7 @@ struct Memory {
     writes: u8,
     erases: u8,
     fail: Option<u8>,
+    fail_read_after: Option<u8>,
 }
 impl ErrorType for Memory {
     type Error = Failed;
@@ -20,6 +21,10 @@ impl ErrorType for Memory {
 impl ReadNorFlash for Memory {
     const READ_SIZE: usize = 1;
     async fn read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), Failed> {
+        if self.fail_read_after == Some(self.writes) {
+            self.fail_read_after = None;
+            return Err(Failed);
+        }
         out.copy_from_slice(&self.bytes[offset as usize..offset as usize + out.len()]);
         Ok(())
     }
@@ -79,6 +84,7 @@ fn tail_records() {
             writes: 0,
             erases: 0,
             fail: None,
+            fail_read_after: None,
         };
         let format = panda_record::LIGHTING;
         assert!(block_on(format.commit(
@@ -123,6 +129,7 @@ fn tail_records() {
         writes: 0,
         erases: 0,
         fail: None,
+        fail_read_after: None,
     };
     let mut a = [255; 4096];
     let mut b = [255; 4096];
@@ -229,6 +236,7 @@ pub fn verify() {
                 writes: 0,
                 erases: 0,
                 fail: None,
+                fail_read_after: None,
             };
             let mut a = [255; 4096];
             let mut b = [255; 4096];
@@ -304,7 +312,33 @@ pub fn verify() {
             );
         }
     }
+    for format in [overrides, lighting] {
+        let mut f = Memory {
+            bytes: vec![255; 8192],
+            writes: 0,
+            erases: 0,
+            fail: None,
+            fail_read_after: Some(2),
+        };
+        let (mut a, mut b) = ([255; 4096], [255; 4096]);
+        assert!(!block_on(format.commit(
+            &mut f,
+            0,
+            &mut a,
+            &mut b,
+            |page| page[16] = 42
+        )));
+        block_on(f.read(0, &mut a)).unwrap();
+        block_on(f.read(4096, &mut b)).unwrap();
+        assert_eq!(format.latest(&a, &b).unwrap()[16], 42);
+        assert_eq!(f.writes, 2);
+        assert!(block_on(
+            format.commit(&mut f, 0, &mut a, &mut b, |page| page[16] = 0)
+        ));
+        assert_eq!(format.latest(&a, &b).unwrap()[16], 0);
+    }
     tail_records();
+    atomic_settings();
     assert!(panda_record::newer(0, u32::MAX));
     println!(
         "PASS persistence: real async dual-page commit, power loss before body/commit, read-back confirmation, duplicate Save without erase, CRC corruption and sequence wrap"
@@ -313,5 +347,65 @@ pub fn verify() {
 
 #[test]
 fn compatible_lighting_records() {
+    let _fixture = crate::UI_FIXTURE.lock().unwrap();
     verify();
+}
+
+fn atomic_settings() {
+    use panda_record::{FLAGS_START, LIGHTING, pack_extra, unpack_extra};
+    let mut flash = Memory {
+        bytes: vec![255; 8192],
+        writes: 0,
+        erases: 0,
+        fail: None,
+        fail_read_after: None,
+    };
+    let (mut a, mut b) = ([255; 4096], [255; 4096]);
+    let write = |f: &mut Memory, a: &mut [u8; 4096], b: &mut [u8; 4096], n: u8| {
+        block_on(LIGHTING.commit(f, 0, a, b, |page| {
+            page[16] = n;
+            for (index, v) in page[FLAGS_START..FLAGS_START + 576].iter_mut().enumerate() {
+                *v = index as u8 & 15;
+            }
+            if n != 0 {
+                pack_extra(page, &[n; 28]);
+            }
+        }))
+    };
+    assert!(write(&mut flash, &mut a, &mut b, 0));
+    assert_eq!(unpack_extra(&b), None);
+    assert!(write(&mut flash, &mut a, &mut b, 0xab));
+    for failure in [1, 2, 0] {
+        flash.fail = Some(flash.writes + failure);
+        assert_eq!(write(&mut flash, &mut a, &mut b, 0xcd), failure == 0);
+        let page = LIGHTING
+            .latest(
+                flash.bytes[..4096].try_into().unwrap(),
+                flash.bytes[4096..].try_into().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(page[16], if failure == 0 { 0xcd } else { 0xab });
+        assert_eq!(unpack_extra(page), Some([page[16]; 28]));
+        for (index, v) in page[FLAGS_START..FLAGS_START + 576].iter().enumerate() {
+            assert_eq!(v & 15, index as u8 & 15);
+        }
+    }
+    flash.fail = None;
+    assert!(block_on(LIGHTING.commit(
+        &mut flash,
+        0,
+        &mut a,
+        &mut b,
+        |page| {
+            for (index, v) in page[FLAGS_START..FLAGS_START + 576].iter_mut().enumerate() {
+                *v = index as u8 & 15;
+            }
+            pack_extra(page, &[0x5a; 28]);
+            crate::panda_record::strip_extra(page);
+        }
+    )));
+    assert_eq!(unpack_extra(&b), None);
+    for (index, v) in b[FLAGS_START..FLAGS_START + 576].iter().enumerate() {
+        assert_eq!(*v, index as u8 & 15);
+    }
 }

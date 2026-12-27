@@ -22,7 +22,8 @@ input:not([type=color]):not([type=checkbox]){font:inherit;background:#202a39;col
 #link-info{white-space:pre-wrap;line-height:1.55}
 #link-graph{max-width:100%;height:auto}
 
-#link-heat{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:3px}
-#link-heat span{font:12px monospace;text-align:center;padding:6px 0;border-radius:4px;overflow-wrap:anywhere}
-#link-heat span:nth-child(12n+6){margin-right:5px}
 #link-days,#link-info{white-space:pre-wrap;overflow-wrap:anywhere}
+#link-heat{position:relative;aspect-ratio:3.1;min-width:380px;max-width:950px}
+#link-heat span{position:absolute;width:6%;height:13%;display:grid;place-items:center;
+ font:clamp(9px,1vw,13px) monospace;border-radius:4px;overflow:hidden}
+#link-panel{overflow-x:auto}

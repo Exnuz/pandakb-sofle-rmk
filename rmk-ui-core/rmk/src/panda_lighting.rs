@@ -5,6 +5,12 @@ use rmk_types::action::LightAction;
 pub static HUE: AtomicU8 = AtomicU8::new(0);
 pub static SAT: AtomicU8 = AtomicU8::new(255);
 pub static SPEED: AtomicU8 = AtomicU8::new(128);
+// Independent coalescing signals. Waiting on RGB_WAKE from the OLED task
+// would consume notifications intended for the SPI renderer.
+pub static OLED_WAKE: embassy_sync::signal::Signal<
+    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+    (),
+> = embassy_sync::signal::Signal::new();
 pub static RGB_WAKE: embassy_sync::signal::Signal<
     embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
     (),
@@ -14,6 +20,7 @@ pub static SPLIT_WAKE: embassy_sync::signal::Signal<
     (),
 > = embassy_sync::signal::Signal::new();
 pub fn wake() {
+    OLED_WAKE.signal(());
     RGB_WAKE.signal(());
     SPLIT_WAKE.signal(());
 }
@@ -118,7 +125,7 @@ pub fn export_slots() -> [u8; 26] {
     out[25] = selected;
     out
 }
-pub fn import_slots(data: &[u8]) -> bool {
+pub fn valid_slots(data: &[u8]) -> bool {
     if data.len() != 26
         || data[25] >= 5
         || data[..25]
@@ -127,6 +134,10 @@ pub fn import_slots(data: &[u8]) -> bool {
     {
         return false;
     }
+    true
+}
+pub fn import_slots(data: &[u8]) -> bool {
+    if !valid_slots(data) {return false;}
     if data == export_slots() {
         return true;
     }
@@ -158,7 +169,7 @@ fn valid_profile(bytes: &[u8]) -> bool {
         && before_on != 4
         && bytes[2] <= 100
 }
-/// Switch RAM profiles only. Explicit panda_persist::save() writes every slot.
+/// Switch RAM profiles only. Explicit panda_persist::save_all() writes every slot.
 pub fn profile(index: u8) -> bool {
     if index >= PROFILE_COUNT {
         return false;
@@ -647,6 +658,14 @@ pub fn raw_color(mode: u8, layer: u8, tick: u64, global_index: usize) -> [u8; 3]
     value.map(|v| (v as u32 * factor / 255) as u8)
 }
 
+/// A fade can contain pixels from the previous zone. Mask the result as well.
+pub fn mask_zone(frame: &mut [[u8; 3]; 36]) {
+    match ZONE.load(Relaxed) {
+        1 => frame[..7].fill([0; 3]),
+        2 => frame[7..].fill([0; 3]),
+        _ => {}
+    }
+}
 /// Apply optional status and zone overlays before the electrical brightness cap.
 pub fn overlays(mut rgb: [u8; 3], index: usize, tick: u64) -> [u8; 3] {
     let glow = index % 36 < 7;

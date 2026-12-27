@@ -177,3 +177,30 @@ impl Format {
         self.valid(old) == Some(sequence) && old == buf
     }
 }
+
+// PC04 LED flags have four defined bits. Use the high nibbles of the
+// first 64 entries for an atomic settings extension inside the core CRC.
+// No offsets, page sizes, commit markers or erase regions change.
+pub const FLAGS_START: usize = 16 + 2 * 1728;
+pub const EXTRA_BYTES: usize = 28;
+pub fn pack_extra(page: &mut [u8; PAGE], extra: &[u8; EXTRA_BYTES]) {
+    for (pair, byte) in page[FLAGS_START..FLAGS_START + 64]
+        .chunks_exact_mut(2)
+        .zip(b"CFG1".iter().chain(extra))
+    {
+        pair[0] = (pair[0] & 15) | (byte << 4);
+        pair[1] = (pair[1] & 15) | (byte & 240);
+    }
+}
+pub fn strip_extra(page: &mut [u8; PAGE]) {
+    for flag in &mut page[FLAGS_START..FLAGS_START + 64] {
+        *flag &= 15;
+    }
+}
+pub fn unpack_extra(page: &[u8; PAGE]) -> Option<[u8; EXTRA_BYTES]> {
+    let get = |i: usize| (page[FLAGS_START + 2 * i] >> 4) | (page[FLAGS_START + 2 * i + 1] & 240);
+    if core::array::from_fn::<_, 4, _>(get) != *b"CFG1" {
+        return None;
+    }
+    Some(core::array::from_fn(|i| get(i + 4)))
+}

@@ -7,6 +7,29 @@ use heapless::Deque;
 pub const TIMEOUT: u64 = 100;
 /// Only negotiated peers send fresh images every 80 ms while a key is held.
 pub const HOLD_TIMEOUT: u64 = 480;
+pub const REPAIR_MS: u64 = 80;
+/// Even a suppressed wire-first press must advance an idle BLE heartbeat.
+/// Never postpone a repair already in flight.
+pub fn hold_deadline(due: u64, at: u64, pressed: bool, frame: Frame) -> u64 {
+    if pressed && frame.held.count_ones() == 1 {
+        due.min(at.saturating_add(REPAIR_MS))
+    } else {
+        due
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WireOutcome {
+    Accepted,
+    Duplicate,
+    Qualifying,
+    Rejected,
+}
+impl WireOutcome {
+    pub fn accepted(self) -> bool {
+        matches!(self, Self::Accepted | Self::Duplicate)
+    }
+}
 pub const HISTORY: usize = 8;
 pub fn valid(mask: u32) -> bool {
     mask >> 30 != 3
@@ -71,18 +94,40 @@ pub struct Edge {
     pub resync: bool,
 }
 
+fn consistent(base: Frame, snap: Frame, history: [u8; HISTORY]) -> bool {
+    let count = snap.seq.wrapping_sub(base.seq) as usize;
+    if count > HISTORY {
+        return false;
+    }
+    let mut mask = base.held;
+    for &id in history[..count].iter().rev() {
+        if id >= 32 {
+            return false;
+        }
+        mask ^= 1 << id;
+        if !valid(mask) {
+            return false;
+        }
+    }
+    mask == snap.held
+}
+
 pub struct Router {
     pub cookie: u16,
     pub ble: bool,
-    pub wire_count: u16,
+    pub wire_count: u32,
     pub radio_count: u16,
     pub route: u8,
     frame: Frame,
     last: Option<u64>,
     gap_since: Option<u64>,
     qualified: bool,
+    qualifying: bool,
     candidate: Option<Frame>,
+    replacement: Option<(u16, u64, Frame)>,
     last_radio: Option<u64>,
+    confirmed_at: Option<u64>,
+    handoff_until: u64,
     watchdog: bool,
     synced: bool,
     queue: Deque<Edge, 64>,
@@ -100,8 +145,12 @@ impl Router {
             last: None,
             gap_since: None,
             qualified: false,
+            qualifying: false,
             candidate: None,
+            replacement: None,
             last_radio: None,
+            confirmed_at: None,
+            handoff_until: 0,
             watchdog: false,
             synced: false,
             queue: Deque::new(),
@@ -121,8 +170,18 @@ impl Router {
         if !self.watchdog || self.frame.held == 0 {
             return None;
         }
-        self.last_radio
-            .map(|t| (t + HOLD_TIMEOUT).max(self.last.map_or(0, |w| w + TIMEOUT)))
+        self.last_radio.map(|t| {
+            (t + HOLD_TIMEOUT)
+                .max(self.last.map_or(0, |w| w + TIMEOUT))
+                .max(self.handoff_until)
+        })
+    }
+    pub fn right_confirmed(&self, row: u8, col: u8, since: u64) -> bool {
+        if !(5..10).contains(&row) || col >= 6 || (self.ble && !self.watchdog) {
+            return true;
+        }
+        let bit = 1u32 << ((row - 5) * 6 + col);
+        self.synced && self.frame.held & bit != 0 && self.confirmed_at.is_some_and(|t| t >= since)
     }
     pub fn watch(&mut self, enabled: bool) {
         self.watchdog = enabled;
@@ -143,6 +202,7 @@ impl Router {
     }
     pub fn disconnect(&mut self, now: u64) {
         self.ble = false;
+        self.replacement = None;
         self.tick(now);
     }
     // Suppress a replayed offline tap if this same physical edge (or a
@@ -157,6 +217,7 @@ impl Router {
         }
     }
     pub fn disable_wire(&mut self, now: u64) {
+        self.replacement = None;
         self.last = None;
         self.qualified = false;
         self.tick(now);
@@ -175,6 +236,7 @@ impl Router {
         }
         self.tick(now);
         self.gap_since = None;
+        self.replacement = None;
         self.last_radio = Some(now);
         self.candidate = None;
         if cookie != self.cookie {
@@ -188,6 +250,7 @@ impl Router {
             return;
         }
         self.ble = true;
+        self.confirmed_at = Some(now);
         self.synced = true;
         self.reconcile(snap.held);
         self.frame.seq = snap.seq;
@@ -224,6 +287,8 @@ impl Router {
             self.radio_history(snap, history);
         }
         if self.frame == snap {
+            self.confirmed_at = Some(now);
+            self.replacement = None;
             self.last_radio = Some(now);
         }
     }
@@ -259,7 +324,68 @@ impl Router {
         }
     }
     pub fn wire(&mut self, now: u64, cookie: u16, snap: Frame, history: [u8; HISTORY]) -> bool {
+        self.receive_wire(now, cookie, snap, history).accepted()
+    }
+    pub fn receive_wire(
+        &mut self,
+        now: u64,
+        cookie: u16,
+        snap: Frame,
+        history: [u8; HISTORY],
+    ) -> WireOutcome {
         self.tick(now);
+        // A powered-off RIGHT can remain logically connected until BLE
+        // supervision fires. Never retire it on a single discovery response.
+        if self.ble && self.watchdog && cookie != 0 && cookie != self.cookie && valid(snap.held) {
+            if self.active(now)
+                || self.last_radio.is_none_or(|t| now.saturating_sub(t) < HOLD_TIMEOUT)
+                || now < self.handoff_until
+            {
+                return WireOutcome::Rejected;
+            }
+            let Some((tag, at, base)) = self.replacement.replace((cookie, now, snap)) else {
+                return WireOutcome::Qualifying;
+            };
+            if tag != cookie || now <= at || now - at >= TIMEOUT {
+                return WireOutcome::Qualifying;
+            }
+            if !consistent(base, snap, history) {
+                self.replacement = None;
+                return WireOutcome::Rejected;
+            }
+            self.disconnect(now);
+            self.discover(cookie, now);
+            self.candidate = Some(base);
+            self.last = Some(at);
+            self.last_radio = None;
+            self.confirmed_at = None;
+            self.handoff_until = 0;
+            self.watchdog = false;
+        }
+        let duplicate = self.synced && self.frame == snap;
+        let first = self.frame.held == 0 && snap.held != 0;
+        if self.merge_wire(now, cookie, snap, history) {
+            self.replacement = None;
+            self.confirmed_at = Some(now);
+            if first && self.ble && self.watchdog {
+                // With a stale idle image, allow up to three heartbeat slots
+                // for the radio to confirm the new hold. Duplicates cannot
+                // extend this grace period indefinitely.
+                self.handoff_until = now + REPAIR_MS * 3;
+            }
+            if duplicate {
+                WireOutcome::Duplicate
+            } else {
+                WireOutcome::Accepted
+            }
+        } else if self.qualifying {
+            WireOutcome::Qualifying
+        } else {
+            WireOutcome::Rejected
+        }
+    }
+    fn merge_wire(&mut self, now: u64, cookie: u16, snap: Frame, history: [u8; HISTORY]) -> bool {
+        self.qualifying = false;
         if cookie == 0 || cookie != self.cookie || !valid(snap.held) {
             return false;
         }
@@ -268,20 +394,8 @@ impl Router {
             return false;
         }
         let n = delta as usize;
-        if self.synced && n <= HISTORY {
-            let mut check = self.frame.held;
-            for &id in history[..n].iter().rev() {
-                if id >= 32 {
-                    return false;
-                }
-                check ^= 1 << id;
-                if !valid(check) {
-                    return false;
-                }
-            }
-            if check != snap.held {
-                return false;
-            }
+        if self.synced && n <= HISTORY && !consistent(self.frame, snap, history) {
+            return false;
         }
         if !self.active(now) {
             self.gap_since = None;
@@ -289,6 +403,7 @@ impl Router {
         self.qualified = self.last.is_some_and(|t| now.saturating_sub(t) < TIMEOUT);
         self.last = Some(now);
         if !self.qualified {
+            self.qualifying = true;
             self.candidate = (!self.synced).then_some(snap);
             return false;
         }
@@ -299,21 +414,7 @@ impl Router {
         {
             let count = snap.seq.wrapping_sub(base.seq) as usize;
             if count <= HISTORY {
-                let mut mask = base.held;
-                for &id in history[..count].iter().rev() {
-                    if id >= 32 {
-                        self.qualified = false;
-                        self.last = None;
-                        return false;
-                    }
-                    mask ^= 1 << id;
-                    if !valid(mask) {
-                        self.qualified = false;
-                        self.last = None;
-                        return false;
-                    }
-                }
-                if mask != snap.held {
+                if !consistent(base, snap, history) {
                     self.qualified = false;
                     self.last = None;
                     return false;
@@ -333,6 +434,7 @@ impl Router {
                 // reconstruction. Never defer held-state repair indefinitely.
                 let first = *self.gap_since.get_or_insert(now);
                 if now.saturating_sub(first) < 32 {
+                    self.qualifying = true;
                     // Carrier is healthy, but these edges are not committed.
                     // Do not ACK them or the preferred-wire peer may drop its BLE copy.
                     return false;
@@ -368,7 +470,7 @@ impl Router {
             }
         }
         if wire && down && id < 30 {
-            self.wire_count = self.wire_count.wrapping_add(1);
+            self.wire_count = self.wire_count.saturating_add(1);
         }
         if self
             .queue

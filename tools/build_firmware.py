@@ -1,4 +1,4 @@
-"""Build the three RC9.26 roles and package nRF52840 Adafruit UF2 images."""
+"""Build the three nRF roles and package nRF52840 Adafruit UF2 images."""
 
 import argparse
 import hashlib
@@ -20,8 +20,10 @@ ROOT = Path(__file__).resolve().parents[1]
 APP_START = 0x1000
 APP_END = 0xDC000
 UF2_FAMILY = 0xADA52840
-RELEASE = "UI_RC9_26"
-DISPLAY_VERSION = b"RC9.26"
+_system = (ROOT / 'rmk-ui-core/rmk/src/panda_system.rs').read_text(encoding='utf-8')
+_version = int(_system.split('pub const VERSION: u16 = ', 1)[1].split(';', 1)[0], 0)
+RELEASE = f"UI_RC{_version >> 8}_{_version & 255}"
+DISPLAY_VERSION = f"RC{_version >> 8}.{_version & 255}".encode()
 RUST_VERSION = "1.99.1"
 RUST_COMMIT = "58cf8f9c35b355199727627d07ae34a4e2846d67"
 TARGET = "thumbv7em-none-eabihf"
@@ -237,7 +239,7 @@ def release_environment(environ):
             raise RuntimeError(f'Remove inherited {key}; release inputs must come from the captured project configuration.')
     # Empty overrides also disable wrappers configured in CARGO_HOME/config.toml.
     env['RUSTC_WRAPPER'] = env['RUSTC_WORKSPACE_WRAPPER'] = ''
-    env['DEFMT_LOG'] = 'info'
+    env['DEFMT_LOG'] = 'warn'
     return env
 
 

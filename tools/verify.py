@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Run software acceptance without opening HID interfaces or flashing devices."""
 from pathlib import Path
+import os
 import subprocess
 import sys
 
@@ -21,6 +22,8 @@ def main():
         ['cargo', '+1.99.1', 'run', '--locked', '--manifest-path', 'firmware/tests/Cargo.toml', '--bin', 'verify'],
         ['node', '--test', *[str(p.relative_to(ROOT)) for p in sorted((ROOT / 'tools/colors/tests').glob('*.test.mjs'))]],
     ]
+    if os.environ.get('COLORS_BROWSER_TEST') == '1':
+        commands.append(['node', 'tools/colors/tests/browser.cjs'])
     for command in commands:
         print('Running: ' + ' '.join(command), flush=True)
         subprocess.run(command, cwd=ROOT, check=True)

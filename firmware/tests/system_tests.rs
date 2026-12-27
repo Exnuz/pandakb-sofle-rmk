@@ -118,14 +118,16 @@ pub fn verify() {
     pick(5);
     panda_persist::RESULT.store(false, Relaxed);
     pick(6);
-    assert_eq!(sys::menu_line(5, 6), "CFG FAIL");
+    assert_eq!(sys::menu_line(5, 6), "FAILED");
     assert!(sys::DIRTY.load(Relaxed));
+    let before=panda_persist::WRITES.load(Relaxed);
     panda_persist::STATS_OK.store(false, Relaxed);
     pick(6);
     assert_eq!(sys::menu_line(5, 6), "FAILED");
     panda_persist::RESULT.store(true, Relaxed);
     pick(6);
-    assert_eq!(sys::menu_line(5, 6), "XP FAIL");
+    assert_eq!(sys::menu_line(5, 6), "FAILED");
+    assert_eq!(panda_persist::WRITES.load(Relaxed),before);
     panda_persist::STATS_OK.store(true, Relaxed);
     // Explicit destructive commands open cancellation-first confirmation.
     close();

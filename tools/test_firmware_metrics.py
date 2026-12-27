@@ -18,6 +18,16 @@ def image():
     struct.pack_into('<I',data,128,0x20000408)
     return bytes(data)
 class MetricsTests(unittest.TestCase):
+    def test_incremental_budget_catches_growth_below_legacy_limit(self):
+        import regression
+        metrics = {'roles': {
+            role: {'flash': {'address_span_bytes': flash},
+                   'ram': {'static_address_span_bytes': ram}, 'elf_sha256': role}
+            for role, (flash, ram) in regression.PREVIOUS.items()}}
+        self.assertTrue(all(v['within_budget'] for v in regression.compare(metrics).values()))
+        metrics['roles']['dongle']['ram']['static_address_span_bytes'] += regression.STEP[1] + 1
+        self.assertFalse(regression.compare(metrics)['dongle']['within_budget'])
+
     def test_numeric_memory_and_comments(self):
         regions=metrics.memory_regions('/* FLASH : ORIGIN = 0, LENGTH = 1K */'+MEMORY)
         self.assertEqual(regions['FLASH']['length'],512*1024)

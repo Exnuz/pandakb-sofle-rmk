@@ -31,8 +31,11 @@ export function validateProject(value, platform = value?.platform) {
 }
 
 export function layerDigest(layer) {
+  return crc32([...layer.flatMap(led=>led.rgb),...layer.flatMap(led=>led.blink),...layer.map(led=>led.flags)]);
+}
+function crc32(data){
   let crc=0xffffffff;
-  for(const byte of [...layer.flatMap(led=>led.rgb),...layer.flatMap(led=>led.blink),...layer.map(led=>led.flags)]) {
+  for(const byte of data) {
     crc^=byte;for(let bit=0;bit<8;bit++)crc=(crc>>>1)^((crc&1)?0xedb88320:0);
   }
   return (crc^0xffffffff)>>>0;
@@ -91,7 +94,7 @@ export class Transport {
           // Errors echo the complete request except its command byte. A
           // same-header error for older write data must not reject this write.
           if (report.every((value, index) => index === 0 || reply[index] === value)) {
-            fail(new Error('Firmware rejected request. Close Vial and reconnect before retrying.'), 'rejections');
+            fail([0xbd,0xbe,0xbf].includes(report[1]) ? new SettingsConflict('Preview rejected. Refresh settings and check for other edits.') : new Error('Firmware rejected request. Close Vial and reconnect before retrying.'), 'rejections');
           } else this.measurements.ignoredReplies++;
           return;
         }
@@ -127,6 +130,7 @@ export function changedBlocks(project, baseline, platform) {
   return blocks;
 }
 
+export class SettingsConflict extends Error {}
 export class Colors {
   constructor(transport, platform) {
     this.transport = transport;
@@ -172,7 +176,7 @@ export class Colors {
       this.lastOperation.status = 'success';
       return value;
     } catch (error) {
-      this.invalidate();
+      if (!(error instanceof SettingsConflict)) this.invalidate();
       this.lastOperation.status = 'failed';
       throw error;
     } finally {
@@ -197,6 +201,7 @@ export class Colors {
       this.colorTargetRole = capability[8] === 0 ? 'hardware-handed-qmk' : 'left-central';
       this.capability = { version: 1, layers: 8, ledsPerLayer: 72, ledMap: profile.map, flagWrite: this.platform === 'qmk' ? 'single' : 'chunked' };
       if (this.platform === 'rmk' && capability[12] === 0x99 && capability[13] === 1) {this.capability.extended = 1;if(capability[14]===1)this.capability.advanced=1;}
+      if(this.capability.advanced && capability[17]===1)this.capability.guarded=true;
       if(this.capability.advanced && capability[15]===1)this.capability.link=capability[16]===1?2:1;
       this.linkSettings=null;this.linkStats=null;this.linkUnsaved=false;this.linkEdited=false;
       const snapshot = await this.readPalette();
@@ -207,6 +212,7 @@ export class Colors {
       }
       this.snapshot = structuredClone(snapshot);
       this.verified = true;
+      this.acceptSettings();
       return snapshot;
     });
   }
@@ -245,14 +251,50 @@ export class Colors {
       await this.transport.exchange(bytes, echoOf(bytes));
     } else await this.chunk(block.command, block.layer, block.offset, block.count, block.values);
   }
+  acceptSettings(){
+    this.baseline=structuredClone({slots:this.slotsSnapshot,system:this.systemSnapshot,preferences:this.statusSnapshot?.preferences});
+  }
+  async checkSettings(){
+    const before=this.baseline;
+    if(this.capability.advanced)await this.extensionsRequest();
+    const status=await this.statusRequest();
+    if(!before || !sameProject(before.preferences,status.preferences) ||
+        (this.capability.advanced && (this.slotsRevision!==status.revision ||
+         !sameProject(before.system,this.systemSnapshot) || !sameProject(before.slots,this.slotsSnapshot)))) {
+      throw new SettingsConflict('Settings changed on the keyboard. Refresh status and review before previewing.');
+    }
+  }
   async activate() {
     await this.transport.exchange([2, 0xa4], r => r[0] === 2 && r[1] === 0xa4);
     this.activated = true;
+  }
+  async activateChecked(project){
+    if(this.capability?.guarded){
+      this.snapshot=structuredClone(project);
+      await this.checkSettings();
+      const prefs={...this.baseline.preferences,mode:8};
+      await this.guardedPreview(Object.values(prefs));
+      const slots=structuredClone(this.baseline.slots);
+      slots.slots[slots.active][0]=8;
+      await this.extensionsRequest();
+      const status=await this.statusRequest();
+      if(this.slotsRevision!==status.revision||!sameProject(status.preferences,prefs)||
+         !sameProject(this.slotsSnapshot,slots)||!sameProject(this.systemSnapshot,this.baseline.system)){
+        throw new SettingsConflict('Settings changed during activation. Refresh and review.');
+      }
+      this.activated=true;
+      this.acceptSettings();
+      return;
+    }
+    await this.activate();
+    if(this.capability?.advanced)await this.extensionsRequest();
+    if(this.capability?.extended){await this.statusRequest();this.acceptSettings();}
   }
   async apply(value, progress = () => {}) {
     const project = validateProject(value, this.platform);
     return this.operation('apply', 'full-palette', async () => {
       this.requireBaseline();
+      if(this.capability?.advanced)await this.checkSettings();
       const blocks = changedBlocks(project, this.snapshot, this.platform);
       this.lastOperation.changedBlocks = blocks.length;
       this.appliedSnapshot = undefined;
@@ -262,8 +304,7 @@ export class Colors {
       }
       const actual = await this.readPalette();
       if (!sameProject(actual, project)) throw new Error('Live readback mismatch. Reconnect and read the keyboard.');
-      await this.activate();
-      if(this.capability?.advanced)await this.extensionsRequest();
+      await this.activateChecked(project);
       this.snapshot = structuredClone(actual);
       this.appliedSnapshot = structuredClone(actual);
     });
@@ -272,6 +313,7 @@ export class Colors {
     return this.operation('preview', 'changed-blocks', async () => {
       const project = validateProject(value, this.platform);
       this.requireBaseline();
+      if(this.capability?.advanced)await this.checkSettings();
       const blocks = changedBlocks(project, this.snapshot, this.platform);
       this.lastOperation.changedBlocks = blocks.length;
       this.appliedSnapshot = undefined;
@@ -287,8 +329,7 @@ export class Colors {
       }
       // Physical RGB controls and Vial can change the effect independently.
       // Activation is one request even when the palette itself is unchanged.
-      await this.activate();
-      if(this.capability?.advanced)await this.extensionsRequest();
+      await this.activateChecked(project);
       this.snapshot = structuredClone(project);
       this.appliedSnapshot = structuredClone(project);
     });
@@ -312,7 +353,12 @@ export class Colors {
   }
   async metricsRequest(){
     const read=cmd=>this.transport.exchange([2,cmd],r=>r[0]===2&&r[1]===cmd);
-    this.linkStats=decodeLink(await read(0xb8),await read(0xb9));
+    const metrics=await read(0xb8), faults=await read(0xb9);
+    this.linkStats=decodeLink(metrics,faults);
+    if(faults[26]===1){
+      const p=await this.transport.exchange([2,0xba,254],r=>r[0]===2&&r[1]===0xba&&r[2]===254);
+      this.linkStats.frames=Object.fromEntries(['physical','accepted','duplicate','rejected','fallback','errors','pending'].map((k,i)=>[k,u32(p,3+i*4)]));
+    }
   }
   async activity(sync=false,date=new Date()){
     return this.operation('activity','read',async()=>{
@@ -325,10 +371,14 @@ export class Colors {
         const b=[2,187,...[d,sec].flatMap(x=>[x&255,x>>8&255,x>>16&255,0])];
         await this.transport.exchange(b,echoOf(b));
       }
+      for(let attempt=0;attempt<3;attempt++){
+      let generation=0;
       const result={days:[],heat:[],errors:[],synced:false};
       for(let i=0;i<13;i++){
         const r=await this.transport.exchange([2,186,i],r=>r[0]===2&&r[1]===186&&r[2]===i);
+        if(i && generation && generation!==(r[30]|r[31]<<8))break;
         if(i===0){
+          generation=r[27]|r[28]<<8;
           for(let j=3;j<27;j+=3)if(r[j])result.errors.push({code:r[j],age:r[j+1]|r[j+2]<<8});
         }else if(i<=2){
           result.synced=r[3]===1;
@@ -338,13 +388,23 @@ export class Colors {
           }
         }else for(let j=4;j<28;j+=4)result.heat.push(u32(r,j));
       }
-      return result;
+      if(result.heat.length===60)return result;
+      }
+      throw new SettingsConflict('Activity changed during transfer. Read again.');
     });
+  }
+  async refreshLinkSettings(){
+    const link=await this.linkRequest();
+    if(!link.ready)return;
+    if(!sameProject(link.values,this.linkSettings)){
+      this.linkSettings=link.values;
+      this.linkChanged=true;
+    }
   }
   async readLink(){
     return this.operation('link-status','read',async()=>{
       this.requireBaseline();if(!this.capability?.link)throw new Error('Requires RC9.20');
-      await this.statusRequest();await this.metricsRequest();
+      await this.statusRequest();await this.refreshLinkSettings();await this.metricsRequest();
     });
   }
   async previewLink(next){
@@ -352,7 +412,7 @@ export class Colors {
     if(this.capability?.link!==2&&(values[1]>2||values[10]!==1))throw new Error('These settings need RC9.26');
     return this.operation('link-preview','read-back',async()=>{
       this.requireBaseline();const old=await this.linkRequest();
-      if(!old.ready||!sameProject(old.values,this.linkSettings))throw new Error('Link settings changed or unavailable. Read the device again.');
+      if(!old.ready||!sameProject(old.values,this.linkSettings))throw new SettingsConflict('Link settings changed or unavailable. Read the device again.');
       const bytes=[2,0xb7,...values,old.revision&255,old.revision>>>8];
       await this.transport.exchange(bytes,echoOf(bytes));
       const actual=await this.linkRequest();
@@ -360,15 +420,47 @@ export class Colors {
       this.linkSettings=values;this.linkUnsaved=true;
     });
   }
-  async refreshStatus(){return this.operation('status','none',async()=>{this.requireBaseline();return this.statusRequest();});}
+  async refreshStatus(){
+    return this.operation('status','none',async()=>{
+      this.requireBaseline();
+      if(this.capability?.advanced)await this.extensionsRequest();
+      if(this.capability?.link)await this.refreshLinkSettings();
+      const status=await this.statusRequest();
+      this.acceptSettings();
+      return status;
+    });
+  }
   async previewPreferences(value){
     const keys=['mode','brightness','hue','saturation','speed','zone','flags','timeout'];
     const limits=[9,100,255,255,255,2,3,3];
     if(!value||keys.some((key,i)=>!Number.isInteger(value[key])||value[key]<0||value[key]>limits[i]))throw new Error('Invalid RGB preferences.');
+    const rgb=keys.map(key=>value[key]);
     return this.operation('preferences','none',async()=>{
       this.requireBaseline();if(!this.capability?.extended)throw new Error('RGB preferences require extended nRF protocol support.');
-      const bytes=[2,0xaf,...keys.map(key=>value[key])];await this.transport.exchange(bytes,echoOf(bytes));const status=await this.statusRequest();if(this.capability?.advanced)await this.extensionsRequest();this.appliedSnapshot=structuredClone(this.snapshot);return status;
+      await this.checkSettings();
+      if(this.capability.guarded)await this.guardedPreview(rgb);
+      else {const bytes=[2,0xaf,...rgb];await this.transport.exchange(bytes,echoOf(bytes));}
+      const status=await this.statusRequest();
+      if(this.capability?.advanced)await this.extensionsRequest();
+      if(this.capability.guarded&&(!sameProject(keys.map(k=>status.preferences[k]),rgb)||status.revision!==this.slotsRevision||!sameProject(this.baseline.system,this.systemSnapshot)))throw new SettingsConflict('Settings changed during preview. Refresh and review.');
+      this.acceptSettings();this.appliedSnapshot=structuredClone(this.snapshot);return status;
     });
+  }
+  async guardedPreview(rgb,slots,system){
+    const data=slots?[...slots.slots.flat(),slots.active,...system]:[];
+    if(slots){
+      if(!sameProject(slots.slots[slots.active],rgb.slice(0,5)))throw new SettingsConflict('Active RGB slot differs from RGB preferences.');
+      for(const bytes of [[2,0xbd,...data.slice(0,26)],[2,0xbe,...system]]){
+        await this.transport.exchange(bytes,echoOf(bytes));
+      }
+    }
+    const bytes=new Uint8Array(32),v=new DataView(bytes.buffer);
+    bytes.set([2,0xbf,...rgb]);
+    v.setUint16(10,this.systemRevision,true);
+    v.setUint32(12,this.slotsRevision,true);
+    v.setUint32(16,crc32(data),true);
+    bytes[20]=Number(!!slots);
+    await this.transport.exchange(bytes,echoOf(bytes));
   }
   async extensionsRequest(){
     if(!this.capability?.advanced)throw new Error('Five RGB slots and system settings require RC9.13 interface support.');
@@ -383,31 +475,40 @@ export class Colors {
     const keys=['mode','brightness','hue','saturation','speed','zone','flags','timeout'],limits=[9,100,255,255,255,2,3,3];
     const capturedPreferences=preferences===undefined?undefined:Object.fromEntries(keys.map(key=>[key,preferences?.[key]]));if(capturedPreferences&&keys.some((key,i)=>!Number.isInteger(capturedPreferences[key])||capturedPreferences[key]<0||capturedPreferences[key]>limits[i]))throw new Error('Invalid RGB preferences.');
     return this.operation('device-preferences','none',async()=>{this.requireBaseline();if(!this.capability?.advanced)throw new Error('Extended device settings unavailable.');
+      await this.checkSettings();
+      if(this.capability.guarded){
+        const rgb=capturedPreferences?keys.map(key=>capturedPreferences[key]):[...capturedSlots.slots[capturedSlots.active],...keys.slice(5).map(k=>this.statusSnapshot.preferences[k])];
+        await this.guardedPreview(rgb,capturedSlots,capturedSystem);
+      }else{
       const slotBytes=[2,0xb2,...capturedSlots.slots.flat(),capturedSlots.active];await this.transport.exchange(slotBytes,echoOf(slotBytes));
       const systemBytes=[2,0xb4,...capturedSystem];await this.transport.exchange(systemBytes,echoOf(systemBytes));
       if(capturedPreferences){const bytes=[2,0xaf,...keys.map(key=>capturedPreferences[key])];await this.transport.exchange(bytes,echoOf(bytes));}
+      }
       const actual=await this.extensionsRequest();if(!sameProject(actual.slots,capturedSlots)||!sameProject(actual.system,capturedSystem))throw new Error('Device preferences readback mismatch. Reconnect before saving.');
-      const status=await this.statusRequest();this.appliedSnapshot=structuredClone(this.snapshot);return { ...actual,status };
+      const status=await this.statusRequest();
+      if(this.slotsRevision!==status.revision || (capturedPreferences&&!sameProject(capturedPreferences,status.preferences)))throw new SettingsConflict('RGB readback mismatch. Refresh and review.');
+      this.acceptSettings();this.appliedSnapshot=structuredClone(this.snapshot);return { ...actual,status };
     });
   }
-  async saveAll(value,preferences,slots,system){
+  async saveAll(value,preferences,slots,system,legacy=false){
+    if(legacy&&!this.capability?.guarded)throw new SettingsConflict('Downgrade preparation requires RC9.37.');
     const project=validateProject(value,this.platform),expectedSlots=validateSlots(slots),expectedSystem=validateSystem(system),expectedPrefs=structuredClone(preferences);
     return this.operation('save-all','all-layer-digests-and-revision',async()=>{this.requireBaseline();if(!this.capability?.advanced)throw new Error('Save all requires RC9.13 interface support.');
       const actual=await this.extensionsRequest(),status=await this.statusRequest();
-      if(this.slotsRevision!==status.revision||!sameProject(actual.slots,expectedSlots)||!sameProject(actual.system,expectedSystem)||!sameProject(status.preferences,expectedPrefs))throw new Error('Settings changed since Preview. Preview intended values again.');
+      if(this.slotsRevision!==status.revision||!sameProject(actual.slots,expectedSlots)||!sameProject(actual.system,expectedSystem)||!sameProject(status.preferences,expectedPrefs))throw new SettingsConflict('Settings changed since Preview. Preview intended values again.');
       const rgbRevision=status.revision,sysRevision=this.systemRevision;
       if(this.capability.link){const link=await this.linkRequest();
-        if(!link.ready||this.linkEdited||link.revision!==sysRevision||!sameProject(this.linkSettings,link.values))throw new Error('Preview and verify link settings before saving.');
+        if(!link.ready||this.linkEdited||link.revision!==sysRevision||!sameProject(this.linkSettings,link.values))throw new SettingsConflict('Preview and verify link settings before saving.');
       }
       for(let layer=0;layer<8;layer++){const reply=await this.transport.exchange([2,0xae,layer],r=>r[0]===2&&r[1]===0xae&&r[2]===layer);if(u32(reply,3)!==layerDigest(project.layers[layer])||u32(reply,7)!==rgbRevision)throw new Error('Palette changed during Save all. Reconnect and verify.');}
-      const bytes=[2,0xb5,sysRevision&255,sysRevision>>>8,...Array.from({length:4},(_,i)=>(rgbRevision>>>(8*i))&255)];await this.transport.exchange(bytes,r=>bytes.every((v,i)=>r[i]===v),15000);
+      const bytes=[2,legacy?0xbc:0xb5,sysRevision&255,sysRevision>>>8,...Array.from({length:4},(_,i)=>(rgbRevision>>>(8*i))&255)];await this.transport.exchange(bytes,r=>bytes.every((v,i)=>r[i]===v),15000);
       this.linkUnsaved=false;
       this.snapshot=structuredClone(project);this.appliedSnapshot=structuredClone(project);
     });
   }
   async save(value = this.appliedSnapshot, expectedPreferences, expectedSlots) {
     if (this.busy) throw new Error('Another palette operation is in progress. Wait for it to finish.');
-    if (!this.verified || !this.appliedSnapshot) throw new Error('Apply and verify the project before saving');
+    if (!this.verified || !this.appliedSnapshot) throw new SettingsConflict('Apply and verify the project before saving');
     const project = validateProject(value, this.platform);
     const capturedSlots=expectedSlots===undefined?undefined:validateSlots(expectedSlots);
     const prefLimits={mode:9,brightness:100,hue:255,saturation:255,speed:255,zone:2,flags:3,timeout:3};
@@ -421,8 +522,8 @@ export class Colors {
       // No automatic write retry, repair, activation or other command intervenes.
       if (this.capability?.extended) {
         let revision, unsupported=false;
-        if(capturedPreferences!==undefined){const status=await this.statusRequest();if(!sameProject(status.preferences,capturedPreferences))throw new Error('Live RGB preferences changed since Preview. Refresh status or preview the intended preferences before saving.');revision=status.revision;}
-        if(this.capability.advanced&&capturedSlots){await this.extensionsRequest();revision ??= this.slotsRevision;if(!sameProject(this.slotsSnapshot,capturedSlots)||this.slotsRevision!==revision)throw new Error('RGB slots changed since Preview. Preview intended slots again.');}
+        if(capturedPreferences!==undefined){const status=await this.statusRequest();if(!sameProject(status.preferences,capturedPreferences))throw new SettingsConflict('Live RGB preferences changed since Preview. Refresh status or preview the intended preferences before saving.');revision=status.revision;}
+        if(this.capability.advanced&&capturedSlots){await this.extensionsRequest();revision ??= this.slotsRevision;if(!sameProject(this.slotsSnapshot,capturedSlots)||this.slotsRevision!==revision)throw new SettingsConflict('RGB slots changed since Preview. Preview intended slots again.');}
         for(let layer=0;layer<8;layer++) {
           let reply;
           try {reply=await this.transport.exchange([2,0xae,layer],r=>r[0]===2&&r[1]===0xae&&r[2]===layer);}

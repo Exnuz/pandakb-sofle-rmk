@@ -1,6 +1,6 @@
 # Keyboard Colors
 
-Version **0.3 local** accompanies RC9.9. Offline editing was smoke-tested in
+Version **0.9 local** accompanies RC9.37. Offline editing was smoke-tested in
 Chrome. Physical keyboard and WebHID acceptance are still required.
 
 Independently authored WebHID editor for supported keyboard color profiles.
@@ -260,3 +260,13 @@ The heat map and wire log cover the current session.
 Откройте «Связь, экраны и питание», выберите экран и режим связи.
 Нажмите «Применить в ОЗУ», затем «Сохранить всё». Настройки linkReference
 из JSON загружаются в черновик. После офлайн-импорта нажмите «Из черновика». Прошивка не коммутирует питание.
+
+### RC9.31 browser checks
+
+With Node, Playwright and Chrome installed, run `node tools/colors/tests/browser.cjs`
+from the repository root or set `COLORS_BROWSER_TEST=1` for `tools/verify.py`.
+This starts the normal loopback server and an isolated browser. WebHID is
+replaced before the editor loads. No physical device is opened.
+Read status before resolving conflicting settings. Each named project has a
+separate connection draft. Restore it explicitly and preview before Save all.
+The activity panel shows encoder presses, not turns. Hover for the percentage.

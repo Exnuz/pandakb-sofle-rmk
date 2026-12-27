@@ -15,6 +15,14 @@ impl<'a> Keyboard<'a> {
 
         match key.state {
             KeyState::Pressed(pattern) => {
+                if !Self::hold_confirmed(key) {
+                    // A stale down alone cannot open a menu. Wait for a new
+                    // snapshot, a real up, or a watchdog cancellation.
+                    if let Some(k) = self.held_buffer.find_pos_mut(key.event.pos) {
+                        k.timeout_time = Instant::now() + Duration::from_millis(40);
+                    }
+                    return;
+                }
                 // The time since the key press is longer than the timeout,
                 // if there is no possibility for longer morse patterns, trigger the action:
                 let pattern = pattern.followed_by_hold();
@@ -119,7 +127,8 @@ impl<'a> Keyboard<'a> {
                     KeyState::Pressed(pattern) => {
                         let released_time = Instant::now(); // TODO? It would be better if the event would carry the real timestamp of the release event!
 
-                        let hold = released_time >= k.timeout_time;
+                        // A delayed confirmation may have moved the retry deadline.
+                        let hold = released_time >= k.press_time + Self::morse_timeout(self.keymap, &k.action, true);
 
                         let pattern = if hold {
                             debug!("pattern after hold release: {:?}", pattern);
@@ -263,7 +272,7 @@ impl<'a> Keyboard<'a> {
         // Trigger all non morse keys in the buffer
         while let Some(key) = self.held_buffer.remove_if(|k| !k.action.is_morse()) {
             debug!("Trigger non-morse key: {:?}", key);
-            let action = self.keymap.get_action_with_layer_cache(key.event);
+            let action = self.buffered_action(&key);
             match action {
                 KeyAction::Single(action) => self.process_key_action_normal(action, key.event).await,
                 KeyAction::Tap(action) => self.process_key_action_tap(action, key.event).await,

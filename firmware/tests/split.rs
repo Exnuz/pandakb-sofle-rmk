@@ -12,6 +12,40 @@ mod panda_system {
         core::sync::atomic::AtomicU16::new(0);
 }
 
+#[test]
+fn standalone_epoch_barrier_recovers_one_sided_restart_and_ack_loss() {
+    let mut rx = sync::PaletteRx::new();
+    let mut right = sync::WireEpoch::default();
+    assert!(right.open(10));
+    let mut old_tx = sync::PaletteTx::new();
+    for generation in 1..=5 {
+        old_tx.update(palette(generation));
+        for (g, part, data) in parts(&mut old_tx, 0) {
+            rx.receive(g, part, data);
+        }
+    }
+    let mut left = sync::WireEpoch::start(11);
+    assert!(!left.confirm(right.token()));
+    assert!(right.open(left.token()));
+    rx = sync::PaletteRx::new();
+    assert!(!right.open(left.token()));
+    assert!(left.confirm(right.token()));
+    let mut tx = sync::PaletteTx::new();
+    tx.update(palette(77));
+    for (g, part, data) in parts(&mut tx, 0) {
+        assert_eq!(g, 1);
+        let result = rx.receive(g, part, data);
+        if part == 3 {
+            assert_eq!(result.apply, Some(palette(77)));
+            let (gen_id, hash) = result.ack.unwrap();
+            assert!(tx.acknowledge(gen_id, hash));
+        }
+    }
+    assert!(left.ready());
+    assert!(!left.confirm(sync::WireEpoch::default().token()));
+    assert!(!left.ready());
+}
+
 fn palette(value: u8) -> [u8; 108] {
     core::array::from_fn(|i| value.wrapping_add(i as u8))
 }
@@ -691,5 +725,50 @@ fn offline_encoder_cancels_pending_tap_both_before_and_after_release() {
         keys.key(0, 1, true, 5000);
         keys.key(0, 1, false, 5100);
         assert_eq!(keys.connect(5200), (0, Some(1)));
+    }
+}
+
+#[test]
+fn palette_trigger_is_atomic_across_loss_retry_and_delta() {
+    for delta in [false, true] {
+        let mut tx = sync::PaletteTx::new();
+        let mut rx = sync::PaletteRx::new();
+        tx.enable_delta(delta);
+        rx.enable_delta(delta);
+        let mut data = palette(40);
+        tx.offer_frame(data, false);
+        for (g, p, d) in parts(&mut tx, 0) {
+            let frame = rx.receive(g, p, d);
+            if let Some((g, crc)) = frame.ack {
+                assert!(!frame.immediate);
+                assert!(tx.acknowledge(g, crc));
+            }
+        }
+        data[0] = 0;
+        data[34] = 0;
+        tx.offer_frame(data, true);
+        let packets: Vec<_> = core::iter::from_fn(|| tx.next(40)).collect();
+        assert!(packets.iter().all(|(_, p, _)| p & 64 != 0));
+        let (g, p, d) = packets[0];
+        assert!(rx.receive(g, p, d).apply.is_none());
+        let (g, p, d) = packets[1];
+        assert!(rx.receive(g, p ^ 64, d).apply.is_none());
+        tx.offer_frame(palette(55), false);
+        let mut applied = 0;
+        for (g, p, d) in parts(&mut tx, 340) {
+            assert_ne!(p & 64, 0);
+            let r = rx.receive(g, p, d);
+            if let Some(bytes) = r.apply {
+                assert!(r.immediate);
+                assert_eq!(bytes, data);
+                applied += 1;
+            }
+            if let Some((g, crc)) = r.ack {
+                assert!(tx.acknowledge(g, crc));
+            }
+        }
+        assert_eq!(applied, 1);
+        tx.offer_frame(palette(55), false);
+        assert!(parts(&mut tx, 350).iter().all(|(_, p, _)| p & 64 == 0));
     }
 }

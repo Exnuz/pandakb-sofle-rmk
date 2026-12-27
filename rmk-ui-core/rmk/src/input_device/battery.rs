@@ -125,10 +125,6 @@ impl BatteryProcessor {
     #[cfg(feature = "_ble")]
     fn get_battery_percent(&self, val: u16) -> u8 {
         // Avoid overflow
-        // This profile uses VDDH / 5, 12-bit SAADC with the internal 0.6 V reference.
-        if self.adc_divider_measured == 1 && self.adc_divider_total == 5 {
-            return crate::panda_link::battery_adc(val);
-        }
         let val = val as i32;
 
         // According to nRF52840's datasheet, for single_ended saadc:
@@ -169,6 +165,21 @@ impl BatteryProcessor {
         trace!("Detected battery ADC value: {:?}", val);
 
         #[cfg(feature = "_ble")]
+        if self.adc_divider_measured == 1 && self.adc_divider_total == 5 {
+            // The nRF source already stamped and filtered the conversion.
+            let status = match crate::panda_link::local_percent() {
+                Some(level) => BatteryStatus::Available {
+                    charge_state: ChargeState::Unknown,
+                    level: Some(level),
+                },
+                None => BatteryStatus::Unavailable,
+            };
+            if self.battery_status != status {
+                self.commit(status);
+            }
+            return;
+        }
+        #[cfg(feature = "_ble")]
         match self.battery_status {
             // Skip ADC updates while charging
             BatteryStatus::Available {
@@ -176,7 +187,10 @@ impl BatteryProcessor {
                 ..
             } => {}
             // Not charging: publish if the percentage changed.
-            BatteryStatus::Available { charge_state, level } => {
+            BatteryStatus::Available {
+                charge_state,
+                level,
+            } => {
                 let battery_percent = self.get_battery_percent(val);
                 if level != Some(battery_percent) {
                     self.commit(BatteryStatus::Available {

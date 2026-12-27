@@ -1,4 +1,6 @@
 /// Traits and types for HID message reporting and listening.
+#[path = "hid_recovery.rs"]
+pub(crate) mod recovery;
 use core::future::Future;
 use core::sync::atomic::Ordering;
 

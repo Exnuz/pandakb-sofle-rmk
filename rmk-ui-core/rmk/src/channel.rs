@@ -1,8 +1,8 @@
 //! Exposed channels which can be used to share data across devices & processors
 
-use core::future::poll_fn;
-
-use embassy_sync::channel::{Channel, TrySendError};
+#[path = "keyboard/report_queue.rs"]
+mod report_queue;
+use embassy_sync::channel::Channel;
 #[cfg(feature = "_ble")]
 use embassy_sync::signal::Signal;
 pub use embassy_sync::{blocking_mutex, channel, pubsub, zerocopy_channel};
@@ -12,7 +12,6 @@ use {crate::ble::profile::BleProfileAction, rmk_types::led_indicator::LedIndicat
 
 #[cfg(all(feature = "vial", feature = "_ble"))]
 use crate::VIAL_CHANNEL_SIZE;
-use crate::event::KeyboardEvent;
 use crate::hid::{KeyboardReport, Report};
 #[cfg(feature = "storage")]
 use crate::{FLASH_CHANNEL_SIZE, storage::FlashOperationMessage};
@@ -50,22 +49,12 @@ fn active_report_channel() -> Option<(ConnectionType, &'static ReportChannel)> {
 }
 
 /// Reports generated while no transport is selected are dropped on the floor.
-pub(crate) async fn send_hid_report(mut report: Report) {
-    let Some((transport, ch)) = active_report_channel() else {
+pub(crate) async fn send_hid_report(report: Report) {
+    let generation = crate::state::route_generation();
+    let Some((_, ch)) = active_report_channel() else {
         return;
     };
-
-    loop {
-        match ch.try_send(report) {
-            Ok(()) => return,
-            Err(TrySendError::Full(r)) => report = r,
-        }
-
-        poll_fn(|cx| ch.poll_ready_to_send(cx)).await;
-        if crate::state::active_transport() != Some(transport) {
-            return;
-        }
-    }
+    report_queue::send(ch, report, generation).await;
 }
 
 /// Drops the report when the active transport's queue is full or no
@@ -121,5 +110,5 @@ pub(crate) static RYNK_BLE_RX_PIPE: embassy_sync::pipe::Pipe<RawMutex, 512> = em
 
 /// Macros are triggered on key press but run by the keyboard loop to avoid recursion
 /// (`execute_macro` dispatches a macro's ops back through the action path).
-/// Producer: the `TriggerMacro` action. Consumer: the keyboard loop.
-pub(crate) static MACRO_TRIGGER_CHANNEL: Channel<RawMutex, (u8, KeyboardEvent), 4> = Channel::new();
+/// Each macro id is paired with the route generation at trigger time.
+pub(crate) static MACRO_TRIGGER_CHANNEL: Channel<RawMutex, (u8, u32), 4> = Channel::new();

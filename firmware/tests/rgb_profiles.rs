@@ -14,6 +14,22 @@ fn vial_brightness(value: u8) {
 }
 pub fn verify() {
     use panda_lighting as light;
+    light::OLED_WAKE.reset();
+    menu::touch();
+    assert!(light::OLED_WAKE.signaled());
+    light::OLED_WAKE.reset();
+    assert!(light::RGB_WAKE.signaled() && light::SPLIT_WAKE.signaled());
+    let saved = light::ZONE.load(Relaxed);
+    for zone in 0..=2 {
+        light::ZONE.store(zone, Relaxed);
+        let mut frame = [[7; 3]; 36];
+        light::mask_zone(&mut frame);
+        for (i, pixel) in frame.into_iter().enumerate() {
+            let off = (zone == 1 && i < 7) || (zone == 2 && i >= 7);
+            assert_eq!(pixel, if off { [0; 3] } else { [7; 3] });
+        }
+    }
+    light::ZONE.store(saved, Relaxed);
     // Runtime setters wake both RGB and split senders rather than waiting on
     // their idle fallback timers. Repeated same-mode activation still wakes.
     for _ in 0..2 {
@@ -319,5 +335,6 @@ pub fn verify() {
 }
 #[test]
 fn rgb_profiles_regression() {
+    let _fixture = crate::UI_FIXTURE.lock().unwrap();
     verify();
 }

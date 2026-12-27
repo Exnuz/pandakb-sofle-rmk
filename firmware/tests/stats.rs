@@ -16,16 +16,34 @@ impl Instant {
 mod journal;
 #[path = "../../rmk-ui-core/rmk/src/panda_stats.rs"]
 mod panda_stats;
+mod panda_persist {
+    pub static SAVED: std::sync::Mutex<Option<[u8; 28]>> = std::sync::Mutex::new(None);
+    pub fn saved_extra() -> Option<[u8; 28]> {
+        *SAVED.lock().unwrap()
+    }
+}
 mod panda_link {
     pub fn restore(_: [u8; 11]) {}
 }
 mod panda_prefs {
-    pub fn restore_extra(_: [u8; 16]) {}
+    pub static MASK: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(255);
+    pub fn page_mask(v: [u8; 16]) -> u8 {
+        if v[7] & 1 == 0 { 255 } else { v[7] }
+    }
+    pub fn extra() -> [u8; 16] {
+        let mut v = [0; 16];
+        v[7] = MASK.load(core::sync::atomic::Ordering::Relaxed);
+        v
+    }
+    pub fn restore_extra(v: [u8; 16]) {
+        MASK.store(page_mask(v), core::sync::atomic::Ordering::Relaxed);
+    }
     pub fn next_page(page: u8, next: bool) -> u8 {
         (page + if next { 1 } else { 7 }) % 8
     }
 }
 mod panda_system {
+    pub static SYS_REV: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
     pub static GESTURE_RATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 }
 #[path = "../../rmk-ui-core/rmk/src/panda_stats_model.rs"]
@@ -86,6 +104,9 @@ impl ReadNorFlash for Flash {
     const READ_SIZE: usize = 1;
     async fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Fault> {
         let at = self.at(offset, bytes.len());
+        if self.reads == usize::MAX {
+            return Err(Fault);
+        }
         self.reads += 1;
         bytes.copy_from_slice(&self.data[at..at + bytes.len()]);
         Ok(())
@@ -419,8 +440,57 @@ fn sequence_wrap_and_reset_progress_are_not_rolled_back() {
 fn runtime_primary_restore_manual_save_reset_and_remote_mirror() {
     let mut flash = Flash::new();
     assert!(block_on(journal::append(&mut flash, progress(500))).unwrap());
-    assert!(block_on(panda_stats::restore(&mut flash)));
+    use core::sync::atomic::Ordering::Relaxed;
+    let mut extra = [0; 28];
+    extra[0] = 2;
+    extra[8] = 1;
+    flash.reads = usize::MAX;
     panda_stats::set_primary(true);
+    assert!(!block_on(panda_stats::restore(&mut flash)));
+    assert!(!panda_stats::options_ready());
+    panda_stats::set_gesture_rate(3);
+    assert_eq!(panda_system::GESTURE_RATE.load(Relaxed), 0);
+    assert_eq!(panda_system::SYS_REV.load(Relaxed), 0);
+    panda_stats::set_primary(false);
+    *panda_persist::SAVED.lock().unwrap() = Some(extra);
+    flash.reads = usize::MAX;
+    assert!(!block_on(panda_stats::restore(&mut flash)));
+    panda_stats::set_primary(true);
+    assert_eq!(panda_system::GESTURE_RATE.load(Relaxed), 2);
+    panda_stats::set_gesture_rate(3);
+    flash.reads = 0;
+    assert!(block_on(panda_stats::restore(&mut flash)));
+    assert_eq!(panda_system::GESTURE_RATE.load(Relaxed), 3);
+    assert_eq!(panda_system::SYS_REV.load(Relaxed), 1);
+    assert!(panda_stats::options_ready());
+    assert_eq!(panda_stats::current_page(), 0);
+    panda_prefs::MASK.store(255, Relaxed);
+    panda_stats::preview_page();
+    panda_stats::set_page(7);
+    assert_eq!(panda_stats::snapshot(0).page, 7);
+    assert!(block_on(panda_stats::checkpoint(&mut flash, 0)));
+    let stored = |f: &mut Flash| block_on(journal::scan(f)).unwrap().unwrap().progress;
+    assert_eq!(stored(&mut flash).page, 0);
+    extra[8] = 255;
+    *panda_persist::SAVED.lock().unwrap() = Some(extra);
+    panda_stats::settings_committed();
+    assert!(block_on(panda_stats::checkpoint_extra(
+        &mut flash, 0, extra
+    )));
+    assert_eq!(
+        (stored(&mut flash).options[7], stored(&mut flash).page),
+        (255, 7)
+    );
+    panda_prefs::MASK.store(1, Relaxed);
+    panda_stats::preview_page();
+    assert_eq!(panda_stats::current_page(), 0);
+    assert!(block_on(panda_stats::checkpoint(&mut flash, 0)));
+    assert_eq!(stored(&mut flash).page, 7);
+    panda_prefs::MASK.store(255, Relaxed);
+    panda_stats::preview_page();
+    assert_eq!(panda_stats::current_page(), 7);
+    *panda_persist::SAVED.lock().unwrap() = Some([0; 28]);
+    panda_stats::settings_committed();
     panda_stats::key(2, 2, true, 100);
     panda_stats::record(4, 0, 100);
     panda_stats::record(5, 1, 100); // Ctrl shortcut excluded.
@@ -439,7 +509,23 @@ fn runtime_primary_restore_manual_save_reset_and_remote_mirror() {
             .total,
         501
     );
+    let frozen = panda_stats::freeze_activity();
+    let mut page = [0; 32];
+    panda_stats::key(2, 2, false, 100);
+    panda_stats::key(2, 2, true, 100);
+    assert!(panda_stats::activity_page(5, &mut page));
+    assert_eq!(u32::from_le_bytes(page[12..16].try_into().unwrap()), 1);
+    assert_eq!(
+        u16::from_le_bytes(page[30..].try_into().unwrap()) as u32,
+        frozen
+    );
     panda_stats::reset();
+    assert!(panda_stats::activity_page(5, &mut page));
+    assert_ne!(
+        u16::from_le_bytes(page[30..].try_into().unwrap()) as u32,
+        frozen
+    );
+    assert_eq!(u32::from_le_bytes(page[12..16].try_into().unwrap()), 0);
     assert_eq!(panda_stats::snapshot(100).total, 0);
     flash.budget = 0;
     assert!(!block_on(panda_stats::checkpoint(&mut flash, 100)));
@@ -467,7 +553,23 @@ fn runtime_primary_restore_manual_save_reset_and_remote_mirror() {
     panda_stats::tick(55500);
     assert!(panda_stats::CHECKPOINT.signaled());
     assert!(panda_stats::ERRORS.load(core::sync::atomic::Ordering::Relaxed) > 0);
+    CLOCK.store(u32::MAX - 1000, Relaxed);
+    panda_stats::change_page(true);
+    assert!(panda_stats::page_requested(598));
+    assert!(!panda_stats::page_requested(599));
+    assert!(!panda_stats::page_requested(600));
+    panda_stats::auto_page(0);
+    assert!(!panda_stats::page_requested(u32::MAX - 1000));
     panda_stats::set_primary(false);
+    let at = u32::MAX - 1000;
+    for age in [59999, 60000, 60001] {
+        let time = at.wrapping_add(age);
+        assert_eq!(panda_stats::panel_activity(time, at), at);
+        panda_stats::wake_page(time);
+        assert_eq!(panda_stats::panel_activity(time, at), time);
+        assert_eq!(panda_stats::panel_activity(time + 1, time + 1), time + 1);
+        panda_stats::right_disconnected();
+    }
     panda_stats::receive(
         Snapshot {
             total: 50,
@@ -636,10 +738,12 @@ fn dated_counters_heatmap_and_v4_upgrade() {
     s.set_clock(20123, 86399000);
     s.record(4, true, 2);
     s.advance(1002);
-    assert_eq!(s.progress.days[1].chars, 1);
-    assert_eq!(s.progress.days[0].day, 20124);
+    assert_eq!(s.progress.days[0].chars, 1);
+    assert_eq!(s.progress.days[0].day, 20123);
     s.key(0, 0, true, 1003);
     s.record(6, true, 1004);
+    assert_eq!(s.progress.days[1].chars, 1);
+    assert_eq!(s.progress.days[0].day, 20124);
     assert_eq!(s.progress.days[0].presses, 1);
     assert_eq!(
         journal::decode(&journal::encode(s.progress, 9)),
@@ -647,5 +751,50 @@ fn dated_counters_heatmap_and_v4_upgrade() {
     );
     s.reset(1010);
     assert_eq!(s.heat, [0; 60]);
+    assert_eq!(s.progress.days[0].day, 0);
+    s.record(6, true, 1011);
     assert_eq!(s.progress.days[0].day, 20124);
+}
+
+#[test]
+fn daily_peak_stops_at_midnight_while_session_window_continues() {
+    let mut s = State::new();
+    s.set_clock(101, 86_340_000);
+    for i in 0..300 {
+        s.record(4, true, i * 190);
+    }
+    s.advance(60_000);
+    assert_eq!((s.progress.days[0].day, s.progress.days[0].peak), (101, 60));
+    assert_eq!(s.session_best, 60);
+    s.record(4, true, 60_100);
+    s.advance(61_000);
+    assert_eq!((s.progress.days[0].day, s.progress.days[0].peak), (102, 0));
+    s.advance(121_000);
+    assert_eq!(s.progress.days[0].peak, 0);
+    assert!(s.take_notification());
+    assert!(!s.take_notification());
+}
+
+#[test]
+fn sync_does_not_import_undated_peaks_or_evict_idle_days() {
+    let mut s = State::new();
+    for i in 0..300 {
+        s.record(4, true, i * 100);
+    }
+    s.set_clock(200, 0);
+    s.record(4, true, 30_000);
+    s.advance(60_000);
+    assert_eq!((s.session_best, s.progress.days[0].peak), (60, 0));
+    for d in 201..204 {
+        s.set_clock(d, 1);
+        s.record(4, true, 60_000);
+    }
+    let active = s.progress.days.map(|d| d.day);
+    assert_eq!(active, [203, 202, 201, 200]);
+    s.advance(8 * 86_400_000);
+    assert_eq!(s.progress.days.map(|d| d.day), active);
+    s.set_clock(201, 1000);
+    s.record(4, true, 8 * 86_400_000);
+    assert_eq!(s.progress.days.map(|d| d.day), [201, 203, 202, 200]);
+    assert_eq!(s.progress.days[0].chars, 2);
 }

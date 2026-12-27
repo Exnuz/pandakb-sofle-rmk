@@ -162,6 +162,35 @@ a code and LE16 age in seconds (saturates at 65535). Pages 1–2 hold two
 13-byte day records at offset 4 (local days since 1970 LE16, text count LE32,
 active seconds LE24, peak WPM LE16, physical presses LE16 saturating at 65535).
 Pages 3–12 hold six LE32 physical counters per matrix row from byte 4.
-BA[3] on nonzero pages indicates clock sync. Reads are live and can span a press.
+BA[3] on pages 1–12 indicates clock sync. Through RC9.26 reads were live.
+In RC9.31 read BA/0 first. It freezes days and counts and returns a nonzero
+LE16 generation at offset 27. Pages 1–12 echo it at 30. On mismatch discard
+the result and restart at page zero. Never repeat BB as part of this retry.
+B9 byte 26 equal to 1 enables BA/254. Seven LE32 values at offset 3 count
+physical valid responses, accepted states, duplicates, rejects, fallbacks,
+errors and qualification frames. Legacy counters saturate at 65535.
 BB sets local days since epoch and seconds since midnight as LE32 at 2 and 6.
 This is explicit, never sent during discovery. Sync again after reboot or a time zone change.
+
+## RC9.37 guarded previews and downgrade
+
+AC byte 17 equal to 1 enables the following 32-byte reports on nRF.
+Offsets start at zero. Multi-byte integers are little endian. Unused bytes
+are zero. Success echoes the request. Rejection changes byte 0 to FF.
+
+* 02 BD stages the 26 B2 payload bytes from offset 2, replacing older staging.
+* 02 BE adds the 28 B4 payload bytes from offset 2. Neither report changes RAM preferences.
+* 02 BF carries the 8 AF preference bytes at 2, system revision at 10 (u16),
+  RGB revision at 12 (u32), CRC32 of BD and BE payloads concatenated at 16
+  and a mode at 20. Mode 1 validates both staged sections, active slot and
+  revisions before applying them together. Mode 0 updates RGB only.
+  BF consumes staging even on failure. Staging expires at 5000 ms from BD
+  or a route change. Read B1, B3 and AD again before accepting the preview.
+* 02 BC uses the same revision fields as B5. Only request after confirming
+  a complete backup and verifying B1/B3/AD/B6 and all 8 AE digests.
+  It saves current settings, confirms the legacy journal, then commits
+  a PC04 page with plain four-bit flags. Another full save restores CFG1.
+  Do not downgrade on failure or timeout. Never retry writes automatically.
+
+These guards do not combine palette chunks into an atomic operation.
+Older clients retain B2/B4/AF and their original concurrency limitations.

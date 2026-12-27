@@ -1,6 +1,13 @@
 //! State machines shared with the host regression harness.
 use rmk_types::action::Action;
 
+// Separate namespace from physical matrix and macro row 254. Array indices
+// are stable even when the Vial combo table contains empty slots.
+pub(crate) const COMBO_ROW: u8 = 253;
+pub(crate) fn combo_event(id: usize, down: bool) -> crate::event::KeyboardEvent {
+    crate::event::KeyboardEvent::key(COMBO_ROW, id as u8, down)
+}
+
 #[derive(Default)]
 pub(crate) struct Layers {
     counts: [u8; 32],
@@ -27,6 +34,11 @@ impl Layers {
             None
         }
     }
+    /// TO replaces latched state even if the target already has MO/OSL owners.
+    pub fn select_only(&mut self, layer: u8) {
+        self.sticky = 1u32.checked_shl(layer.into()).unwrap_or_default();
+    }
+
     pub fn toggle_held(&mut self, layer: u8) -> bool {
         if self.counts.get(layer as usize).copied().unwrap_or(0) == 0 {
             return false;
@@ -68,6 +80,20 @@ impl TapToggle {
 #[derive(Default)]
 pub(crate) struct MacroOwners([Option<Action>; 16]);
 impl MacroOwners {
+    #[cfg(test)]
+    pub fn pop(&mut self) -> Option<(u8, Action)> {
+        self.pop_mask(u16::MAX)
+    }
+
+    pub fn pop_mask(&mut self, mask: u16) -> Option<(u8, Action)> {
+        let i = self
+            .0
+            .iter()
+            .enumerate()
+            .rposition(|(i, a)| mask & (1 << i) != 0 && a.is_some())?;
+        Some((i as u8, self.0[i].take()?))
+    }
+
     pub fn update(&mut self, action: Action, down: bool) -> Option<u8> {
         let old = self.0.iter().position(|v| *v == Some(action));
         let index = if down {
@@ -88,4 +114,26 @@ pub(crate) fn suppress_restored_key(key: rmk_types::keycode::HidKeyCode) -> bool
     matches!(key, KbMute | KbPower | KbVolumeUp | KbVolumeDown)
         || key.process_as_consumer().is_some()
         || key.process_as_system_control().is_some()
+}
+
+/// Merge a literal ASCII key into the already-resolved physical report.
+/// No synthetic press enters Key Overrides or overwrites physical owner slots.
+pub(crate) fn text_keys(mut keys: [u8; 6], key: u8, shift: bool) -> Option<([u8; 6], u8)> {
+    if key == 0 || keys.contains(&key) {
+        return None;
+    }
+    *keys.iter_mut().find(|code| **code == 0)? = key;
+    Some((keys, u8::from(shift) << 1))
+}
+
+pub(crate) fn release_slot(
+    owners: &[Option<crate::event::KeyboardEvent>; 6],
+    codes: &[rmk_types::keycode::HidKeyCode; 6],
+    release: crate::event::KeyboardEvent,
+    code: rmk_types::keycode::HidKeyCode,
+) -> Option<usize> {
+    owners
+        .iter()
+        .zip(codes)
+        .position(|(owner, held)| owner.is_some_and(|e| e.pos == release.pos) && *held == code)
 }

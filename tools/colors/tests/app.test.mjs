@@ -539,3 +539,61 @@ test('mass palette RAM updates require confirmation and decimal firmware version
  const {elements,calls,dialogs}=await createApp(t,newProject('rmk'),undefined,{extended:true});elements.get('platform').value='rmk';elements.get('platform').onchange();const identify=Colors.prototype.identify;Colors.prototype.identify=async function(){const p=await identify.call(this);this.statusSnapshot.versions.left=0x090b;return p;};await elements.get('connect').onclick();assert.match(elements.get('firmware-status').textContent,/LEFT 9.11/);
  const p=newProject('rmk');p.layers.forEach(layer=>layer.forEach(led=>led.rgb=[1,2,3]));elements.get('file').files=[{text:async()=>JSON.stringify(p)}];await elements.get('file').onchange();dialogs.answer=false;await elements.get('preview').onclick();assert.equal(calls.previewed.length,0);assert.match(dialogs.messages.at(-1),/576\/576/);
 });
+
+test('RC9.31 fresh link Save RGB disabled and clean reconnect adopts keyboard changes',async t=>{
+ const {elements,calls}=await createApp(t,newProject('rmk'),undefined,{extended:true,advanced:true});
+ const identify=Colors.prototype.identify;
+ Colors.prototype.identify=async function(){
+   const p=await identify.call(this);this.capability.link=2;
+   if(calls.identifying>1){this.systemSnapshot[0]=2;this.statusSnapshot.preferences.brightness=33;}
+   return p;
+ };
+ elements.get('platform').value='rmk';elements.get('platform').onchange();
+ await elements.get('connect').onclick();assert.equal(elements.get('save').disabled,true);
+ await elements.get('save').onclick();assert.equal(calls.closed,0);
+ await elements.get('disconnect').onclick();await elements.get('connect').onclick();
+ assert.equal(elements.get('sys-0').value,'2');
+ assert.equal(elements.get('pref-brightness').value,'33');
+});
+test('RC9.31 heat map contains 58 LED positions and two encoder switches',async()=>{
+ const {activityMap}=await import('../web/link.mjs');
+ const board=JSON.parse(await readFile(new URL('../web/board-map.json',import.meta.url),'utf8'));
+ const heat=Array(60).fill(0);heat[29]=3;heat[59]=1;
+ const map=activityMap(board,heat);
+ assert.equal(new Set(map.keys.map(k=>k.matrix.join())).size,60);
+ assert.deepEqual(map.keys.filter(k=>k.encoder).map(k=>k.percent),[75,25]);
+ assert.deepEqual([map.left,map.right],[3,1]);
+});
+test('RC9.31 named link drafts reject stale writes and clears across tabs',async()=>{
+ const {LinkDraft}=await import('../web/link.mjs');
+ const store=new MemoryStorage();store.removeItem=k=>store.data.delete(k);
+ const a=new LinkDraft('A',store),b=new LinkDraft('A',store),c=new LinkDraft('B',store);
+ a.read();b.read();c.read();
+ const values=[0,3,1,100,100,100,100,0,0,1,45];
+ a.write(values);
+ assert.throws(()=>b.write(null),/Another tab/);
+ assert.throws(()=>b.write([1,...values.slice(1)]),/Another tab/);
+ assert.equal(c.read(),null);assert.deepEqual(a.read(),values);
+ store.failSet=true;assert.throws(()=>c.write(values),/Quota/);
+});
+
+test('RC9.37 offline brightness merges into the active slot and undo keeps a real device profile',async t=>{
+ const {elements:e,calls}=await createApp(t,newProject('rmk'),undefined,{extended:true,advanced:true});
+ e.get('platform').value='rmk';e.get('platform').onchange();
+ e.get('pref-brightness').value='67';e.get('pref-brightness').onchange();
+ await e.get('connect').onclick();await e.get('preview-device').onclick();
+ assert.equal(calls.extensions.slots.slots[0][1],67);
+ e.get('undo').onclick();await e.get('preview-device').onclick();
+ assert.equal(calls.extensions.slots.slots[0][1],20);
+ await e.get('disconnect').onclick();await e.get('connect').onclick();
+ assert.equal(e.get('redo').disabled,true);
+});
+test('RC9.37 a palette download cannot confirm an earlier all-settings export',async t=>{
+ const {elements:e}=await createApp(t,newProject('rmk'),undefined,{extended:true,advanced:true,detectPlatform:'rmk'});
+ await e.get('detect').onclick();
+ e.get('sys-0').value='1';e.get('sys-0').onchange();
+ e.get('export-device').onclick();e.get('export').onclick();e.get('confirm-export').onclick();
+ assert.match(e.get('export-status').textContent,/no confirmed/);
+ e.get('export-device').onclick();e.get('confirm-export').onclick();
+ assert.match(e.get('export-status').textContent,/No changes/);
+});

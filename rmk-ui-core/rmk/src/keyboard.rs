@@ -1,5 +1,6 @@
 use core::fmt::Debug;
 
+use embassy_futures::select::{Either, select};
 use embassy_futures::yield_now;
 #[cfg(feature = "_ble")]
 use embassy_sync::signal::Signal;
@@ -23,17 +24,16 @@ use crate::event::{
     publish_event_async,
 };
 use crate::hid::{KeyboardReport, Report};
-use crate::keyboard::combo::Combo;
 use crate::keyboard::fork::ActiveFork;
 use crate::keyboard::held_buffer::{HeldBuffer, HeldKey, KeyState};
 use crate::keyboard::mouse::{MouseAction, MouseState};
-use crate::keyboard::oneshot::OneShotState;
-use crate::keyboard_macros::MacroOperation;
 use crate::keymap::KeyMap;
-use crate::{COMBO_MAX_NUM, FORK_MAX_NUM, MACRO_SPACE_SIZE, boot};
+use crate::{FORK_MAX_NUM, MACRO_SPACE_SIZE, boot};
 
 pub(crate) mod auto_mouse_layer;
 pub mod combo;
+mod chords;
+mod macro_route;
 pub(crate) mod fork;
 pub(crate) mod held_buffer;
 pub(crate) mod morse;
@@ -145,6 +145,7 @@ impl Runnable for Keyboard<'_> {
     /// The report is sent using `send_report`.
     async fn run(&mut self) -> ! {
         loop {
+            self.sync_macro_route().await;
             if !self.unprocessed_events.is_empty() {
                 let e = self.unprocessed_events.remove(0);
                 self.process_inner(e).await;
@@ -152,12 +153,15 @@ impl Runnable for Keyboard<'_> {
             }
 
             while self.macro_cursor.is_none() {
-                let Ok((id, _)) = crate::channel::MACRO_TRIGGER_CHANNEL.try_receive() else {
+                let Ok((id, generation)) = crate::channel::MACRO_TRIGGER_CHANNEL.try_receive() else {
                     break;
                 };
-                if let Some(start) = self.keymap.get_macro_sequence_start(id) {
+                if generation == self.macro_generation
+                    && let Some(start) = self.keymap.get_macro_sequence_start(id)
+                {
                     // Vial can rewrite the buffer during a Delay. Finish the same
                     // program, including releases, even when its slot is edited.
+                    self.macro_acquired = 0;
                     self.macro_program = self.keymap.get_macro_sequences();
                     self.macro_cursor = Some((start, 0, Instant::now()));
                 }
@@ -179,12 +183,17 @@ impl Runnable for Keyboard<'_> {
 
             if let Some(at) = deadline {
                 if at > Instant::now()
-                    && let Ok(event) =
-                        with_deadline(at, self.keyboard_event_subscriber.next_message_pure()).await
+                    && let Ok(result) = with_deadline(at, select(
+                        crate::state::ROUTE_CHANGED.wait(),
+                        self.keyboard_event_subscriber.next_message_pure(),
+                    )).await
                 {
-                    self.process_inner(event).await;
+                    if let Either::Second(event) = result {
+                        self.process_inner(event).await;
+                    }
                     continue;
                 }
+                self.sync_macro_route().await;
                 let now = Instant::now();
                 self.fire_oneshot_timeout().await;
                 if self.mouse.next_deadline().is_some_and(|d| d <= now) {
@@ -210,8 +219,12 @@ impl Runnable for Keyboard<'_> {
                     self.advance_macro().await;
                 }
             } else {
-                let event = self.keyboard_event_subscriber.next_message_pure().await;
-                self.process_inner(event).await;
+                if let Either::Second(event) = select(
+                    crate::state::ROUTE_CHANGED.wait(),
+                    self.keyboard_event_subscriber.next_message_pure(),
+                ).await {
+                    self.process_inner(event).await;
+                }
             }
         }
     }
@@ -246,13 +259,13 @@ pub struct Keyboard<'a> {
     last_key_code: HidKeyCode,
 
     /// Oneshot Layer state
-    osl_state: OneShotState<u8>,
+    osl_state: oneshot::OneShotLayers,
 
     /// Expiry deadline while the oneshot layer is armed (`Single`)
     osl_deadline: Option<Instant>,
 
     /// Oneshot Modifier state
-    osm_state: OneShotState<ModifierCombination>,
+    osm_state: oneshot::OneShotMods,
 
     /// Expiry deadline while the oneshot modifiers are armed (`Single`)
     osm_deadline: Option<Instant>,
@@ -263,9 +276,7 @@ pub struct Keyboard<'a> {
     /// The modifiers coming from (last) Action::KeyWithModifier
     with_modifiers: ModifierCombination,
 
-    /// Macro text typing state (affects the effective modifiers)
-    macro_texting: bool,
-    macro_caps: bool,
+    macro_generation: u32,
 
     /// The real state before fork activations is stored here
     fork_states: [Option<ActiveFork>; FORK_MAX_NUM], // chosen replacement key of the currently triggered forks and the related modifier suppression
@@ -290,16 +301,18 @@ pub struct Keyboard<'a> {
     mouse: MouseState,
     gui_guard: crate::panda_input::GuiGuard,
     dynamic_keys: crate::panda_input::DynamicKeys,
-    combo_release: bool,
     layers: ownership::Layers,
     tap_toggle: ownership::TapToggle,
     macro_owners: ownership::MacroOwners,
+    macro_wait_until: Option<Instant>,
+    macro_acquired: u16,
     macro_cursor: Option<(usize, usize, Instant)>,
     macro_program: [u8; MACRO_SPACE_SIZE],
     macro_step: bool,
     count_slot: Option<usize>,
     resync_active: bool,
     resync_sources: Vec<KeyboardEventPos, 64>,
+    cancelled_chord: Vec<KeyboardEventPos, 64>,
 
     /// Internal media report buf
     media_report: MediaKeyboardReport,
@@ -325,14 +338,13 @@ impl<'a> Keyboard<'a> {
             keymap,
             keyboard_event_subscriber: KeyboardEvent::subscriber(),
             last_press_time: Instant::now(),
-            osl_state: OneShotState::default(),
+            osl_state: Default::default(),
             osl_deadline: None,
-            osm_state: OneShotState::default(),
+            osm_state: Default::default(),
             osm_deadline: None,
             caps_word: CapsWordState::default(),
             with_modifiers: ModifierCombination::default(),
-            macro_texting: false,
-            macro_caps: false,
+            macro_generation: crate::state::route_generation(),
             fork_states: [None; FORK_MAX_NUM],
             fork_keep_mask: ModifierCombination::default(),
             unprocessed_events: Vec::new(),
@@ -347,16 +359,18 @@ impl<'a> Keyboard<'a> {
             mouse: MouseState::new(),
             gui_guard: crate::panda_input::GuiGuard::default(),
             dynamic_keys: crate::panda_input::DynamicKeys::default(),
-            combo_release: false,
             layers: ownership::Layers::default(),
             tap_toggle: ownership::TapToggle::default(),
             macro_owners: ownership::MacroOwners::default(),
             macro_cursor: None,
+            macro_wait_until: None,
+            macro_acquired: 0,
             macro_program: [0; MACRO_SPACE_SIZE],
             macro_step: false,
             count_slot: None,
             resync_active: false,
             resync_sources: Vec::new(),
+            cancelled_chord: Vec::new(),
             media_report: MediaKeyboardReport { usage_id: 0 },
             system_control_report: SystemControlReport { usage_id: 0 },
             last_key_code: HidKeyCode::No,
@@ -376,7 +390,11 @@ impl<'a> Keyboard<'a> {
             return;
         }
 
-        send_hid_report(report).await;
+        // An await in an action or a tap can span a disconnect. Never
+        // transmit stale owners or intermediate cleanup to the new host.
+        if self.macro_generation == crate::state::route_generation() {
+            send_hid_report(report).await;
+        }
     }
 
     /// Get a copy of the next timeout key in the buffer,
@@ -453,6 +471,7 @@ impl<'a> Keyboard<'a> {
 
     /// Process key changes at (row, col)
     pub async fn process_inner(&mut self, mut event: KeyboardEvent) {
+        self.sync_macro_route().await;
         #[cfg(feature = "split")]
         if !event.pressed {
             if let Some(i) = self.resync_sources.iter().position(|pos| *pos == event.pos) {
@@ -475,8 +494,8 @@ impl<'a> Keyboard<'a> {
             use crate::panda_ui as ui;
             use core::sync::atomic::Ordering::Relaxed;
             if !self.held_buffer.is_empty()
-                || self.osm_state.value().is_some()
-                || self.osl_state.value().is_some()
+                || self.osm_state.bits(true) != 0
+                || self.osl_state.active().is_some()
                 || !self.unprocessed_events.is_empty()
                 || !crate::split::panda_sync::allow_wake_tap(
                     0,
@@ -606,7 +625,7 @@ impl<'a> Keyboard<'a> {
             }
             self.keymap.with_combos_mut(|cs| {
                 for c in cs.iter_mut().flatten() {
-                    if !c.is_triggered() && c.config.contains(key_action) {
+                    if !c.is_triggered() && c.owns(event.pos) {
                         c.reset();
                     }
                 }
@@ -615,30 +634,50 @@ impl<'a> Keyboard<'a> {
                 || !self.keymap.with_combos(|cs| {
                     cs.iter()
                         .flatten()
-                        .any(|c| c.is_triggered() && c.config.contains(key_action))
+                        .any(|c| c.is_triggered() && c.owns(event.pos))
                 })
             {
                 return;
             }
         }
         // ComboOff prevents new chords, but existing owners must unwind.
-        if self.combo_on
+        if self.combo_on || event.resync || self.cancelled_chord.contains(&event.pos)
             || !event.pressed
                 && self.keymap.with_combos(|cs| {
                     cs.iter()
                         .flatten()
-                        .any(|c| c.is_triggered() && c.config.contains(key_action))
+                        .any(|c| c.is_triggered() && c.owns(event.pos))
                 })
         {
-            if let (Some(key_action), is_combo) =
+            if let Some(key_action) =
                 self.process_combo(key_action, event, event_time).await
             {
-                self.process_key_action(&key_action, event, is_combo, event_time)
+                self.process_key_action(&key_action, event, false, event_time)
                     .await
             }
         } else {
             self.process_key_action(key_action, event, false, event_time)
                 .await
+        }
+    }
+
+    fn hold_confirmed(key: &HeldKey) -> bool {
+        #[cfg(all(feature = "split", feature = "_ble"))]
+        if let KeyboardEventPos::Key(pos) = key.event.pos {
+            // Require at least one later frame. Recheck every 40 ms on radio
+            // jitter, without extending the configured tap/hold threshold.
+            let since = Instant::now().as_millis().saturating_sub(120)
+                .max(key.press_time.as_millis().saturating_add(1));
+            return crate::split::hybrid::right_confirmed(pos.row, pos.col, since);
+        }
+        true
+    }
+
+    fn buffered_action(&self, held: &HeldKey) -> KeyAction {
+        if matches!(held.event.pos, KeyboardEventPos::Key(pos) if pos.row == ownership::COMBO_ROW) {
+            held.action
+        } else {
+            self.keymap.get_action_with_layer_cache(held.event)
         }
     }
 
@@ -806,8 +845,15 @@ impl<'a> Keyboard<'a> {
                 }
                 HeldKeyDecision::PermissiveHold | HeldKeyDecision::HoldOnOtherKeyPress => {
                     if let Some(mut held_key) = self.held_buffer.remove_if(|k| k.event.pos == pos) {
-                        let action = self.keymap.get_action_with_layer_cache(held_key.event);
+                        let action = self.buffered_action(&held_key);
 
+                        if matches!(held_key.state, KeyState::Pressed(_))
+                            && matches!(action, KeyAction::Morse(_))
+                            && !Self::hold_confirmed(&held_key)
+                        {
+                            self.held_buffer.push_without_sort(held_key);
+                            continue;
+                        }
                         if action.is_morse() {
                             // Permissive hold of held key is triggered
                             debug!(
@@ -857,7 +903,7 @@ impl<'a> Keyboard<'a> {
                         // Always re-evaluate action based on current layer state.
                         // A prior layer change (e.g. permissive hold activating a layer)
                         // may have changed what action this key maps to.
-                        let key_action = self.keymap.get_action_with_layer_cache(held_key.event);
+                        let key_action = self.buffered_action(&held_key);
                         if key_action != held_key.action {
                             keyboard_state_updated = true;
                         }
@@ -943,7 +989,7 @@ impl<'a> Keyboard<'a> {
                     {
                         debug!("Cleaning buffered normal key");
                         let action = if keyboard_state_updated {
-                            self.keymap.get_action_with_layer_cache(held_key.event)
+                            self.buffered_action(&held_key)
                         } else {
                             held_key.action
                         };
@@ -1299,268 +1345,11 @@ impl<'a> Keyboard<'a> {
         }
     }
 
-    /// Trigger a combo that is delayed(if exists).
-    ///
-    /// A combo is delayed when it's **triggered** but it's a "subset" of another combo, like combo "asd" and combo "asdf".
-    /// When "asd" is pressed, combo "asd" is delayed due to there's "asdf" combo. The delayed combo will be triggered when:
-    /// - Timeout
-    /// - Any of the key in the delayed combo is released
-    /// - Current delayed combos are interrupted
-    ///
-    /// When multiple combos are delayed, this function will only trigger the longest one, for example,
-    /// combo "as", "sd" and "asd" are delayed, this function will only trigger "asd", and clear the combo state of "as"/"sd"
-    ///
-    /// If the full combo("asdf") is triggered, the delayed combo will be cleared without triggering it.
-    ///
-    /// Parameters:
-    /// - `key_action`: The action of the key that triggered this function
-    /// - `event`: The keyboard event. When pressing (interrupting), trigger any delayed combo.
-    ///   When releasing, only trigger combos that contain the key_action.
-    async fn trigger_delayed_combo(&mut self, key_action: &KeyAction, event: KeyboardEvent) {
-        // First, find the delayed combo and trigger it
-        let triggered_combo = self.keymap.with_combos_mut(|combos| {
-            combos
-                .iter_mut()
-                .filter_map(|c| c.as_mut())
-                .filter_map(|c| {
-                    if c.is_all_pressed() && !c.is_triggered() {
-                        // When a key is pressed (interrupting a combo wait), trigger any delayed combo.
-                        // When releasing a key, only trigger combos that contain the key_action.
-                        if event.pressed || c.config.contains(key_action) {
-                            // All keys are pressed but the combo is not triggered, trigger it
-                            return Some((c.size(), c));
-                        }
-                    }
-                    None
-                }) // Find all delayed combos
-                .max_by_key(|x| x.0) // Find only the longest one
-                .map(|(_, c)| (c.trigger(), c.config.actions.clone())) // Trigger it and get the actions
-        });
-
-        // Clean the held buffer, process the combo output action and clear other combos
-        if let Some((action, combo_actions)) = triggered_combo {
-            // Only remove keys that are part of the triggered combo from the held buffer
-            self.held_buffer.keys.retain(|item| {
-                if item.state != KeyState::WaitingCombo {
-                    return true;
-                }
-                // Check if this key is part of the triggered combo
-                !combo_actions.contains(&item.action)
-            });
-
-            let mut new_event = event;
-            new_event.pressed = true;
-            self.process_key_action(&action, new_event, true, Instant::now())
-                .await;
-            debug!("[Combo] {:?} triggered", action);
-            yield_now().await;
-            // Reset other combos shadowed by the one that just fired.
-            self.reset_shadowed_combos(&combo_actions);
-        }
-    }
-
-    // Reset combos shadowed by a just-triggered combo: any *other* combo that is
-    // fully pressed but not yet triggered and shares at least one key with the
-    // triggered combo.
-    fn reset_shadowed_combos(&mut self, triggered_actions: &[KeyAction]) {
-        self.keymap.with_combos_mut(|combos| {
-            combos.iter_mut().filter_map(|c| c.as_mut()).for_each(|c| {
-                if c.is_all_pressed()
-                    && !c.is_triggered()
-                    && c.config
-                        .actions
-                        .iter()
-                        .any(|a| triggered_actions.contains(a))
-                {
-                    info!("Resetting shadowed combo: {:?}", c,);
-                    c.reset();
-                }
-            });
-        });
-    }
-
-    /// Check combo before process keys.
-    ///
-    /// This function returns key action after processing combo, and a boolean indicates that if current returned key action is a combo output
-    async fn process_combo(
-        &mut self,
-        key_action: &KeyAction,
-        event: KeyboardEvent,
-        event_time: Instant,
-    ) -> (Option<KeyAction>, bool) {
-        let current_layer = self.keymap.get_activated_layer();
-
-        // First, when releasing a key, check whether there's untriggered combo, if so, triggerer it first
-        if !event.pressed {
-            self.trigger_delayed_combo(key_action, event).await;
-        }
-
-        // If this is a re-press of a key belonging to an already-triggered combo
-        // (the user released one chord key and pressed it again while the other
-        // is still down), reassert its bit in the combo state and swallow the
-        // press. Otherwise the press would reach `register_keycode` at the same
-        // pos where the combo output was registered and overwrite it in the
-        // HID report, stranding the re-pressed key after the combo completes.
-        if event.pressed {
-            let reasserted = self.keymap.with_combos_mut(|combos| {
-                let mut any = false;
-                for combo in combos.iter_mut().filter_map(|c| c.as_mut()) {
-                    if combo.reassert_if_triggered(key_action) {
-                        any = true;
-                    }
-                }
-                any
-            });
-            if reasserted {
-                debug!(
-                    "[Combo] re-press of triggered-combo key swallowed: {:?}",
-                    key_action
-                );
-                return (None, true);
-            }
-        }
-        // Combo idle cooldown: skip combo recording if within idle window
-        // Equivalent to ZMK's require-prior-idle-ms. Key still dispatches normally.
-        let skip_combo = event.pressed
-            && self
-                .keymap
-                .combo_prior_idle_time()
-                .is_some_and(|idle_time| self.last_press_time.elapsed() < idle_time);
-
-        let max_size_of_updated_combo = if skip_combo {
-            None
-        } else {
-            self.keymap.with_combos_mut(|combos| {
-                combos
-                    .iter_mut()
-                    .filter_map(|c| c.as_mut())
-                    .map(|c| {
-                        if c.update(key_action, event, current_layer) {
-                            info!("Updated combo: {:?}", c);
-                            c.size()
-                        } else {
-                            0
-                        }
-                    })
-                    .max()
-            })
-        };
-
-        if event.pressed
-            && let Some(max_size) = max_size_of_updated_combo
-            && max_size > 0
-        {
-            // If the max_size > 0, there's at least one combo is updated
-            self.held_buffer.push(HeldKey::new(
-                event,
-                *key_action,
-                KeyState::WaitingCombo,
-                event_time,
-                event_time + self.keymap.combo_timeout(),
-            ));
-
-            // Only one combo is updated, and triggered
-            let triggered = self.keymap.with_combos_mut(|combos| {
-                combos.iter_mut().filter_map(|c| c.as_mut()).find_map(|c| {
-                    if c.is_all_pressed() && !c.is_triggered() && c.size() == max_size {
-                        Some((c.trigger(), c.config.actions.clone()))
-                    } else {
-                        None
-                    }
-                })
-            });
-
-            if let Some((next_action, triggered_actions)) = triggered {
-                debug!("[Combo] {:?} triggered", next_action);
-                self.held_buffer.consume_chord(&triggered_actions);
-                self.reset_shadowed_combos(&triggered_actions);
-                self.flush_waiting_keys().await;
-                return (Some(next_action), true);
-            }
-            (None, false)
-        } else {
-            // No combo is updated, dispatch combos
-            if !event.pressed {
-                info!("Releasing keys in combo: {:?} {:?}", event, key_action);
-
-                // Overlapping triggered combos can each fully release on the same key
-                // (e.g. `M+,` and `,+.` both sharing Comma), so collect every combo
-                // output that unwinds — not just the first — otherwise the others
-                // stay stuck on the host.
-                let mut combo_outputs: Vec<KeyAction, COMBO_MAX_NUM> = Vec::new();
-                let mut releasing_triggered_combo = false;
-
-                self.keymap.with_combos_mut(|combos| {
-                    for combo in combos.iter_mut().filter_map(|c| c.as_mut()) {
-                        if combo.config.contains(key_action) {
-                            // Releasing a combo key in triggered combo
-                            releasing_triggered_combo |= combo.is_triggered();
-                            info!("[Combo] releasing: {:?}", combo);
-
-                            // Release the combo key, check whether the combo is fully released
-                            if combo.update_released(key_action) {
-                                debug!("[Combo] {:?} is released", combo.config.output);
-                                let _ = combo_outputs.push(combo.config.output);
-                            }
-                        }
-                    }
-                });
-
-                // Releasing a triggered combo:
-                // - Dispatch every combo output whose combo fully unwound, in iteration
-                //   order. Returning `None` tells the caller not to dispatch again.
-                // - Return `(None, true)` on a partial release too (combo output still
-                //   held), which consumes the release event without sending anything.
-                if releasing_triggered_combo {
-                    self.combo_release = true;
-                    for output in &combo_outputs {
-                        self.process_key_action(output, event, true, event_time)
-                            .await;
-                    }
-                    self.combo_release = false;
-                    return (None, true);
-                }
-            }
-
-            // When no key is updated(the combo is interruptted), or a key is released,
-            self.dispatch_combos(key_action, event).await;
-            (Some(*key_action), false)
-        }
-    }
-
-    // Dispatch combo keys buffered in the held buffer when the combo isn't being triggered.
-    async fn dispatch_combos(&mut self, key_action: &KeyAction, event: KeyboardEvent) {
-        self.trigger_delayed_combo(key_action, event).await;
-
-        self.flush_waiting_keys().await;
-    }
-
-    async fn flush_waiting_keys(&mut self) {
-        // Dispatch all keys with state `WaitingCombo` in the held buffer
-        let mut i = 0;
-        while i < self.held_buffer.keys.len() {
-            if self.held_buffer.keys[i].state == KeyState::WaitingCombo {
-                let key = self.held_buffer.keys.remove(i);
-                debug!("[Combo] Dispatching combo: {:?}", key);
-                self.process_key_action(&key.action, key.event, false, key.press_time)
-                    .await;
-            } else {
-                i += 1;
-            }
-        }
-
-        // Reset incomplete combo states
-        self.keymap.with_combos_mut(|combos| {
-            combos
-                .iter_mut()
-                .filter_map(|combo| combo.as_mut())
-                .filter(|combo| !combo.is_triggered())
-                .for_each(Combo::reset);
-        });
-    }
-
     async fn process_key_action_normal(&mut self, action: Action, event: KeyboardEvent) {
         let saved_resync = self.resync_active;
+        if self.macro_step && self.macro_generation != crate::state::route_generation() {
+            self.resync_active = true;
+        }
         #[cfg(feature = "split")]
         {
             self.resync_active |= event.resync;
@@ -1620,8 +1409,8 @@ impl<'a> Keyboard<'a> {
                 }
             }
             Action::LayerToggleOnly(layer_num) => {
-                // Activate a layer and deactivate all other layers(except default layer)
-                if event.pressed {
+                if event.pressed && (layer_num as usize) < self.keymap.num_layer() {
+                    self.layers.select_only(layer_num);
                     // Disable all layers except the default layer
                     let default_layer = self.keymap.get_default_layer();
                     let (_, _, num_layer) = self.keymap.get_keymap_config();
@@ -1666,7 +1455,7 @@ impl<'a> Keyboard<'a> {
                 // Macros are fired on press.
                 if event.pressed
                     && crate::channel::MACRO_TRIGGER_CHANNEL
-                        .try_send((macro_idx, event))
+                        .try_send((macro_idx, self.macro_generation))
                         .is_err()
                 {
                     warn!("Macro trigger queue full, dropped macro {}", macro_idx);
@@ -1767,42 +1556,15 @@ impl<'a> Keyboard<'a> {
     /// - registered modifiers
     /// - one-shot modifiers
     pub fn resolve_explicit_modifiers(&self, pressed: bool) -> ModifierCombination {
-        // if a one-shot modifier is active, decorate the hid report of keypress with those modifiers
-        let mut result = self.held_modifiers;
-
-        // OneShotState::Held keeps the temporary modifiers active until the key is released
-        if pressed {
-            if let Some(osm) = self.osm_state.value() {
-                result |= *osm;
-            }
-        } else if let OneShotState::Held(osm) = self.osm_state {
-            // One shot modifiers usually "released" together with the key release,
-            // except when oneshot is in "held mode" (to allow Alt+Tab like use cases)
-            // In this later case Held -> None state change will report
-            // the "modifier released" change in a separate hid report
-            result |= osm;
-        };
-
-        result
+        self.held_modifiers | ModifierCombination::from_bits(self.osm_state.bits(pressed && !self.resync_active))
     }
 
     /// Calculates the combined effect of all modifiers:
-    /// - text macro related modifier suppressions + capitalization
     /// - registered (held) modifiers keys
     /// - one-shot modifiers
     /// - effect of Action::KeyWithModifiers (while they are pressed)
     /// - possible fork related modifier suppressions
     pub fn resolve_modifiers(&mut self, pressed: bool) -> ModifierCombination {
-        // Text typing macro should not be affected by any modifiers,
-        // only its own capitalization
-        if self.macro_texting {
-            if self.macro_caps {
-                return ModifierCombination::new().with_left_shift(true);
-            } else {
-                return ModifierCombination::new();
-            }
-        }
-
         // "explicit" modifiers: one-shot modifier, registered held modifiers:
         let mut result = self.resolve_explicit_modifiers(pressed);
 
@@ -2012,9 +1774,13 @@ impl<'a> Keyboard<'a> {
 
     /// Process layer switch action.
     fn process_action_layer_switch(&mut self, layer_num: u8, event: KeyboardEvent) {
+        self.hold_layer(layer_num, event.pressed);
+    }
+
+    fn hold_layer(&mut self, layer_num: u8, down: bool) {
         match self.layers.hold(
             layer_num,
-            event.pressed,
+            down,
             self.keymap.is_layer_active(layer_num),
         ) {
             Some(true) => self.keymap.activate_layer(layer_num),
@@ -2034,7 +1800,7 @@ impl<'a> Keyboard<'a> {
         {
             use core::sync::atomic::Ordering::Relaxed;
             let up = u8::from(key == ConsumerKey::VolumeIncrement);
-            let _ = crate::panda_system::VOLUME_EVENT.fetch_update(Relaxed, Relaxed, |old| {
+            let _ = crate::panda_system::VOLUME_EVENT.try_update(Relaxed, Relaxed, |old| {
                 Some((old.wrapping_add(2) & !1) | up)
             });
         }
@@ -2177,70 +1943,6 @@ impl<'a> Keyboard<'a> {
         }
     }
 
-    /// Advance one macro operation per deadline. Long Delay operations and
-    /// text pacing share the input scheduler with mouse, combo and TD timers.
-    async fn advance_macro(&mut self) {
-        let Some((start, offset, _)) = self.macro_cursor.take() else {
-            return;
-        };
-        let (op, next) =
-            MacroOperation::get_next_macro_operation(&self.macro_program, start, offset);
-        let mut delay = 1u64;
-        self.macro_step = true;
-        match op {
-            MacroOperation::End => {
-                self.macro_step = false;
-                return;
-            }
-            MacroOperation::Delay(ms) => delay = ms.into(),
-            MacroOperation::Press(k) => self.macro_key(Action::Key(KeyCode::Hid(k)), true).await,
-            MacroOperation::Release(k) => self.macro_key(Action::Key(KeyCode::Hid(k)), false).await,
-            MacroOperation::Tap(k) => self.macro_tap(Action::Key(KeyCode::Hid(k))).await,
-            #[cfg(feature = "vial")]
-            MacroOperation::TapAction(a) => self.macro_tap(a).await,
-            #[cfg(feature = "vial")]
-            MacroOperation::PressAction(a) => self.macro_key(a, true).await,
-            #[cfg(feature = "vial")]
-            MacroOperation::ReleaseAction(a) => self.macro_key(a, false).await,
-            MacroOperation::Text(k, caps) => {
-                let mut event = KeyboardEvent::key(254, 16, true);
-                self.macro_texting = true;
-                self.macro_caps = caps;
-                self.register_keycode(k, event);
-                self.send_keyboard_report_with_resolved_modifiers(true)
-                    .await;
-                event.pressed = false;
-                self.unregister_keycode(k, event);
-                self.macro_caps = false;
-                self.macro_texting = false;
-                self.send_keyboard_report_with_resolved_modifiers(false)
-                    .await;
-                delay = 12;
-            }
-        }
-        self.macro_step = false;
-        if next > offset && next <= MACRO_SPACE_SIZE {
-            self.macro_cursor = Some((start, next, Instant::now() + Duration::from_millis(delay)));
-        }
-    }
-
-    async fn macro_key(&mut self, action: Action, down: bool) {
-        if matches!(action, Action::TriggerMacro(_) | Action::No) {
-            return;
-        }
-        if let Some(slot) = self.macro_owners.update(action, down) {
-            self.process_key_action_normal(action, KeyboardEvent::key(254, slot, down))
-                .await;
-        }
-    }
-
-    async fn macro_tap(&mut self, action: Action) {
-        if !matches!(action, Action::TriggerMacro(_) | Action::No) {
-            self.process_key_action_tap(action, KeyboardEvent::key(254, 17, true))
-                .await;
-        }
-    }
-
     /// Build the keyboard report for the current held keycodes with modifiers
     /// resolved.
     ///
@@ -2253,11 +1955,7 @@ impl<'a> Keyboard<'a> {
         let raw_keys = self.held_keycodes.map(|key| key as u8);
         #[cfg(all(feature = "panda_usb", feature = "_nrf_ble", feature = "storage"))]
         let (raw_keys, modifiers) = {
-            let match_mods = if self.macro_texting {
-                modifiers
-            } else {
-                self.resolve_explicit_modifiers(pressed).into_bits()
-            };
+            let match_mods = self.resolve_explicit_modifiers(pressed).into_bits();
             let layer = self.keymap.active_layer();
             let now = Instant::now().as_millis();
             crate::panda_persist::with_overrides(|rules| {
@@ -2383,28 +2081,8 @@ impl<'a> Keyboard<'a> {
 
     /// Unregister a key from hid report.
     fn unregister_keycode(&mut self, key: HidKeyCode, event: KeyboardEvent) {
-        // Prefer a slot whose recorded pos AND keycode both match. Combo outputs are
-        // registered under the triggering key's pos, so a pos-only match can hit a
-        // slot that holds a different keycode — and clear the wrong combo output,
-        // leaving the intended one stuck on the host.
-        let slot = self.registered_keys.iter().enumerate().find_map(|(i, k)| {
-            if let Some(e) = k
-                && event.pos == e.pos
-                && self.held_keycodes[i] == key
-            {
-                return Some(i);
-            }
-            None
-        });
-
-        // Fall back to any slot holding the same keycode.
-        let slot = slot.or_else(|| {
-            if self.combo_release {
-                self.held_keycodes.iter().position(|&k| k == key)
-            } else {
-                None
-            }
-        });
+        // An identical HID usage can belong to a physical key and several chords.
+        let slot = ownership::release_slot(&self.registered_keys, &self.held_keycodes, event, key);
 
         if let Some(index) = slot {
             self.held_keycodes[index] = HidKeyCode::No;

@@ -56,6 +56,8 @@ impl<'a, const PIN_NUM: usize, const EVENT_NUM: usize> NrfAdc<'a, PIN_NUM, EVENT
 impl<'a, const PIN_NUM: usize, const EVENT_NUM: usize> NrfAdc<'a, PIN_NUM, EVENT_NUM> {
     async fn read_nrf_adc_event(&mut self) -> NrfAdcEvent {
         loop {
+            let vddh = matches!(self.event_type.as_slice(), [AnalogEventType::Battery]);
+            let mut supply = vddh && crate::panda_link::supply_usb();
             if self.active_instant == Instant::MIN {
                 self.saadc.sample(&mut self.buf[1]).await;
                 self.active_instant = Instant::now();
@@ -64,7 +66,22 @@ impl<'a, const PIN_NUM: usize, const EVENT_NUM: usize> NrfAdc<'a, PIN_NUM, EVENT
             {
                 embassy_time::Timer::after(light_sleep).await;
             } else {
-                embassy_time::Timer::after(self.polling_interval).await;
+                if vddh {
+                    // Both halves observe VBUS in the OLED and RGB tasks even
+                    // while the screen is off. Sample once the rail settles.
+                    if embassy_time::with_timeout(
+                        self.polling_interval,
+                        crate::panda_link::ADC_WAKE.wait(),
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        embassy_time::Timer::after_millis(100).await;
+                    }
+                    supply = crate::panda_link::supply_usb();
+                } else {
+                    embassy_time::Timer::after(self.polling_interval).await;
+                }
             }
 
             if self.active_instant.elapsed().as_millis() > 1200 {
@@ -94,7 +111,11 @@ impl<'a, const PIN_NUM: usize, const EVENT_NUM: usize> NrfAdc<'a, PIN_NUM, EVENT
                 self.event_state = 0;
             }
 
-            let buf = if self.buf_state { &self.buf[0] } else { &self.buf[1] };
+            let buf = if self.buf_state {
+                &self.buf[0]
+            } else {
+                &self.buf[1]
+            };
 
             match self.event_type[self.event_state as usize] {
                 AnalogEventType::Joystick(sz) => {
@@ -116,12 +137,15 @@ impl<'a, const PIN_NUM: usize, const EVENT_NUM: usize> NrfAdc<'a, PIN_NUM, EVENT
                         },
                     ];
                     if sz > 3 || sz == 0 {
-                        error!("Joystick with more than 3 dimensions or empty is not supported. Skip this event");
+                        error!(
+                            "Joystick with more than 3 dimensions or empty is not supported. Skip this event"
+                        );
                         self.event_state += 1;
                         continue;
                     } else {
                         for i in 0..core::cmp::min(sz, 2) {
-                            e[i as usize].value = (buf[self.channel_state as usize] + i16::MIN / 2).saturating_mul(2);
+                            e[i as usize].value =
+                                (buf[self.channel_state as usize] + i16::MIN / 2).saturating_mul(2);
                             self.channel_state += 1;
                         }
                     }
@@ -130,7 +154,16 @@ impl<'a, const PIN_NUM: usize, const EVENT_NUM: usize> NrfAdc<'a, PIN_NUM, EVENT
                     return NrfAdcEvent::Pointing(PointingEvent { device_id, axes: e });
                 }
                 AnalogEventType::Battery => {
-                    let battery_adc_value = buf[self.channel_state as usize] as u16;
+                    let battery_adc_value = buf[self.channel_state as usize].max(0) as u16;
+                    if vddh {
+                        if supply != crate::panda_link::supply_usb() {
+                            self.channel_state += 1;
+                            self.event_state += 1;
+                            continue;
+                        }
+                        // Stamp at conversion, never when a queued event is consumed.
+                        crate::panda_link::sample_vddh(battery_adc_value, supply);
+                    }
                     self.channel_state += 1;
                     self.event_state += 1;
                     return NrfAdcEvent::Battery(BatteryAdcEvent(battery_adc_value));

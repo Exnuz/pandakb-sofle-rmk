@@ -32,6 +32,9 @@ pub static ERRORS: AtomicU32 = AtomicU32::new(0);
 static REMOTE: Mutex<crate::RawMutex, Cell<Option<(Snapshot, u32)>>> = Mutex::new(Cell::new(None));
 static PRIMARY: AtomicBool = AtomicBool::new(false);
 static LOADED: AtomicBool = AtomicBool::new(false);
+static OPTIONS_APPLIED: AtomicBool = AtomicBool::new(false);
+static LIVE_PAGE: AtomicU8 = AtomicU8::new(0);
+static PAGE_COMMAND: Mutex<crate::RawMutex, Cell<Option<u32>>> = Mutex::new(Cell::new(None));
 static APPLIED: AtomicBool = AtomicBool::new(false);
 static RESET_PENDING: AtomicBool = AtomicBool::new(false);
 static RESET_EPOCH: AtomicU32 = AtomicU32::new(0);
@@ -42,19 +45,66 @@ pub(crate) static CHECKPOINT: Signal<crate::RawMutex, ()> = Signal::new();
 fn now() -> u32 {
     embassy_time::Instant::now().as_millis() as u32
 }
+pub(crate) fn options_ready() -> bool {
+    OPTIONS_APPLIED.load(Relaxed)
+}
 pub fn set_gesture_rate(value: u8) {
+    if !options_ready() {
+        return;
+    }
     let value = value.min(3);
     crate::panda_system::GESTURE_RATE.store(value, Relaxed);
-    STATE.lock(|s| s.borrow_mut().progress.gesture_rate = value);
-    changed(now());
+    // The menu owns the pending value until an explicit settings save.
 }
-pub fn set_primary(primary: bool) {
-    PRIMARY.store(primary, Relaxed);
-    if primary && LOADED.load(Relaxed) && !APPLIED.swap(true, Relaxed) {
-        let progress = STORED.lock(|value| value.get());
+fn with_extra(mut progress: Progress, extra: [u8; 28]) -> Progress {
+    progress.gesture_rate = extra[0].min(3);
+    progress.options.copy_from_slice(&extra[1..17]);
+    progress.link.copy_from_slice(&extra[17..]);
+    progress
+}
+
+fn allowed(page: u8, mask: u8) -> u8 {
+    if page < 8 && mask & (1 << page) != 0 {
+        page
+    } else {
+        0
+    }
+}
+
+fn install_options(progress: Progress) {
+    if !options_ready() {
         crate::panda_link::restore(progress.link);
         crate::panda_prefs::restore_extra(progress.options);
         crate::panda_system::GESTURE_RATE.store(progress.gesture_rate, Relaxed);
+        // Reject stale BF and Save All captured while legacy PKS1 was unreadable.
+        // Restoration itself is not a user edit and must not set DIRTY.
+        crate::panda_system::SYS_REV.fetch_add(1, Relaxed);
+        OPTIONS_APPLIED.store(true, Relaxed);
+    }
+}
+
+pub fn set_primary(primary: bool) {
+    PRIMARY.store(primary, Relaxed);
+    if !primary {
+        return;
+    }
+    // A verified settings page is independent of the progress scan. A retry
+    // must not roll back edits made after the initial settings restore.
+    #[cfg(feature = "storage")]
+    if let Some(extra) = crate::panda_persist::saved_extra() {
+        install_options(with_extra(EMPTY, extra));
+    }
+    if LOADED.load(Relaxed) && !APPLIED.swap(true, Relaxed) {
+        let mut progress = STORED.lock(|value| value.get());
+        install_options(progress);
+        progress.page = allowed(
+            progress.page,
+            crate::panda_prefs::page_mask(progress.options),
+        );
+        LIVE_PAGE.store(
+            allowed(progress.page, crate::panda_prefs::extra()[7]),
+            Relaxed,
+        );
         STATE.lock(|state| state.borrow_mut().restore(progress));
     }
 }
@@ -89,7 +139,14 @@ pub fn tick(time: u32) {
     if !PRIMARY.load(Relaxed) {
         return;
     }
-    STATE.lock(|state| state.borrow_mut().advance(time));
+    STATE.lock(|state| {
+        let mut s = state.borrow_mut();
+        s.advance(time);
+        #[cfg(target_arch = "arm")]
+        if s.take_notification() {
+            crate::panda_lighting::OLED_WAKE.signal(());
+        }
+    });
     let age = time.wrapping_sub(LAST_CHANGE.load(Relaxed));
     let idle = (55_000..=i32::MAX as u32).contains(&age) && IDLE_FLUSH.swap(false, Relaxed);
     due(time, idle);
@@ -130,13 +187,45 @@ pub fn sync_day(day: u32, seconds: u32) -> bool {
     changed(t);
     true
 }
-pub fn activity_page(page: u8, out: &mut [u8; 32]) -> bool {
-    STATE.lock(|s| {
+// Page zero freezes one session. A second reader or a reset invalidates
+// the previous generation, so clients can reject a mixed response.
+struct Activity {
+    generation: u16,
+    dated: bool,
+    days: [crate::panda_stats_model::Day; 4],
+    heat: [u32; 60],
+}
+static ACTIVITY: Mutex<crate::RawMutex, RefCell<Activity>> = Mutex::new(RefCell::new(Activity {
+    generation: 0,
+    dated: false,
+    days: EMPTY.days,
+    heat: [0; 60],
+}));
+pub fn freeze_activity() -> u32 {
+    let (dated, days, heat) = STATE.lock(|s| {
         let s = s.borrow();
-        out[3] = s.dated() as u8;
+        (s.dated(), s.progress.days, s.heat)
+    });
+    ACTIVITY.lock(|s| {
+        let mut s = s.borrow_mut();
+        s.generation = s.generation.wrapping_add(1).max(1);
+        s.dated = dated;
+        s.days = days;
+        s.heat = heat;
+        s.generation as u32
+    })
+}
+pub fn activity_page(page: u8, out: &mut [u8; 32]) -> bool {
+    if ACTIVITY.lock(|s| s.borrow().generation == 0) {
+        freeze_activity();
+    }
+    ACTIVITY.lock(|s| {
+        let s = s.borrow();
+        out[3] = s.dated as u8;
+        out[30..].copy_from_slice(&s.generation.to_le_bytes());
         match page {
             1..=2 => {
-                for (i, d) in s.progress.days[usize::from(page - 1) * 2..]
+                for (i, d) in s.days[usize::from(page - 1) * 2..]
                     .iter()
                     .take(2)
                     .enumerate()
@@ -158,29 +247,92 @@ pub fn activity_page(page: u8, out: &mut [u8; 32]) -> bool {
         true
     })
 }
-pub fn set_link(data: [u8; 11]) {
-    STATE.lock(|s| s.borrow_mut().progress.link = data);
-    changed(now());
-}
-pub fn set_options(options: [u8; 16]) {
-    STATE.lock(|s| s.borrow_mut().progress.options = options);
-    changed(now());
-}
 pub fn current_page() -> u8 {
-    STATE.lock(|s| s.borrow().progress.page)
+    LIVE_PAGE.load(Relaxed)
 }
-pub fn set_page(page: u8) {
+#[cfg(feature = "storage")]
+pub(crate) fn settings_committed() {
+    if let Some(extra) = crate::panda_persist::saved_extra() {
+        STATE.lock(|state| {
+            let mut s = state.borrow_mut();
+            s.progress = with_extra(s.progress, extra);
+            let mask = crate::panda_prefs::page_mask(s.progress.options);
+            if mask == crate::panda_prefs::extra()[7] {
+                s.progress.page = current_page();
+            }
+            s.progress.page = allowed(s.progress.page, mask);
+        });
+    }
+}
+pub fn preview_page() {
+    // A B4 preview may hide a page temporarily. Reverting the mask must
+    // reveal the original choice without waiting for a reboot.
+    let live_mask = crate::panda_prefs::extra()[7];
     STATE.lock(|state| {
         let mut s = state.borrow_mut();
-        s.progress.page = page.min(7);
+        let page = if live_mask == crate::panda_prefs::page_mask(s.progress.options) {
+            s.progress.page
+        } else {
+            current_page()
+        };
+        LIVE_PAGE.store(allowed(page, live_mask), Relaxed);
+        s.revision = s.revision.wrapping_add(1);
+    });
+}
+pub fn auto_page(page: u8) {
+    let mask = crate::panda_prefs::extra()[7];
+    let page = allowed(page, mask);
+    LIVE_PAGE.store(page, Relaxed);
+    STATE.lock(|state| {
+        let mut s = state.borrow_mut();
+        if mask == crate::panda_prefs::page_mask(s.progress.options) {
+            s.progress.page = page;
+        }
         s.revision = s.revision.wrapping_add(1);
     });
     changed(now());
 }
+pub fn set_page(page: u8) {
+    if !APPLIED.load(Relaxed) {
+        return;
+    }
+    auto_page(page);
+    PAGE_COMMAND.lock(|v| v.set(Some(now())));
+}
+pub fn page_requested(time: u32) -> bool {
+    PAGE_COMMAND.lock(|v| {
+        let fresh = v.get().is_some_and(|at| time.wrapping_sub(at) < 1600);
+        if !fresh {
+            v.set(None);
+        }
+        fresh
+    })
+}
+pub(crate) fn wake_page(local: u32) {
+    PAGE_COMMAND.lock(|v| v.set(Some(local)));
+}
+/// Use RIGHT local time for the panel only. Never wake RGB or propagate
+/// ordinary LEFT input while timers are configured independently.
+pub fn panel_activity(time: u32, last: u32) -> u32 {
+    if PRIMARY.load(Relaxed) {
+        return last;
+    }
+    PAGE_COMMAND.lock(|v| {
+        if let Some(at) = v.get() {
+            let age = time.wrapping_sub(at);
+            if age < 900_000 {
+                if age < time.wrapping_sub(last) {
+                    return at;
+                }
+            } else {
+                v.set(None);
+            }
+        }
+        last
+    })
+}
 pub fn change_page(next: bool) {
-    let old = STATE.lock(|s| s.borrow().progress.page);
-    set_page(crate::panda_prefs::next_page(old, next));
-    changed(now());
+    set_page(crate::panda_prefs::next_page(current_page(), next));
 }
 pub fn unlocked() -> u8 {
     crate::panda_stats_model::unlocked(snapshot(now()).total)
@@ -191,7 +343,10 @@ pub fn revision() -> u32 {
 pub fn snapshot(time: u32) -> Snapshot {
     let local = STATE.lock(|state| state.borrow_mut().snapshot(time));
     if PRIMARY.load(Relaxed) {
-        return local;
+        return Snapshot {
+            page: current_page(),
+            ..local
+        };
     }
     let mut remote = REMOTE.lock(|remote| remote.get()).map_or_else(
         || Snapshot {
@@ -209,10 +364,19 @@ pub fn snapshot(time: u32) -> Snapshot {
 }
 pub fn receive(snapshot: Snapshot, time: u32) {
     if !PRIMARY.load(Relaxed) {
-        REMOTE.lock(|remote| remote.set(Some((snapshot, time))));
+        let previous = REMOTE.lock(|remote| remote.replace(Some((snapshot, time))));
+        if previous.is_none_or(|(old, _)| {
+            old.page != snapshot.page
+                || old.award != snapshot.award
+                || old.award_value != snapshot.award_value
+        }) {
+            #[cfg(target_arch = "arm")]
+            crate::panda_lighting::OLED_WAKE.signal(());
+        }
     }
 }
 pub fn right_disconnected() {
+    PAGE_COMMAND.lock(|v| v.set(None));
     STATE.lock(|state| state.borrow_mut().release_right());
     if !PRIMARY.load(Relaxed) {
         REMOTE.lock(|remote| {
@@ -234,10 +398,17 @@ pub fn reset() {
     if !PRIMARY.load(Relaxed) {
         return;
     }
+    if !LOADED.load(Relaxed) {
+        SAVE_STATE.store(3, Relaxed);
+        CHECKPOINT.signal(());
+        return;
+    }
     let time = now();
     STATE.lock(|state| state.borrow_mut().reset(time));
+    LIVE_PAGE.store(0, Relaxed);
     APPLIED.store(true, Relaxed);
     LOADED.store(true, Relaxed);
+    freeze_activity();
     RESET_EPOCH.fetch_add(1, Relaxed);
     RESET_PENDING.store(true, Relaxed);
     SAVE_STATE.store(1, Relaxed);
@@ -247,6 +418,9 @@ pub fn reset() {
 }
 #[cfg(feature = "storage")]
 pub async fn restore<F: embedded_storage_async::nor_flash::ReadNorFlash>(flash: &mut F) -> bool {
+    if PRIMARY.load(Relaxed) {
+        set_primary(true);
+    }
     CURSOR.lock(|cursor| cursor.set(None));
     let Ok(latest) = crate::panda_stats_record::scan(flash).await else {
         ERRORS.fetch_add(1, Relaxed);
@@ -254,14 +428,14 @@ pub async fn restore<F: embedded_storage_async::nor_flash::ReadNorFlash>(flash: 
         return false;
     };
     CURSOR.lock(|cursor| cursor.set(latest));
-    let progress = latest.map_or(EMPTY, |record| record.progress);
+    let mut progress = latest.map_or(EMPTY, |record| record.progress);
+    if let Some(extra) = crate::panda_persist::saved_extra() {
+        progress = with_extra(progress, extra);
+    }
     STORED.lock(|stored| stored.set(progress));
     LOADED.store(true, Relaxed);
-    if PRIMARY.load(Relaxed) && !APPLIED.swap(true, Relaxed) {
-        crate::panda_link::restore(progress.link);
-        crate::panda_prefs::restore_extra(progress.options);
-        crate::panda_system::GESTURE_RATE.store(progress.gesture_rate, Relaxed);
-        STATE.lock(|state| state.borrow_mut().restore(progress));
+    if PRIMARY.load(Relaxed) {
+        set_primary(true);
     }
     true
 }
@@ -269,6 +443,22 @@ pub async fn restore<F: embedded_storage_async::nor_flash::ReadNorFlash>(flash: 
 pub async fn checkpoint<F: embedded_storage_async::nor_flash::NorFlash>(
     flash: &mut F,
     time: u32,
+) -> bool {
+    write_progress(flash, time, crate::panda_persist::saved_extra()).await
+}
+#[cfg(feature = "storage")]
+pub(crate) async fn checkpoint_extra<F: embedded_storage_async::nor_flash::NorFlash>(
+    flash: &mut F,
+    time: u32,
+    extra: [u8; 28],
+) -> bool {
+    PRIMARY.load(Relaxed) && write_progress(flash, time, Some(extra)).await
+}
+#[cfg(feature = "storage")]
+async fn write_progress<F: embedded_storage_async::nor_flash::NorFlash>(
+    flash: &mut F,
+    time: u32,
+    extra: Option<[u8; 28]>,
 ) -> bool {
     if !PRIMARY.load(Relaxed) {
         return true;
@@ -280,6 +470,18 @@ pub async fn checkpoint<F: embedded_storage_async::nor_flash::NorFlash>(
     let progress = STATE.lock(|state| {
         let mut state = state.borrow_mut();
         state.advance(time);
+        if let Some(extra) = extra {
+            state.progress = with_extra(state.progress, extra);
+        }
+        let mask = crate::panda_prefs::page_mask(state.progress.options);
+        state.progress.page = allowed(
+            if mask == crate::panda_prefs::extra()[7] {
+                current_page()
+            } else {
+                state.progress.page
+            },
+            mask,
+        );
         state.progress
     });
     LAST_ATTEMPT.store(time, Relaxed);

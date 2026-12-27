@@ -1,4 +1,4 @@
-//! Standalone tests/preview of the actual RC9.26 renderer, without USB/BLE devices.
+//! Standalone tests/preview of the actual RC9.37 renderer, without USB/BLE devices.
 #![allow(dead_code, unexpected_cfgs)]
 extern crate self as embassy_time;
 pub struct Instant;
@@ -758,7 +758,7 @@ fn export_actual_framebuffer_preview() {
         examples.push((label, s, 0, 0, page, 100));
     }
     let mut html = String::from(
-        "<!doctype html><meta charset='utf-8'><title>RC9.26 actual framebuffer preview</title><style>body{background:#121720;color:#e8f1fa;font:14px system-ui;margin:28px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}.card{background:#1d2633;border-radius:12px;padding:12px}.pair{display:flex;gap:22px;justify-content:center}svg{width:96px;height:384px;border:6px solid #060a10;image-rendering:pixelated}h2{font-size:14px}</style><h1>RC9.26 · actual Rust framebuffer</h1><p>Top left shows the key path between halves (TRRS, BLE, or --). Bottom shows the host. HOST? means RIGHT awaits fresh status. Q is wire quality. MS is round-trip time in milliseconds. TR and BT count presses delivered by each path, ER counts errors. Default graph shows 15 × 4-second bars. Logical 32×128 view; hardware rotation is tested separately. No hardware connected.</p><div class='grid'>",
+        "<!doctype html><meta charset='utf-8'><title>RC9.37 actual framebuffer preview</title><style>body{background:#121720;color:#e8f1fa;font:14px system-ui;margin:28px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}.card{background:#1d2633;border-radius:12px;padding:12px}.pair{display:flex;gap:22px;justify-content:center}svg{width:96px;height:384px;border:6px solid #060a10;image-rendering:pixelated}h2{font-size:14px}</style><h1>RC9.37 · actual Rust framebuffer</h1><p>Top left shows the key path between halves (TRRS, BLE, or --). Bottom shows the host. HOST? means RIGHT awaits fresh status. Q is wire quality. MS is round-trip time in milliseconds. TR and BT count presses delivered by each path, ER counts errors. Default graph shows 15 × 4-second bars. Logical 32×128 view; hardware rotation is tested separately. No hardware connected.</p><div class='grid'>",
     );
     for (label, screen, event, page) in [
         ("Panda · cable connected", 0, 7, 0),
@@ -1342,6 +1342,34 @@ fn compact_is_independent_of_wpm_and_tracks_actual_light_and_usb() {
     assert_ne!(
         on_usb.pixels,
         Frame::draw_with_system(true, &m, &s, 0).pixels
+    );
+}
+
+#[test]
+fn compact_differentiates_disconnected_wired_and_missing_measurement() {
+    let hist = [0; 30];
+    let m = model(&hist);
+    let mut s = settings();
+    s.diagnostics = sample_diagnostics(1);
+    s.diagnostics.usb[1] = false;
+    s.right_battery = None;
+    s.split_connected = false;
+    s.wired_active = false;
+    let frame = |s: &SystemModel| Frame::draw_with_system(true, &m, s, 0);
+    let off = frame(&s);
+    let mut expected = Frame::new();
+    expected.text("OFF", 21, 34, 1, true);
+    assert_eq!(
+        region(&off, 17, 34, 15, 5),
+        region(&expected, 17, 34, 15, 5)
+    );
+    s.wired_active = true;
+    let unknown = frame(&s);
+    assert_ne!(region(&off, 17, 34, 15, 5), region(&unknown, 17, 34, 15, 5));
+    s.right_battery = Some(89);
+    assert_ne!(
+        region(&unknown, 17, 34, 15, 5),
+        region(&frame(&s), 17, 34, 15, 5)
     );
 }
 

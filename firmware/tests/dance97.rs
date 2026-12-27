@@ -1,4 +1,4 @@
-//! Runs production morse.rs + held_buffer.rs + Vial conversion.
+//! Runs production morse, chord arbitration, macro cancellation, report queue and Vial conversion.
 //! Clock, keymap storage and final action/HID sinks are host adapters; outer keyboard arbitration is not simulated.
 #![allow(dead_code, non_snake_case, unexpected_cfgs, unused_variables)]
 extern crate self as embassy_time;
@@ -23,6 +23,9 @@ impl Instant {
     pub fn now() -> Self {
         Self(CLOCK.with(|c| c.get()))
     }
+    pub fn elapsed(self) -> Duration {
+        Self::now().saturating_duration_since(self)
+    }
     pub fn saturating_duration_since(self, old: Self) -> Duration {
         Duration(self.0.saturating_sub(old.0))
     }
@@ -44,10 +47,12 @@ fn clock(ms: u64) {
 fn run<F: core::future::Future>(f: F) -> F::Output {
     let mut f = core::pin::pin!(f);
     let mut cx = core::task::Context::from_waker(std::task::Waker::noop());
-    match f.as_mut().poll(&mut cx) {
-        core::task::Poll::Ready(v) => v,
-        _ => panic!("unexpected host wait"),
+    for _ in 0..8 {
+        if let core::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+            return v;
+        }
     }
+    panic!("unexpected host wait")
 }
 pub mod event {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,12 +61,14 @@ pub mod event {
     pub struct KeyboardEvent {
         pub pos: KeyboardEventPos,
         pub pressed: bool,
+        pub resync: bool,
     }
     impl KeyboardEvent {
         pub fn key(row: u8, col: u8, pressed: bool) -> Self {
             Self {
                 pos: KeyboardEventPos(row, col),
                 pressed,
+                resync: false,
             }
         }
     }
@@ -86,13 +93,67 @@ mod convert;
 pub mod held_buffer;
 #[path = "../../rmk-ui-core/rmk/src/keyboard/morse.rs"]
 mod production_morse;
+pub const COMBO_MAX_NUM: usize = 8;
+#[path = "../../rmk-ui-core/rmk/src/keyboard_macros.rs"]
+mod keyboard_macros;
+#[path = "../../rmk-ui-core/rmk/src/keyboard/oneshot.rs"]
+mod oneshot;
+#[path = "../../rmk-ui-core/rmk/src/keyboard/chords.rs"]
+mod production_chords;
+#[path = "../../rmk-ui-core/rmk/src/keyboard/macro_route.rs"]
+mod production_route;
+const MACRO_SPACE_SIZE: usize = 256;
+mod hid {
+    #[derive(Default, Clone, Copy)]
+    pub struct KeyboardReport {
+        pub keycodes: [u8; 6],
+        pub modifier: u8,
+        pub reserved: u8,
+    }
+    pub enum Report {
+        KeyboardReport(KeyboardReport),
+    }
+}
+mod state {
+    thread_local! { pub static GENERATION:core::cell::Cell<u32>=const{core::cell::Cell::new(0)}; }
+    pub fn route_generation() -> u32 {
+        GENERATION.with(|g| g.get())
+    }
+}
 pub mod keymap {
     use super::*;
+    pub(crate) fn fill_vec<T: Default + Clone, const N: usize>(vector: &mut heapless::Vec<T, N>) {
+        vector.resize(vector.capacity(), T::default()).unwrap();
+    }
+    pub struct Settings {
+        pub activate_on_keypress: bool,
+    }
     pub struct KeyMap {
+        pub combos: core::cell::RefCell<[Option<combo::Combo>; COMBO_MAX_NUM]>,
         pub dance: Morse,
         pub neighbour: KeyAction,
     }
     impl KeyMap {
+        pub fn get_activated_layer(&self) -> u8 {
+            0
+        }
+        pub fn one_shot_modifiers_config(&self) -> Settings {
+            Settings {
+                activate_on_keypress: true,
+            }
+        }
+        pub fn one_shot_timeout(&self) -> Duration {
+            Duration(100)
+        }
+        pub fn combo_timeout(&self) -> Duration {
+            Duration(50)
+        }
+        pub fn combo_prior_idle_time(&self) -> Option<Duration> {
+            None
+        }
+        pub fn with_combos_mut<R>(&self, f: impl FnOnce(&mut [Option<combo::Combo>]) -> R) -> R {
+            f(&mut self.combos.borrow_mut()[..])
+        }
         pub fn get_morse(&self, i: usize) -> Option<Morse> {
             (i == 0).then(|| self.dance.clone())
         }
@@ -110,13 +171,33 @@ pub mod keymap {
         }
     }
 }
+thread_local! { static FRESH:core::cell::Cell<bool>=const{core::cell::Cell::new(true)}; }
 pub mod keyboard {
     pub use super::held_buffer;
     use super::*;
+    pub(crate) use super::{combo, ownership};
     pub struct Keyboard<'a> {
         pub keymap: &'a keymap::KeyMap,
         pub held_buffer: held_buffer::HeldBuffer,
         pub output: Vec<(Action, bool)>,
+        pub dispatched: Vec<event::KeyboardEvent>,
+        pub last_press_time: Instant,
+        pub(crate) osm_state: oneshot::OneShotMods,
+        pub(crate) osl_state: oneshot::OneShotLayers,
+        pub osm_deadline: Option<Instant>,
+        pub osl_deadline: Option<Instant>,
+        pub layers: u32,
+        pub reports: Vec<hid::KeyboardReport>,
+        pub base: hid::KeyboardReport,
+        pub macro_program: [u8; MACRO_SPACE_SIZE],
+        pub macro_wait_until: Option<Instant>,
+        pub macro_acquired: u16,
+        pub cancelled_chord: heapless::Vec<event::KeyboardEventPos, 64>,
+        pub macro_generation: u32,
+        pub macro_cursor: Option<(usize, usize, Instant)>,
+        pub macro_step: bool,
+        pub resync_active: bool,
+        pub(crate) macro_owners: ownership::MacroOwners,
     }
     impl<'a> Keyboard<'a> {
         pub fn new(keymap: &'a keymap::KeyMap) -> Self {
@@ -124,7 +205,61 @@ pub mod keyboard {
                 keymap,
                 held_buffer: held_buffer::HeldBuffer::new(),
                 output: Vec::new(),
+                dispatched: Vec::new(),
+                last_press_time: Instant::now(),
+                osm_state: Default::default(),
+                osl_state: Default::default(),
+                osm_deadline: None,
+                osl_deadline: None,
+                layers: 0,
+                reports: Vec::new(),
+                base: Default::default(),
+                macro_program: [0; MACRO_SPACE_SIZE],
+                macro_wait_until: None,
+                macro_acquired: 0,
+                cancelled_chord: Default::default(),
+                macro_generation: state::route_generation(),
+                macro_cursor: None,
+                macro_step: false,
+                resync_active: false,
+                macro_owners: ownership::MacroOwners::default(),
             }
+        }
+        pub fn hold_layer(&mut self, l: u8, down: bool) {
+            if down {
+                self.layers |= 1 << l;
+            } else {
+                self.layers &= !(1 << l);
+            }
+        }
+        pub async fn send_keyboard_report_with_resolved_modifiers(&mut self, pressed: bool) {
+            self.reports.push(hid::KeyboardReport {
+                modifier: self.osm_state.bits(pressed && !self.resync_active),
+                ..self.base
+            });
+        }
+        pub fn build_keyboard_report(&mut self, _: bool) -> hid::KeyboardReport {
+            self.base
+        }
+        pub async fn send_report(&mut self, hid::Report::KeyboardReport(report): hid::Report) {
+            self.reports.push(report);
+        }
+        pub async fn process_key_action(
+            &mut self,
+            a: &KeyAction,
+            e: event::KeyboardEvent,
+            is_combo: bool,
+            _: Instant,
+        ) {
+            assert_eq!(is_combo, e.pos.0 == ownership::COMBO_ROW);
+            self.dispatched.push(e);
+            self.process_key_action_normal(a.to_action(), e).await;
+        }
+        pub fn hold_confirmed(_: &held_buffer::HeldKey) -> bool {
+            FRESH.with(|f| f.get())
+        }
+        pub fn buffered_action(&self, key: &held_buffer::HeldKey) -> KeyAction {
+            self.keymap.get_action_with_layer_cache(key.event)
         }
         pub async fn process_key_action_normal(&mut self, a: Action, e: event::KeyboardEvent) {
             self.output.push((a, e.pressed));
@@ -146,6 +281,7 @@ fn map(tap: u16, hold: u16) -> keymap::KeyMap {
     profile.set_gap_timeout_ms(200);
     profile.set_quick_tap_timeout_ms(0);
     keymap::KeyMap {
+        combos: Default::default(),
         dance: Morse::new_from_vial(action(tap), action(hold), Action::No, Action::No, profile),
         neighbour: KeyAction::Single(Action::Key(KeyCode::Hid(HidKeyCode::A))),
     }
@@ -369,7 +505,10 @@ fn triggering_cd_keeps_unrelated_a() {
             Instant(99),
         ));
     }
-    b.consume_chord(&[KeyAction::Single(action(6)), KeyAction::Single(action(7))]);
+    b.consume_chord(&[
+        Some(event::KeyboardEventPos(0, 6)),
+        Some(event::KeyboardEventPos(0, 7)),
+    ]);
     assert_eq!(b.keys.len(), 1);
     assert_eq!(b.keys[0].action, KeyAction::Single(action(4)));
 }
@@ -408,4 +547,524 @@ fn deadlines_survive_arbitration_reordering() {
         buffer.next_timeout(|_| true).unwrap().timeout_time,
         Instant(30)
     );
+}
+
+#[path = "../../rmk-ui-core/rmk/src/keyboard/combo.rs"]
+mod combo;
+#[path = "../../rmk-ui-core/rmk/src/panda_input.rs"]
+mod input;
+#[path = "../../rmk-ui-core/rmk/src/panda_override.rs"]
+mod overrides;
+
+#[test]
+fn chord_has_the_same_owner_in_both_release_orders() {
+    let a = KeyAction::Single(action(4));
+    let b = KeyAction::Single(action(5));
+    let output = KeyAction::Single(action(0x021b)); // Shift + X
+    for (first, last) in [(a, b), (b, a)] {
+        let mut chord = combo::Combo::new(combo::ComboConfig::new([a, b], output, None));
+        let mut weak = input::WeakModifiers::default();
+        for (i, key) in [a, b].iter().enumerate() {
+            assert!(chord.update(key, event::KeyboardEvent::key(2, i as u8, true), 0));
+        }
+        assert_eq!(chord.trigger(), output);
+        let press = ownership::combo_event(3, true);
+        let physical = event::KeyboardEvent::key(3, 2, true);
+        assert_ne!(physical.pos, press.pos);
+        assert_ne!(ownership::combo_event(2, true).pos, press.pos);
+        let owner = |e: event::KeyboardEvent| u32::from(e.pos.0) << 8 | u32::from(e.pos.1);
+        assert_eq!(weak.update(owner(press), 2, true), 2);
+        assert!(!chord.update_released(event::KeyboardEventPos(2, u8::from(first == b))));
+        assert!(chord.update_released(event::KeyboardEventPos(2, u8::from(last == b))));
+        let release = ownership::combo_event(3, false);
+        assert_eq!(press.pos, release.pos);
+        assert_eq!(weak.update(owner(release), 2, false), 0);
+    }
+}
+
+#[test]
+fn unconfirmed_menu_hold_retries_and_can_be_cancelled_without_a_tap() {
+    let map = map(0x7f, 0x7e10);
+    let e = event::KeyboardEvent::key(9, 5, true);
+    for recovered in [false, true] {
+        let mut k = keyboard::Keyboard::new(&map);
+        clock(0);
+        run(k.process_key_action_morse(&KeyAction::Morse(0), e, Instant::now()));
+        FRESH.with(|f| f.set(false));
+        for at in [200, 240, 280] {
+            clock(at);
+            let held = k.held_buffer.keys[0];
+            run(k.handle_morse_timeout(&held));
+            assert_eq!(k.held_buffer.keys[0].timeout_time, Instant(at + 40));
+            assert!(k.output.is_empty());
+        }
+        FRESH.with(|f| f.set(true));
+        if recovered {
+            clock(320);
+            let held = k.held_buffer.keys[0];
+            run(k.handle_morse_timeout(&held));
+            assert_eq!(k.output, vec![(Action::User(16), true)]);
+            assert_eq!(k.held_buffer.cancel_dance(e.pos), Some(Action::User(16)));
+        } else {
+            assert_eq!(k.held_buffer.cancel_dance(e.pos), None);
+            assert!(k.output.is_empty());
+        }
+    }
+}
+
+#[test]
+fn to_and_osl_release_do_not_steal_a_held_layer() {
+    let mut l = ownership::Layers::default();
+    assert_eq!(l.hold(3, true, false), Some(true)); // MO
+    assert_eq!(l.hold(3, true, true), None); // OSL
+    assert_eq!(l.hold(3, false, true), None); // OSL expires
+    l.select_only(3);
+    assert_eq!(l.hold(3, false, true), None); // MO up after TO(3)
+    assert_eq!(l.hold(3, true, true), None);
+    l.select_only(2);
+    assert_eq!(l.hold(3, false, false), Some(false));
+}
+
+#[test]
+fn route_abort_drains_every_macro_owner_exactly_once() {
+    let mut owners = ownership::MacroOwners::default();
+    for code in 4..20 {
+        assert_eq!(owners.update(action(code), true), Some((code - 4) as u8));
+    }
+    for code in (4..20).rev() {
+        assert_eq!(owners.pop(), Some(((code - 4) as u8, action(code))));
+        assert_eq!(owners.update(action(code), false), None);
+    }
+    assert_eq!(owners.pop(), None);
+    assert_eq!(owners.update(action(4), true), Some(0));
+}
+
+#[test]
+fn text_question_mark_does_not_replace_or_deactivate_physical_override() {
+    let mut rules = [overrides::Rule::default(); overrides::COUNT];
+    rules[0] = overrides::Rule::decode([0x38, 0, 0x31, 0, 1, 0, 2, 0, 2, 0x81]);
+    let mut state = overrides::State::default();
+    state.press(0, 0x38, 0, 0);
+    let raw = [0x38, 0, 0, 0, 0, 0];
+    let base = state.report(&rules, raw, 2, 2, 0, 0);
+    assert_eq!(base, ([0x31, 0, 0, 0, 0, 0], 0));
+    assert_eq!(
+        ownership::text_keys(base.0, 0x38, true),
+        Some(([0x31, 0x38, 0, 0, 0, 0], 2))
+    );
+    assert_eq!(state.report(&rules, raw, 2, 2, 0, 1), base);
+    assert_eq!(ownership::text_keys([4, 5, 6, 7, 8, 9], 0x38, true), None);
+}
+
+#[test]
+fn actual_combo_dispatch_preserves_physical_x_and_does_not_repeat() {
+    use event::KeyboardEvent;
+    let a = KeyAction::Single(action(4));
+    let b = KeyAction::Single(action(5));
+    let x = KeyAction::Single(action(0x1b));
+    for reverse in [false, true] {
+        for delayed in [false, true] {
+            let map = map(4, 5);
+            let mut k = keyboard::Keyboard::new(&map);
+            let mut table = map.combos.borrow_mut();
+            table[3] = Some(combo::Combo::new(combo::ComboConfig::new([a, b], x, None)));
+            if delayed {
+                table[6] = Some(combo::Combo::new(combo::ComboConfig::new(
+                    [a, b, KeyAction::Single(action(6))],
+                    x,
+                    None,
+                )));
+            }
+            drop(table);
+            let physical = KeyboardEvent::key(3, 2, true);
+            let key = |i: u8, d: bool| KeyboardEvent::key(1, i, d);
+            for (i, key_action) in [(0, a), (1, b)] {
+                assert!(run(k.process_combo(&key_action, key(i, true), Instant::now())).is_none());
+            }
+            if delayed {
+                assert!(k.dispatched.is_empty());
+            }
+            let order = if reverse {
+                [(1, b), (0, a)]
+            } else {
+                [(0, a), (1, b)]
+            };
+            for (i, key_action) in [order[0], order[0], order[1]] {
+                assert!(run(k.process_combo(&key_action, key(i, false), Instant::now())).is_none());
+            }
+            assert_eq!(
+                k.output,
+                vec![(x.to_action(), true), (x.to_action(), false)]
+            );
+            assert_eq!(k.dispatched.len(), 2);
+            let press = k.dispatched[0];
+            let release = k.dispatched[1];
+            let mut slots = [Some(physical), Some(press), None, None, None, None];
+            let mut codes = [HidKeyCode::No; 6];
+            codes[0..2].fill(HidKeyCode::X);
+            assert_eq!(
+                ownership::release_slot(&slots, &codes, release, HidKeyCode::X),
+                Some(1)
+            );
+            slots[1] = None;
+            assert_eq!(
+                ownership::release_slot(&slots, &codes, release, HidKeyCode::X),
+                None
+            );
+            assert_eq!(
+                ownership::release_slot(
+                    &slots,
+                    &codes,
+                    KeyboardEvent::key(3, 2, false),
+                    HidKeyCode::X
+                ),
+                Some(0)
+            );
+        }
+    }
+}
+
+#[test]
+fn reconnect_to_same_output_cancels_delay_and_releases_only_once() {
+    let map = map(4, 5);
+    let mut k = keyboard::Keyboard::new(&map);
+    k.macro_cursor = Some((0, 5, Instant(2000)));
+    k.macro_owners.update(action(0xe1), true);
+    run(k.sync_macro_route());
+    assert!(k.macro_cursor.is_some() && k.output.is_empty());
+    state::GENERATION.with(|g| g.set(g.get() + 2)); // disconnect and return to same host before the next poll
+    run(k.sync_macro_route());
+    run(k.sync_macro_route());
+    assert!(k.macro_cursor.is_none());
+    assert_eq!(k.output, vec![(action(0xe1), false)]);
+    assert!(!k.resync_active && !k.macro_step);
+    assert_eq!(k.macro_generation, state::route_generation());
+}
+
+#[path = "../../rmk-ui-core/rmk/src/keyboard/report_queue.rs"]
+mod report_queue;
+
+#[test]
+fn full_report_queue_never_replays_previous_macro_enter_on_same_transport() {
+    use embassy_sync::{blocking_mutex::raw::NoopRawMutex, channel::Channel};
+    for changed in [false, true] {
+        let q = Channel::<NoopRawMutex, u8, 1>::new();
+        q.try_send(0x04).unwrap();
+        let mut pending = core::pin::pin!(report_queue::send(&q, 0x28, state::route_generation()));
+        let mut cx = core::task::Context::from_waker(std::task::Waker::noop());
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(q.try_receive().unwrap(), 0x04);
+        if changed {
+            state::GENERATION.with(|g| g.set(g.get().wrapping_add(2)));
+        }
+        assert!(pending.as_mut().poll(&mut cx).is_ready());
+        assert_eq!(
+            q.try_receive().ok(),
+            if changed { None } else { Some(0x28) }
+        );
+    }
+}
+
+fn chord_event(k: &mut keyboard::Keyboard<'_>, code: u16, col: u8, down: bool, snapshot: bool) {
+    let a = KeyAction::Single(action(code));
+    let mut e = event::KeyboardEvent::key(9, col, down);
+    e.resync = snapshot;
+    k.resync_active = snapshot;
+    if let Some(to_send) = run(k.process_combo(&a, e, Instant::now())) {
+        run(k.process_key_action(&to_send, e, false, Instant::now()));
+    }
+    k.resync_active = false;
+}
+
+fn chord_timeout(k: &mut keyboard::Keyboard<'_>) {
+    clock(Instant::now().0 + 51);
+    if let Some(w) = k.held_buffer.next_timeout(|h| {
+        h.state == held_buffer::KeyState::WaitingCombo && h.timeout_time <= Instant::now()
+    }) {
+        run(k.dispatch_combos(&w.action, w.event));
+    }
+}
+
+fn chord_map(delayed: bool, output: Action) -> keymap::KeyMap {
+    let m = map(4, 5);
+    let [a, b, c] = [4, 5, 6].map(|code| KeyAction::Single(action(code)));
+    m.combos.borrow_mut()[0] = Some(combo::Combo::new(combo::ComboConfig::new(
+        [a, b],
+        KeyAction::Single(output),
+        None,
+    )));
+    if delayed {
+        m.combos.borrow_mut()[1] = Some(combo::Combo::new(combo::ComboConfig::new(
+            [a, b, c],
+            KeyAction::Single(action(8)),
+            None,
+        )));
+    }
+    m
+}
+
+#[test]
+fn duplicate_chord_member_and_repress_keep_distinct_positions() {
+    for delayed in [false, true] {
+        for first in [0, 1] {
+            for expiry in [false, true] {
+                let m = chord_map(delayed, action(27));
+                let mut k = keyboard::Keyboard::new(&m);
+                chord_event(&mut k, 4, 0, true, false);
+                if expiry {
+                    chord_timeout(&mut k);
+                }
+                chord_event(&mut k, 4, 1, true, false);
+                chord_event(&mut k, 4, 1, true, false);
+                chord_event(&mut k, 5, 2, true, false);
+                chord_event(&mut k, 4, first, false, false);
+                chord_timeout(&mut k);
+                if first == 1 {
+                    chord_event(&mut k, 4, 1, true, false);
+                    chord_event(&mut k, 4, 1, false, false);
+                }
+                chord_event(&mut k, 5, 2, false, false);
+                chord_event(&mut k, 4, 1 - first, false, false);
+                let mut active = Vec::new();
+                for e in &k.dispatched {
+                    if e.pressed {
+                        assert!(!active.contains(&e.pos));
+                        active.push(e.pos);
+                    } else {
+                        active.remove(active.iter().position(|p| *p == e.pos).unwrap());
+                    }
+                }
+                assert!(active.is_empty());
+                let mut expected = [
+                    (action(4), true),
+                    (action(27), true),
+                    (action(4), false),
+                    (action(27), false),
+                ];
+                if first == 1 {
+                    expected.swap(2, 3);
+                } else if delayed {
+                    expected.swap(1, 2);
+                }
+                assert_eq!(k.output, expected);
+                for (e, (a, _)) in k.dispatched.iter().zip(&k.output) {
+                    assert_eq!(
+                        e.pos,
+                        if *a == action(4) {
+                            event::KeyboardEventPos(9, 0)
+                        } else {
+                            ownership::combo_event(0, true).pos
+                        }
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn snapshot_cannot_complete_or_replay_a_macro_chord() {
+    for delayed in [true, false] {
+        for both_restored in [false, true] {
+            let m = chord_map(delayed, Action::TriggerMacro(0));
+            let mut k = keyboard::Keyboard::new(&m);
+            chord_event(&mut k, 4, 0, true, false);
+            chord_event(&mut k, 5, 1, true, false);
+            chord_timeout(&mut k);
+            chord_event(&mut k, 4, 0, false, true);
+            chord_event(&mut k, 5, 1, false, true);
+            chord_event(&mut k, 4, 0, true, true);
+            chord_event(&mut k, 5, 1, true, both_restored);
+            chord_timeout(&mut k);
+            chord_event(&mut k, 4, 0, false, true);
+            chord_event(&mut k, 5, 1, false, both_restored);
+            assert_eq!(
+                k.output
+                    .iter()
+                    .filter(|x| **x == (Action::TriggerMacro(0), true))
+                    .count(),
+                1
+            );
+            assert!(k.held_buffer.is_empty());
+        }
+    }
+}
+
+#[test]
+fn snapshot_partial_recovery_and_delayed_chord_reset() {
+    for before_deadline in [false, true] {
+        let m = chord_map(true, Action::TriggerMacro(0));
+        let mut k = keyboard::Keyboard::new(&m);
+        chord_event(&mut k, 4, 0, true, false);
+        chord_event(&mut k, 5, 1, true, false);
+        if !before_deadline {
+            chord_timeout(&mut k);
+        }
+        chord_event(&mut k, 4, 0, false, true);
+        chord_event(&mut k, 4, 0, true, true);
+        chord_timeout(&mut k);
+        chord_event(&mut k, 4, 0, false, true);
+        chord_event(&mut k, 5, 1, false, false);
+        assert!(k.held_buffer.is_empty());
+        assert_eq!(
+            k.output
+                .iter()
+                .filter(|x| **x == (Action::TriggerMacro(0), true))
+                .count(),
+            usize::from(!before_deadline)
+        );
+        assert_eq!(
+            k.output.iter().filter(|x| **x == (action(4), true)).count(),
+            usize::from(before_deadline)
+        );
+    }
+}
+
+#[test]
+fn one_shot_mods_per_source_duplicate_mask_release_order_and_resync() {
+    use rmk_types::modifier::ModifierCombination as M;
+    let m = map(4, 5);
+    for masks in [[1, 2], [1, 1], [3, 2]] {
+        for first in [0usize, 1] {
+            for recovery in [true, false] {
+                let mut k = keyboard::Keyboard::new(&m);
+                let key = |i: usize, d| event::KeyboardEvent::key(0, i as u8, d);
+                for i in [0, 1, 1] {
+                    run(k.process_action_osm(M::from_bits(masks[i]), key(i, true)));
+                }
+                k.update_osm(key(2, true));
+                k.update_osm(key(2, false));
+                assert_eq!(k.osm_state.bits(false), masks[0] | masks[1]);
+                k.resync_active = recovery;
+                for _ in 0..2 {
+                    run(k.process_action_osm(M::from_bits(masks[first]), key(first, false)));
+                }
+                k.resync_active = false;
+                assert_eq!(k.reports.last().unwrap().modifier, masks[1 - first]);
+                assert_eq!(k.osm_state.bits(true), masks[1 - first]);
+                run(k.process_action_osm(M::from_bits(masks[1 - first]), key(1 - first, false)));
+                assert_eq!(k.osm_state.bits(true), 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn one_shot_layer_survives_earlier_release_and_expires_at_deadline() {
+    let m = map(4, 5);
+    for delta in [99, 100, 101] {
+        clock(80000);
+        let mut k = keyboard::Keyboard::new(&m);
+        let key = |i, d| event::KeyboardEvent::key(0, i, d);
+        k.update_osl(key(1, true));
+        run(k.process_action_osl(3, key(0, true)));
+        run(k.process_action_osl(3, key(0, false)));
+        k.update_osl(key(1, false));
+        k.resync_active = true;
+        k.update_osl(key(2, true));
+        k.resync_active = false;
+        clock(80000 + delta);
+        run(k.fire_oneshot_timeout());
+        assert_eq!(k.layers, if delta < 100 { 8 } else { 0 });
+        k.update_osl(key(3, true));
+        assert_eq!(k.layers, 0);
+    }
+}
+
+#[test]
+fn text_macro_waits_for_a_free_usage_and_slot_without_skipping() {
+    for base in [[4, 0, 0, 0, 0, 0], [5, 6, 7, 8, 9, 10]] {
+        let m = map(4, 5);
+        let mut k = keyboard::Keyboard::new(&m);
+        k.base.keycodes = base;
+        k.macro_program[..6].copy_from_slice(b"abc\x01\x01\x28");
+        for _ in 0..2 {
+            k.base.keycodes = base;
+            k.reports.clear();
+            k.output.clear();
+            k.macro_cursor = Some((0, 0, Instant::now()));
+            run(k.advance_macro());
+            assert_eq!(k.macro_cursor.unwrap().1, 0);
+            assert!(k.reports.is_empty());
+            k.base.keycodes = [0; 6];
+            clock(Instant::now().0 + 999);
+            while let Some((_, _, at)) = k.macro_cursor {
+                clock(Instant::now().0.max(at.0));
+                run(k.advance_macro());
+            }
+            assert_eq!(
+                k.reports.iter().map(|r| r.keycodes[0]).collect::<Vec<_>>(),
+                [4, 0, 5, 0, 6, 0]
+            );
+            assert_eq!(k.output, [(action(40), true), (action(40), false)]);
+        }
+    }
+}
+
+#[test]
+fn text_wait_timeout_or_route_switch_aborts_suffix_and_releases_owned_downs() {
+    for generations in [0, 1, 2] {
+        for ms in [1000, 1001] {
+            let m = map(4, 5);
+            let mut k = keyboard::Keyboard::new(&m);
+            k.macro_owners.update(action(0xe0), true);
+            k.macro_program[..8].copy_from_slice(b"\x01\x02\xe1ab\x01\x01\x28");
+            k.base.keycodes = [4, 0, 0, 0, 0, 0];
+            k.macro_cursor = Some((0, 0, Instant::now()));
+            run(k.advance_macro());
+            clock(Instant::now().0 + 1);
+            run(k.advance_macro());
+            assert_eq!(k.macro_cursor.unwrap().1, 3);
+            state::GENERATION.with(|g| g.set(g.get() + generations));
+            clock(Instant::now().0 + if generations > 0 { 12 } else { ms });
+            k.base.keycodes = [0; 6];
+            run(k.advance_macro());
+            assert!(
+                k.macro_cursor.is_none() && k.macro_wait_until.is_none() && k.reports.is_empty()
+            );
+            assert_eq!(k.output[..2], [(action(0xe1), true), (action(0xe1), false)]);
+            assert_eq!(k.output.len(), if generations == 0 { 2 } else { 3 });
+            assert_eq!(k.macro_owners.pop().is_some(), generations == 0);
+        }
+    }
+}
+
+#[test]
+fn route_change_discards_pending_chord_and_armed_taps() {
+    let m = chord_map(true, Action::TriggerMacro(0));
+    let mut k = keyboard::Keyboard::new(&m);
+    run(k.process_action_osl(3, event::KeyboardEvent::key(1, 2, true)));
+    run(k.process_action_osl(3, event::KeyboardEvent::key(1, 2, false)));
+    for i in [0, 1] {
+        chord_event(&mut k, 4 + i as u16, i, true, false);
+    }
+    state::GENERATION.with(|g| g.set(g.get() + 2));
+    run(k.sync_macro_route());
+    chord_timeout(&mut k);
+    for i in [0, 1] {
+        chord_event(&mut k, 4 + i as u16, i, false, false);
+    }
+    assert_eq!(k.layers, 0);
+    assert!(k.output.is_empty());
+    assert!(k.cancelled_chord.is_empty());
+}
+
+#[test]
+fn interrupted_chord_cannot_run_a_release_command_on_the_last_local_up() {
+    for reconnect in [false, true] {
+        let m = chord_map(false, Action::LayerToggle(3));
+        let mut k = keyboard::Keyboard::new(&m);
+        chord_event(&mut k, 4, 0, true, false);
+        chord_event(&mut k, 5, 1, true, false);
+        if reconnect {
+            state::GENERATION.with(|g| g.set(g.get() + 1));
+            run(k.sync_macro_route());
+        }
+        chord_event(&mut k, 4, 0, false, !reconnect);
+        chord_event(&mut k, 5, 1, false, false);
+        assert_eq!(k.dispatched.len(), 2);
+        let up = k.dispatched.last().unwrap();
+        assert!(!up.pressed && up.resync);
+        assert!(!k.resync_active);
+    }
 }

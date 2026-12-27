@@ -15,7 +15,8 @@ pub fn verify() {
     assert_eq!(capabilities_reply[14], 1);
     assert_eq!(capabilities_reply[15], 1);
     assert_eq!(capabilities_reply[16], 1);
-    assert!(capabilities_reply[17..].iter().all(|v| *v == 0));
+    assert_eq!(capabilities_reply[17], 1);
+    assert!(capabilities_reply[18..].iter().all(|v| *v == 0));
     assert!(panda_reply::matches(
         &capabilities_request,
         &capabilities_reply
@@ -121,6 +122,74 @@ fn verify_extensions() {
         assert_eq!(exchange(status), old);
     }
     assert_eq!(exchange(prefs), prefs);
+    // Production BD/BE/BF. A physical control between packets, an
+    // invalid system byte or another writer must leave both sections intact.
+    let mut slots = [0; 32];
+    slots[..2].copy_from_slice(&[2, 0xbd]);
+    slots[2..28].copy_from_slice(&panda_lighting::export_slots());
+    let index = (slots[27] as usize + 1) % 5;
+    slots[3 + index * 5] = (slots[3 + index * 5] + 1) % 101;
+    let mut settings = [0; 32];
+    settings[..2].copy_from_slice(&[2, 0xbe]);
+    settings[2..30].copy_from_slice(&panda_prefs::export());
+    let original = panda_lighting::export_slots();
+    let mut commit = prefs;
+    commit[1] = 0xbf;
+    commit[20] = 1;
+    commit[10..12].copy_from_slice(&system::SYS_REV.load(Relaxed).to_le_bytes());
+    commit[12..16].copy_from_slice(&panda_colors::REVISION.load(Relaxed).to_le_bytes());
+    let checksum =
+        |sys: &[u8; 32]| panda_record::crc(&[&slots[2..28], &sys[2..30]].concat()).to_le_bytes();
+    commit[16..20].copy_from_slice(&checksum(&settings));
+    assert_eq!(exchange(commit)[0], 255);
+    assert_eq!(exchange(slots), slots);
+    assert_eq!(exchange(settings), settings);
+    panda_colors::invalidate();
+    assert_eq!(exchange(commit)[0], 255);
+    assert_eq!(panda_lighting::export_slots(), original);
+    commit[12..16].copy_from_slice(&panda_colors::REVISION.load(Relaxed).to_le_bytes());
+    let mut bad = settings;
+    bad[5] = 0;
+    for corrupt in [false, true] {
+        assert_eq!(exchange(slots), slots);
+        assert_eq!(exchange(bad), bad);
+        if corrupt {
+            commit[16..20].copy_from_slice(&checksum(&bad));
+        }
+        assert_eq!(exchange(commit)[0], 255);
+        assert_eq!(panda_lighting::export_slots(), original);
+    }
+    commit[16..20].copy_from_slice(&checksum(&settings));
+    exchange(slots);
+    exchange(settings);
+    // An unreadable legacy options journal blocks both full BF and B4
+    // before any RGB profile or live field changes.
+    panda_stats::READY.store(false, Relaxed);
+    assert_eq!(exchange(commit)[0], 255);
+    assert_eq!(panda_lighting::export_slots(), original);
+    let mut b4 = settings;
+    b4[1] = 0xb4;
+    b4[9] = (b4[9] + 1) % 4;
+    assert_eq!(exchange(b4)[0], 255);
+    assert_eq!(panda_prefs::export(), settings[2..30]);
+    panda_stats::READY.store(true, Relaxed);
+    let start = CLOCK.swap(u32::MAX - 1000, Relaxed);
+    for delay in [5000, 5001, 0, 4999] {
+        exchange(slots);
+        exchange(settings);
+        if delay == 0 {
+            state::ROUTE.fetch_add(1, Relaxed);
+        }
+        CLOCK.fetch_add(delay, Relaxed);
+        if delay != 4999 {
+            assert_eq!(exchange(commit)[0], 255);
+        }
+    }
+    assert_eq!(exchange(commit), commit);
+    CLOCK.store(start, Relaxed);
+    assert_eq!(exchange(commit)[0], 255);
+    assert_eq!(panda_lighting::export_slots(), slots[2..28]);
+    assert!(panda_lighting::import_slots(&original));
     let now = exchange(status);
     assert_eq!(now[9..17], prefs[2..10]);
     let rev = u32::from_le_bytes(now[19..23].try_into().unwrap());
@@ -239,6 +308,7 @@ fn verify_settings() {
 
 #[test]
 fn link_policy_and_telemetry() {
+    let _fixture = crate::UI_FIXTURE.lock().unwrap();
     use crate::panda_link as link;
     use core::sync::atomic::Ordering::Relaxed;
     link::restore([0; 11]);
@@ -277,15 +347,70 @@ fn link_policy_and_telemetry() {
     assert_eq!(link::mv(false), 4100);
     assert!(!link::right_visible());
     assert!(crate::panda_system::RIGHT_BATTERY.load(Relaxed) > 80);
+    let old_version = panda_system::RIGHT_VERSION.swap(panda_system::VERSION, Relaxed);
+    let since = CLOCK.load(Relaxed);
+    let mut ad = [0; 32];
+    ad[..2].copy_from_slice(&[2, 0xad]);
+    let right_level = || {
+        let mut reply = [0; 32];
+        assert!(panda_colors::packet(&ad, &mut reply));
+        reply[24]
+    };
+    assert_eq!(right_level(), 89);
+    link::receive_report([1, 1, 0x04, 0x10, 0, 0, 0, 0]);
+    assert_eq!(right_level(), 255);
+    link::receive_report([1, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(right_level(), 255);
+    link::receive_report([1, 0, 0x04, 0x10, 0, 0, 0, 0]);
+    assert_eq!(right_level(), 89);
+    CLOCK.store(since.wrapping_add(4000), Relaxed);
+    assert_eq!(right_level(), 255);
+    CLOCK.store(since, Relaxed);
+    link::forget_peer();
+    assert!(!link::peer_fresh());
+    assert_eq!(right_level(), 255);
+    panda_system::RIGHT_VERSION.store(old_version, Relaxed);
     let mut cfg = link::settings();
     cfg[10] = 45;
     cfg[5] = 130;
     assert!(link::apply(cfg, crate::panda_system::SYS_REV.load(Relaxed)));
     assert_eq!(link::mv(true), 3943);
+    for left in [true, false] {
+        link::set_role(left);
+        crate::pac::VBUS.store(true, Relaxed);
+        link::battery_adc(940);
+        assert!(link::local_percent().is_none());
+        assert_eq!(link::battery_level(left), 255);
+        link::ADC_WAKE.reset();
+        crate::pac::VBUS.store(false, Relaxed);
+        for _ in 0..5 {
+            assert_eq!(link::battery_level(left), 255);
+            if !left {
+                assert_eq!(&link::report_frame()[2..4], &[0, 0]);
+            }
+        }
+        assert!(link::ADC_WAKE.signaled());
+        link::sample_vddh(940, true);
+        assert!(link::local_percent().is_none());
+        CLOCK.store(u32::MAX - 1000, Relaxed);
+        link::battery_adc(888);
+        assert_eq!(link::mv(left), 3902 + if left { 30 } else { 0 });
+        for age in [34999u32, 35000, 35001] {
+            CLOCK.store((u32::MAX - 1000).wrapping_add(age), Relaxed);
+            assert_eq!(link::local_percent().is_some(), age < 35000);
+            if !left {
+                assert_eq!(&link::report_frame()[2..4] == &[0, 0], age >= 35000);
+            }
+        }
+    }
+    link::set_role(true);
+    CLOCK.store(since, Relaxed);
     assert_eq!(
         (link::policy(), link::transition_ms(), link::power(true, 2)),
         (2, 300, 1)
     );
+    link::cycle_dashboard();
+    assert_eq!(link::settings()[1], 3, "Auto must be selectable from Vial");
     link::cycle_dashboard();
     assert_eq!(link::dashboard(), 0);
     link::wire_event(3);
@@ -295,6 +420,24 @@ fn link_policy_and_telemetry() {
     req[..2].copy_from_slice(&[2, 0xba]);
     link::packet(&req, &mut q);
     assert_eq!(q[3], 19);
+    link::wire_reply(false, false, true);
+    link::wire_reply(false, false, false);
+    link::sample(false, 0, 2);
+    link::wire_reply(true, true, false);
+    link::sample(true, 16, 0);
+    for _ in 0..65_536 {
+        link::sample(true, 16, 0);
+    }
+    req[2] = 254;
+    link::packet(&req, &mut q);
+    let count = |i: usize| u32::from_le_bytes(q[3 + i * 4..7 + i * 4].try_into().unwrap());
+    assert_eq!(
+        (count(0), count(1), count(2), count(3), count(5), count(6)),
+        (65540, 65538, 1, 1, 2, 1)
+    );
+    req[1] = 0xb8;
+    link::packet(&req, &mut q);
+    assert_eq!(&q[14..16], &[255, 255]);
     for v in [0, 7, 47, 49, 255] {
         cfg[10] = v;
         assert!(!link::apply(

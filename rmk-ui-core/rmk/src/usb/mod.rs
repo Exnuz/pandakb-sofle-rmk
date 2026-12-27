@@ -5,7 +5,7 @@ use embassy_sync::signal::Signal;
 use embassy_usb::class::cdc_acm::CdcAcmClass;
 use embassy_usb::class::hid::{HidReader, HidReaderWriter, HidWriter, ReportId, RequestHandler};
 use embassy_usb::control::OutResponse;
-use embassy_usb::driver::{Driver, EndpointError};
+use embassy_usb::driver::Driver;
 use embassy_usb::{Builder, Handler, UsbDevice};
 use rmk_types::connection::{ConnectionType, UsbState};
 use static_cell::StaticCell;
@@ -38,6 +38,9 @@ use rynk as host_usb;
 #[cfg(feature = "vial")]
 use vial as host_usb;
 
+mod writer;
+// true requests collapsing pre-resume or overloaded reports into held state.
+pub(crate) static USB_CHANGED: Signal<RawMutex, bool> = Signal::new();
 pub(crate) static USB_REMOTE_WAKEUP: Signal<RawMutex, ()> = Signal::new();
 
 /// Serves one framed session over the USB byte stream: the keyboard's Vial or
@@ -68,32 +71,7 @@ pub(crate) struct UsbKeyboardWriter<'a, 'd, D: Driver<'d>> {
 
 impl<'d, D: Driver<'d>> UsbKeyboardWriter<'_, 'd, D> {
     pub(crate) async fn run_writer(&mut self) -> ! {
-        loop {
-            let report = USB_REPORT_CHANNEL.receive().await;
-
-            // EndpointError::Disabled never fires on non-OTG STM32/GD32
-            // peripherals during suspend, so signal wakeup proactively when a
-            // USB report is pending and the bus is suspended.
-            if current_usb_state() == UsbState::Suspended {
-                USB_REMOTE_WAKEUP.signal(());
-                continue;
-            }
-
-            if let Err(e) = self.write_report(&report).await {
-                error!("Failed to send report: {:?}", e);
-
-                // Belt-and-braces for OTG peripherals where Disabled is the
-                // correct suspend indicator: signal wakeup, give the host a
-                // moment, then retry the same report once.
-                if let HidError::UsbEndpointError(EndpointError::Disabled) = e {
-                    USB_REMOTE_WAKEUP.signal(());
-                    embassy_time::Timer::after_millis(500).await;
-                    if let Err(e) = self.write_report(&report).await {
-                        error!("Failed to send report after wakeup: {:?}", e);
-                    }
-                }
-            }
-        }
+        writer::run(self, &USB_REPORT_CHANNEL, &USB_CHANGED, &USB_REMOTE_WAKEUP).await
     }
 
     async fn write_composite<R: AsInputReport>(
@@ -661,6 +639,7 @@ impl Handler for UsbDeviceHandler {
     }
 
     fn reset(&mut self) {
+        set_usb_state(UsbState::Enabled);
         info!("Bus reset, the Vbus current limit is 100mA");
     }
 
@@ -679,6 +658,9 @@ impl Handler for UsbDeviceHandler {
     }
 
     fn suspended(&mut self, suspended: bool) {
+        if !suspended {
+            USB_REMOTE_WAKEUP.reset();
+        }
         if suspended {
             // Only publish Suspended when the device was configured before the
             // suspend. `usb_ready()` deliberately treats Suspended as routable

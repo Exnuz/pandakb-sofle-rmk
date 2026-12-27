@@ -449,7 +449,11 @@ fn complete_reconnect(online: bool) {
     RECONNECT_DONE.signal((snapshot.0, snapshot.1, reconnect_revision(), frame));
 }
 static OVERFLOW: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub async fn reconnect_next_key(link: bool) -> Option<(KeyboardEvent, [u8; 6], [u8; 8])> {
+pub async fn reconnect_next_key(
+    link: bool,
+    extended: bool,
+    repair_due: Instant,
+) -> Option<(KeyboardEvent, [u8; 6], [u8; 8])> {
     use crate::split::{hybrid, hybrid_model::Frame};
     loop {
         RECONNECT_EVENTS.ready_to_receive().await;
@@ -461,7 +465,19 @@ pub async fn reconnect_next_key(link: bool) -> Option<(KeyboardEvent, [u8; 6], [
         };
         if link && crate::panda_link::mode() == 2 && hybrid::wired_active() {
             if hybrid::confirmed(Frame::unpack(frame).seq) {
+                // Acknowledgement suppresses duplicate events, but not the
+                // first heartbeat that leaves the one-second idle cadence.
                 let _ = RECONNECT_EVENTS.try_receive();
+                if extended
+                    && crate::split::hybrid_model::hold_deadline(
+                        repair_due.as_millis(),
+                        at.as_millis(),
+                        key.pressed,
+                        Frame::unpack(frame),
+                    ) < repair_due.as_millis()
+                {
+                    return Some((key, frame, history));
+                }
                 continue;
             }
             // Peek first so an incoming BLE write cannot cancel a queued transition.

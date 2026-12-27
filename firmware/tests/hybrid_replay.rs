@@ -8,6 +8,73 @@ mod codec;
 mod model;
 use model::{Frame, Router, Source};
 const TAG: u16 = 123;
+#[path = "../../rmk-ui-core/rmk/src/ble/dongle_timing.rs"]
+mod timing;
+
+#[test]
+fn receiver_supervision_bounds_both_negotiated_latencies() {
+    for (interval, latency) in [(7_500, 0), (15_000, 30), (7_500, 60)] {
+        let bounded = timing::bounded_latency(interval, latency);
+        assert!(bounded <= latency);
+        let gap = interval * (u64::from(bounded) + 1);
+        assert!(gap <= 300_000);
+        assert!(gap * 2 < timing::SUPERVISION_MS * 1000);
+        assert!(timing::SUPERVISION_MS < 1_000);
+    }
+}
+
+#[test]
+fn idle_wire_ack_starts_radio_heartbeat_before_wire_loss() {
+    let mut dst = Router::new();
+    let mut src = Source::new();
+    dst.watch(true);
+    dst.hello(TAG, src.frame, 0);
+    assert!(!exchange(&src, &mut dst, 570));
+    assert!(exchange(&src, &mut dst, 580));
+    let frame = src.update_id(7, true);
+    assert!(exchange(&src, &mut dst, 600));
+    assert!(dst.pop().unwrap().down);
+    assert!(exchange(&src, &mut dst, 620));
+    assert!(model::hold_deadline(1000, 600, true, frame) < 1000);
+    assert_eq!(model::hold_deadline(650, 600, true, frame), 650);
+    assert_eq!(model::hold_deadline(1000, 600, false, frame), 1000);
+    // Drop the first radio image. Even then a wire timeout alone must not
+    // post a false release before the next heartbeat.
+    dst.tick(725);
+    assert!(dst.pop().is_none());
+    dst.observe_radio(760, frame, src.history);
+    for now in (840..1600).step_by(model::REPAIR_MS as usize) {
+        dst.tick(now);
+        dst.observe_radio(now, frame, src.history);
+        assert!(dst.pop().is_none());
+    }
+    dst.observe_radio(1620, src.update_id(7, false), src.history);
+    assert!(!dst.pop().unwrap().down);
+    assert!(dst.pop().is_none());
+}
+
+#[test]
+fn qualification_rejection_and_duplicates_have_distinct_hold_evidence() {
+    use model::WireOutcome::*;
+    let mut dst = Router::new();
+    let mut src = Source::new();
+    dst.watch(true);
+    dst.hello(TAG, src.frame, 0);
+    let stale = src.frame;
+    let down = src.update_id(7, true);
+    assert_eq!(dst.receive_wire(10, TAG, down, src.history), Qualifying);
+    assert!(!dst.right_confirmed(6, 1, 10));
+    assert_eq!(dst.receive_wire(15, TAG, down, src.history), Accepted);
+    assert!(dst.right_confirmed(6, 1, 15));
+    assert!(dst.right_confirmed(4, 1, 20));
+    assert_eq!(dst.receive_wire(25, TAG, stale, src.history), Rejected);
+    assert!(!dst.right_confirmed(6, 1, 25));
+    assert_eq!(dst.receive_wire(30, TAG, down, src.history), Duplicate);
+    assert!(dst.right_confirmed(6, 1, 30));
+    assert!(!dst.right_confirmed(6, 2, 30));
+    dst.tick(490);
+    assert!(!dst.right_confirmed(6, 1, 30));
+}
 
 fn exchange(src: &Source, dst: &mut Router, now: u64) -> bool {
     let nonce = now as u16;
@@ -52,7 +119,7 @@ fn mirrored_hardware_edges_survive_wrap_dropouts_and_delayed_radio() {
         assert!(dst.pop().is_none());
     }
     assert!(expected > 300_000);
-    assert_eq!(dst.wire_count, expected as u16);
+    assert_eq!(dst.wire_count, expected);
 }
 
 #[test]
@@ -317,4 +384,71 @@ fn radio_exactly_eight_lost_edges_with_sequence_rollover() {
         );
     }
     assert!(dst.pop().is_none());
+}
+
+#[test]
+fn right_reboot_retires_stale_radio_only_after_coherent_discovery() {
+    use model::WireOutcome::*;
+    let mut dst = Router::new();
+    let mut src = Source::new();
+    let old = src.update_id(2, true);
+    dst.watch(true);
+    dst.hello(TAG, old, 0);
+    assert!(dst.pop().unwrap().down);
+    let mut right = Source::new();
+    let reply = |dst: &mut Router, src: &Source, now: u64| {
+        let q = codec::query(now as u16, 0, false);
+        let (id, ack) = codec::read_query(&q, TAG + 1).unwrap();
+        assert!(!ack);
+        let packet = codec::reply(id, (src.frame.seq, src.frame.held, TAG + 1, src.history));
+        let (seq, held, tag, history) = codec::read_reply(&packet, id, 0).unwrap();
+        dst.discover(tag, now);
+        dst.receive_wire(now, tag, Frame { seq, held }, history)
+    };
+    assert_eq!(reply(&mut dst, &right, 479), Rejected);
+    assert!(dst.pop().is_none());
+    assert_eq!(reply(&mut dst, &right, 480), Qualifying);
+    assert!(!dst.pop().unwrap().down);
+    assert_eq!(reply(&mut dst, &right, 580), Qualifying);
+    assert!(dst.ble);
+    right.frame.held = 8;
+    assert_eq!(reply(&mut dst, &right, 581), Rejected);
+    assert_eq!(dst.cookie, TAG);
+    right.frame.held = 0;
+    assert_eq!(reply(&mut dst, &right, 582), Qualifying);
+    right.update_id(5, true);
+    assert_eq!(reply(&mut dst, &right, 588), Accepted);
+    assert_eq!(dst.cookie, TAG + 1);
+    assert!(!dst.ble);
+    assert!(dst.active(588));
+    let event = dst.pop().unwrap();
+    assert_eq!((event.id, event.down, event.resync), (5, true, false));
+    dst.observe_radio(589, src.update_id(7, true), src.history);
+    dst.disconnect(590);
+    assert!(dst.pop().is_none());
+    dst.hello(TAG + 1, right.frame, 591);
+    assert!(dst.pop().is_none());
+    dst.observe_radio(592, right.update_id(5, false), right.history);
+    assert!(!dst.pop().unwrap().down);
+    assert!(dst.pop().is_none());
+}
+
+#[test]
+fn discovery_never_replaces_fresh_radio_and_legacy_peer() {
+    use model::WireOutcome::*;
+    for modern in [false, true] {
+        let mut dst = Router::new();
+        let image = Source::new();
+        dst.watch(modern);
+        dst.hello(TAG, image.frame, 0);
+        let first = dst.receive_wire(1000, TAG + 1, image.frame, image.history);
+        assert_eq!(first, if modern { Qualifying } else { Rejected });
+        dst.observe_radio(1001, image.frame, image.history);
+        assert_eq!(
+            dst.receive_wire(1002, TAG + 1, image.frame, image.history),
+            Rejected
+        );
+        assert!(dst.ble);
+        assert_eq!(dst.cookie, TAG);
+    }
 }

@@ -15,26 +15,79 @@ export function decodeLink(p,f){
  stackBytes:word(p,28)*4||null,rightStackBytes:fresh?word(p,30)*4||null:null,
  wireState:f[21],receiverStack:word(f,22)*4||null,receiverVersion:word(f,24),counters:Object.fromEntries(['ok','timeoutOrAbsent','invalidOrCRC','dmaStop','busy','clock','late','uart','degraded'].map((k,i)=>[k,word(f,3+i*2)]))};
 }
-export function attachLink(root,session,run,notify,monitor){
- const key='sofle:link-draft:1';
- function readDraft(){try{return validateLink(JSON.parse(localStorage.getItem(key)));}catch{return null;}}
- let draft=readDraft();
- function store(v){draft=v;try{if(v)localStorage.setItem(key,JSON.stringify(v));else localStorage.removeItem(key);}catch{}}
+export function activityMap(board,heat){
+ const entries=board.leds.filter(p=>p.matrix).concat([
+   {matrix:[4,5],x:96,y:40,encoder:true},{matrix:[9,5],x:128,y:40,encoder:true}
+ ]);
+ const total=heat.reduce((a,b)=>a+b,0);
+ const left=heat.slice(0,30).reduce((a,b)=>a+b,0);
+ return {total,left,right:total-left,keys:entries.map(p=>{
+   const [r,c]=p.matrix,n=heat[r*6+c];
+   return {...p,n,percent:total?100*n/total:0};
+ })};
+}
+export class LinkDraft {
+ constructor(name,storage){
+   this.key=name?'sofle:link-draft:2:rmk:'+encodeURIComponent(name):'sofle:link-draft:1';
+   this.storage=storage;
+ }
+ read(){
+   this.token=this.storage.getItem(this.key);
+   return this.token===null?null:validateLink(JSON.parse(this.token));
+ }
+ write(value){
+   const text=value?JSON.stringify(validateLink(value)):null;
+   const live=this.storage.getItem(this.key);
+   if(live!==this.token&&live!==text)throw new Error('Another tab changed this draft. Export before reloading.');
+   if(text)this.storage.setItem(this.key,text);else this.storage.removeItem(this.key);
+   this.token=text;
+ }
+}
+export function attachLink(root,session,run,notify,monitor,board,remember){
+ if(!root?.querySelector)return;
+ let draft=null,slot,projectName,unsaved=false,storageWarning='';
+ function warning(e){
+   storageWarning=(document.documentElement.lang==='ru'?'Черновик недоступен. Экспортируйте настройки. ':'Draft unavailable. Export settings. ')+e.message;
+   notify(storageWarning);
+ }
+ function store(v){
+   draft=v;
+   try{slot.write(v);storageWarning='';}catch(e){warning(e);}
+ }
+ function select(name,copy=false){
+   if(projectName===name)return;
+   projectName=name;const previous=draft;slot=null;draft=null;
+   try{slot=new LinkDraft(name,localStorage);draft=slot.read();storageWarning='';}
+   catch(e){slot=null;warning(e);}
+   if(copy&&previous&&!draft)store(previous);
+   if(draft && copy && JSON.stringify(previous)!==JSON.stringify(draft)){
+     unsaved=true;dirty=true;
+     if(bound){values=[...draft];bound.linkEdited=true;mount(language==='ru');}
+     return;
+   }
+   if(!copy){
+     dirty=false;unsaved=false;
+     if(bound&&draft){values=[...draft];dirty=unsaved=bound.linkEdited=true;mount(language==='ru');return;}
+     if(bound){values=[...bound.linkSettings];bound.linkEdited=false;mount(language==='ru');}
+   }
+ }
+ function unsupported(data){
+   return !!data&&bound?.capability.link===1&&(data[1]>2||data[10]!==1);
+ }
  function fields(){
    const a=Array.from({length:10},(_,i)=>Number(el('link-'+i).value||'NaN')+([5,6].includes(i)?100:0));
    a.push(1+2*Number(el('link-10')?.value??0)+8*Number(el('link-11')?.value??0));
    return validateLink(a);
  }
  function stage(data){
-   store(validateLink(data));
+   store(validateLink(data));unsaved=true;
    if(!bound)return;
-   if(bound.capability.link!==2&&(data[1]>2||data[10]!==1)){notify('Requires RC9.26');return;}
+   if(unsupported(data)){dirty=bound.linkEdited=true;notify('Requires RC9.26');return;}
    values=[...data];dirty=true;bound.linkEdited=true;mount(language==='ru');
    el('link-panel').open=true;el('link-save').disabled=true;document.getElementById('save-all').disabled=true;
    el('link-note').textContent=language==='ru'?'Черновик загружен. Сначала примените изменения.':'Draft loaded. Preview before saving.';paint();
  }
 
- if(!root?.querySelector)return;
  let bound,values,dirty=false,samples=[],timer,watch=false,loading=false,language;
  const el=id=>root.querySelector('#'+id);
  function mount(ru){
@@ -58,9 +111,9 @@ export function attachLink(root,session,run,notify,monitor){
   const row=el('link-apply').parentNode;
   if(advanced)el('link-panel').insertAdjacentHTML('beforeend','<p class="hint">'+t('Sync local date after LEFT restarts. Four dated records. Key counts by position reset on reboot.','После перезапуска LEFT сверьте дату. Хранятся 4 даты. Карта нажатий сбрасывается при перезапуске.')+'</p>');
   const button=(id,name,action)=>{const b=document.createElement('button');b.id=id;b.textContent=name;b.onclick=action;row.append(b);};
-  button('link-draft',t('Restore draft','Из черновика'),()=>{if(draft)stage(draft);});
+  button('link-draft',t('Restore draft','Из черновика'),()=>{if(draft){remember();stage(draft);run(async()=>{});}});
   button('link-discard',t('Discard edits','Отменить правки'),()=>{
-    values=[...bound.linkSettings];dirty=false;bound.linkEdited=false;store(bound.linkUnsaved?values:null);
+    remember();if(bound.linkChanged){bound.linkChanged=false;bound.linkUnsaved=false;}unsaved=!!bound.linkUnsaved;values=[...bound.linkSettings];dirty=false;bound.linkEdited=false;store(bound.linkUnsaved?values:null);
     mount(ru);paint();notify(t('Showing last read RAM settings','Показаны настройки из ОЗУ'));
     run(async()=>{});
   });
@@ -76,13 +129,17 @@ export function attachLink(root,session,run,notify,monitor){
     if(choices)choices.forEach((v,j)=>field.add(new Option(v,String(j))));
     else {field.type='number';field.min=i<5?0:-100;field.max=100;field.step=1;}
     field.value=String(i===10?(values[10]>>1)&3:i===11?values[10]>>3:values[i]-([5,6].includes(i)?100:0));
-    field.oninput=()=>{try{store(fields());}catch{}dirty=true;bound.linkEdited=true;el('link-save').disabled=true;document.getElementById('save-all').disabled=true;el('link-note').textContent=t('Preview changes before saving.','Сначала примените изменения.');};
+    field.oninput=()=>{
+      try{const next=fields();remember();values=next;store(next);}
+      catch{notify(t('Invalid setting','Некорректное значение'));}
+      unsaved=true;dirty=true;bound.linkEdited=true;el('link-save').disabled=true;document.getElementById('save-all').disabled=true;el('link-note').textContent=storageWarning||t('Preview changes before saving.','Сначала примените изменения.');};
     label.append(field);el('link-fields').append(label);
   });
   el('link-apply').onclick=()=>{
    let next;try{next=fields();}catch{notify(t('Check numeric ranges','Проверьте диапазоны'));return;}
    const c=bound;
-   run(async()=>{await c.previewLink(next);if(session()!==c)return;
+   if(c.linkChanged&&!globalThis.confirm(t('Settings changed on keyboard. Preview these local values anyway?','Настройки изменились на клавиатуре. Применить местные значения?')))return;
+   run(async()=>{await c.previewLink(next);c.linkChanged=false;if(session()!==c)return;
      values=next;store(next);dirty=false;c.linkEdited=false;c.linkUnsaved=true;
      el('link-note').textContent=t('In RAM. Use Save all to keep.','В ОЗУ. Для записи выберите «Сохранить всё».');notify(el('link-note').textContent);});
   };
@@ -103,12 +160,19 @@ export function attachLink(root,session,run,notify,monitor){
     for(const d of data.days)rows.push([d.date,d.presses,d.chars,d.seconds+' s',d.peak].join('   '));
     rows.push(ru?'Последние события линии':'Recent wire events',...data.errors.map(e=>(labels[e.code]||e.code)+' · '+e.age+' s'));
     rows.push(ru?'Текущая сессия · физические нажатия':'Session · physical presses');
+    const map=activityMap(board,data.heat);
+    const share=n=>map.total?(100*n/map.total).toFixed(1)+'%':'0%';
+    rows.push('LEFT '+map.left+' ('+share(map.left)+')   RIGHT '+map.right+' ('+share(map.right)+')');
+    rows.push((ru?'Не использовано · ':'Unused · ')+map.keys.filter(p=>!p.n).length+'/60');
     el('link-days').textContent=rows.join('\n');
     const heat=el('link-heat'),max=Math.max(1,...data.heat);
     heat.replaceChildren();
-    for(let row=0;row<5;row++)for(let col=0;col<12;col++){
-      const n=data.heat[(row+(col>=6?5:0))*6+(col<6?col:11-col)];
-      const cell=document.createElement('span');cell.textContent=String(n);
+    for(const {x,y,matrix,n,encoder} of map.keys){
+      const cell=document.createElement('span');
+      cell.textContent=(encoder?'◉ ':'')+n;
+      cell.title=matrix.join(',')+' · '+n+' · '+share(n);
+      cell.setAttribute('aria-label',cell.title);
+      cell.style.left=x/240*100+'%';cell.style.top=(y-7)/70*100+'%';
       cell.style.background='rgba(34,184,153,'+(.06+.7*Math.sqrt(n/max))+')';
       heat.append(cell);
     }
@@ -130,6 +194,11 @@ export function attachLink(root,session,run,notify,monitor){
     'RIGHT → TRRS '+s.wireFirstPresses+'   BLE '+m.radioFirst+'   CRC/invalid '+m.crcOrInvalid+'   timeout '+m.timeouts,
     'Scan max L/R µs   '+m.scanMaxUs+' / '+(m.rightMaxUs??'—')+'   Stack L/R B   '+(m.stackBytes??'—')+' / '+(m.rightStackBytes??'—'),
     'UART '+m.counters.uart+'   DMA '+m.counters.dmaStop+'   late '+m.counters.late+'   clock '+m.counters.clock];
+  if(m.frames){
+    const f=m.frames;
+    lines.push('TRRS RX '+f.physical+'   OK '+f.accepted+'   DUP '+f.duplicate+'   DROP '+f.rejected,
+      'Fallback '+f.fallback+'   Errors '+f.errors+'   Pending '+f.pending);
+  }
   el('link-info').textContent=lines.join('\n');
   const g=el('link-graph').getContext('2d');g.fillStyle='#101822';g.fillRect(0,0,650,76);
   samples.forEach((q,i)=>{g.fillStyle=q==null?'#62778a':q>=80?'#43d9b8':'#f3af54';const h=q==null?2:2+q*.68;g.fillRect(5+i*10.65,73-h,8,h);});
@@ -151,19 +220,57 @@ export function attachLink(root,session,run,notify,monitor){
   root.hidden=!c;
   if(!c){bound=null;watch=false;clearTimeout(timer);return;}
   const lang=document.documentElement.lang;
+  if(bound===c&&c.linkChanged&&!dirty&&!c.linkUnsaved){
+    values=[...c.linkSettings];c.linkChanged=false;mount(lang==='ru');
+  }
   if(bound!==c||(!dirty&&lang!==language)){
-   if(bound!==c){values=[...c.linkSettings];samples=[c.linkStats.quality];watch=false;dirty=false;}
+   if(bound!==c){
+     dirty=!!draft&&(unsaved||JSON.stringify(draft)!==JSON.stringify(c.linkSettings));
+     c.linkEdited=dirty;
+     if(dirty)unsaved=true;
+     values=[...(dirty&&!(c.capability.link===1&&(draft[1]>2||draft[10]!==1))?draft:c.linkSettings)];samples=[c.linkStats.quality];watch=false;
+   }
    bound=c;language=lang;mount(lang==='ru');
   }
   for(const field of root.querySelectorAll('input,select,button'))field.disabled=busy;
+  if(dirty){
+    document.getElementById('save-all').disabled=true;
+    el('link-note').textContent=storageWarning||(lang==='ru'?'Черновик. Примените или отмените правки.':'Draft pending. Preview or discard edits.');
+  }
+  if(dirty&&unsupported(draft)){
+    el('link-apply').disabled=true;
+    el('link-note').textContent='Draft requires RC9.26. Export or discard it.';
+  }
+  if(c.linkChanged&&c.linkUnsaved){
+    c.linkEdited=dirty=true;
+    document.getElementById('save-all').disabled=true;
+    el('link-note').textContent=lang==='ru'?'Параметры на клавиатуре изменились. Примените или отмените правки.':'Keyboard settings changed. Preview or discard edits.';
+  }
   el('link-save').disabled=busy||dirty||document.getElementById('save-all').disabled;
   if(!dirty&&!c.linkUnsaved){
-    if(c.linkSaved){store(null);c.linkSaved=false;}
-    el('link-note').textContent=draft?(lang==='ru'?'Есть черновик. Загрузите его вручную.':'A draft is available. Restore manually.'):'';
+    if(c.linkSaved){
+      if(unsaved&&JSON.stringify(draft)===JSON.stringify(c.linkSettings)){store(null);unsaved=false;}
+      c.linkSaved=false;
+    }
+    el('link-note').textContent=storageWarning?storageWarning:draft?(lang==='ru'?'Есть черновик. Загрузите его вручную.':'A draft is available. Restore manually.'):'';
   }
   if(!busy)paint();
  };
  update.stage=stage;
- update.export=()=>bound?fields():draft??undefined;
+ update.select=select;
+ update.pending=()=>unsaved;
+ update.snapshot=()=>({projectName,draft,unsaved,values:bound?values:undefined,dirty});
+ update.restore=entry=>{
+   if(!entry||entry.projectName!==projectName)return;
+   if(JSON.stringify(entry.draft)!==JSON.stringify(draft))store(entry.draft);
+   unsaved=entry.unsaved;
+   if(!bound)return;
+   values=[...(entry.values??(entry.unsaved?entry.draft:null)??bound.linkSettings)];
+   dirty=entry.dirty||(!entry.values&&entry.unsaved)||JSON.stringify(values)!==JSON.stringify(bound.linkSettings);
+   bound.linkEdited=dirty;
+   mount(language==='ru');
+ };
+ select('');
+ update.export=()=>bound&&!unsupported(draft)?fields():draft??undefined;
  return update;
 }

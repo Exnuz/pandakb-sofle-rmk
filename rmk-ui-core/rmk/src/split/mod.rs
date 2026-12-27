@@ -235,6 +235,9 @@ pub(crate) enum SplitMessage {
         frame: [u8; 6],
         history: [u8; 8],
     },
+    // RC9.31 wire-only control barrier. Never sent to a legacy RIGHT.
+    WireOpen(u32),
+    WireReady(u32),
 }
 
 // -----------------------------------------------------------------------

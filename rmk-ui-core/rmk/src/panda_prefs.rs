@@ -1,4 +1,4 @@
-//! RC9.13 settings. The last 16 bytes live in LEFT's progress journal.
+//! RC9.13 settings. Migrates the legacy progress journal on first full save.
 use crate::{panda_input as input, panda_stats as stats, panda_system as sys};
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 const DEFAULT: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 255, 0, 1, 2, 3, 4, 5, 6, 7];
@@ -31,6 +31,9 @@ fn install(data: [u8; 16]) {
         dest.store(v, Relaxed);
     }
     READY.store(true, Relaxed);
+}
+pub(crate) fn page_mask(data: [u8; 16]) -> u8 {
+    if valid(&data) { data[7] } else { DEFAULT[7] }
 }
 pub fn restore_extra(data: [u8; 16]) {
     install(if valid(&data) { data } else { DEFAULT });
@@ -71,11 +74,6 @@ pub fn receive_right(bits: u16) {
         crate::panda_lighting::wake();
     }
 }
-pub fn commit_extra() {
-    stats::set_gesture_rate(sys::GESTURE_RATE.load(Relaxed));
-    stats::set_options(extra());
-    stats::set_link(crate::panda_link::settings());
-}
 pub fn export() -> [u8; 28] {
     let mut v = [0; 28];
     v[..12].copy_from_slice(&[
@@ -95,8 +93,9 @@ pub fn export() -> [u8; 28] {
     v[12..].copy_from_slice(&extra());
     v
 }
-pub fn apply(v: &[u8]) -> bool {
-    if v.len() != 28
+pub fn valid_settings(v: &[u8]) -> bool {
+    if !stats::options_ready()
+        || v.len() != 28
         || v[3] == 0
         || v[..12]
             .iter()
@@ -106,9 +105,13 @@ pub fn apply(v: &[u8]) -> bool {
         return false;
     }
     let data = v[12..].try_into().unwrap();
-    if !valid(&data) {
+    valid(&data)
+}
+pub fn apply(v: &[u8]) -> bool {
+    if !valid_settings(v) {
         return false;
     }
+    let data = v[12..].try_into().unwrap();
     if v == export() {
         return true;
     }
@@ -124,12 +127,10 @@ pub fn apply(v: &[u8]) -> bool {
     input::GEAR.store(v[9], Relaxed);
     input::SCROLL.store(v[10], Relaxed);
     input::ACCEL.store(v[11] != 0, Relaxed);
+    let previous_mask = extra()[7];
     install(data);
-    let page = stats::snapshot(embassy_time::Instant::now().as_millis() as u32)
-        .page
-        .min(7);
-    if data[7] & (1 << page) == 0 {
-        stats::set_page(0);
+    if previous_mask != data[7] {
+        stats::preview_page();
     }
     sys::mark_dirty();
     crate::panda_ui::touch();

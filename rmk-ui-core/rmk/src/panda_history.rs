@@ -16,6 +16,7 @@ struct HistoryLink {
     live: Image,
     staging: Image,
     parts: u8,
+    started: u32,
     updated: u32,
 }
 
@@ -32,8 +33,17 @@ impl HistoryLink {
         if index > 1 || epoch == 0 || period > 2 {
             return;
         }
-        if self.parts != 0 && now.wrapping_sub(self.updated) > 3000 {
+        // A fresh first half must survive expiry of the previous live image.
+        // A completed pair stays protected against replay for its live TTL.
+        let since = if self.parts == 3 {
+            self.updated
+        } else {
+            self.started
+        };
+        if self.parts != 0 && now.wrapping_sub(since) > 3000 {
             self.parts = 0;
+        }
+        if self.live.epoch != 0 && now.wrapping_sub(self.updated) > 3000 {
             self.live.epoch = 0;
         }
         if self.parts == 0 || self.staging.epoch != epoch {
@@ -47,9 +57,7 @@ impl HistoryLink {
                 ..Image::default()
             };
             self.parts = 0;
-            if self.live.epoch == 0 {
-                self.updated = now;
-            }
+            self.started = now;
         }
         if self.parts == 3 || self.staging.average != average || self.staging.period != period {
             return;
@@ -74,6 +82,7 @@ static LINK: Mutex<CriticalSectionRawMutex, RefCell<HistoryLink>> =
         live: EMPTY,
         staging: EMPTY,
         parts: 0,
+        started: 0,
         updated: 0,
     }));
 
@@ -123,4 +132,25 @@ pub fn read(now: u32, period: u8) -> Option<([u8; 30], u16)> {
 }
 pub fn reset() {
     LINK.lock(|v| *v.borrow_mut() = HistoryLink::default());
+}
+
+#[test]
+fn graph_pair_has_independent_live_and_assembly_deadlines() {
+    for base in [0u32, u32::MAX - 3000] {
+        let mut h = HistoryLink::default();
+        let at = |ms| base.wrapping_add(ms);
+        h.receive(at(0), 0, 65535, [1; 15], 1, 0);
+        h.receive(at(0), 1, 65535, [2; 15], 1, 0);
+        h.receive(at(2990), 0, 1, [3; 15], 2, 0);
+        h.receive(at(3010), 1, 1, [4; 15], 2, 0);
+        assert_eq!(
+            (h.live.epoch, h.live.samples[0], h.live.samples[29]),
+            (1, 3, 4)
+        );
+        h.receive(at(3020), 1, 2, [5; 15], 3, 0);
+        h.receive(at(6021), 0, 2, [6; 15], 3, 0);
+        assert_eq!(h.live.epoch, 0);
+        h.receive(at(6022), 1, 2, [7; 15], 3, 0);
+        assert_eq!(h.live.samples[29], 7);
+    }
 }

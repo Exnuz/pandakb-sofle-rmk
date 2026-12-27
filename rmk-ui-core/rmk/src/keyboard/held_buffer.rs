@@ -37,9 +37,10 @@ impl HeldBuffer {
         }
     }
 
-    pub fn consume_chord(&mut self, actions: &[KeyAction]) {
-        self.keys
-            .retain(|item| item.state != KeyState::WaitingCombo || !actions.contains(&item.action));
+    pub fn consume_chord(&mut self, sources: &[Option<KeyboardEventPos>]) {
+        self.keys.retain(|item| {
+            item.state != KeyState::WaitingCombo || !sources.contains(&Some(item.event.pos))
+        });
     }
 
     /// Synthetic releases may only unwind a previously reported hold.

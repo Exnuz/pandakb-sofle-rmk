@@ -541,7 +541,7 @@ impl Frame {
         } else if let Some(value) = m.battery {
             write!(text, "{}%", value.min(100)).ok();
         } else {
-            text.push_str("--%").ok();
+            text.push_str("--").ok();
         }
         self.text(&text, 32 - Self::text_width(&text, 1), 1, 1, true);
     }
@@ -572,7 +572,9 @@ impl Frame {
         self.pair("RGB", &text, 21);
         self.rect(0, 29, 32, 1, true);
         text.clear();
-        if d.usb[1] {
+        if !s.split_connected && !s.wired_active {
+            text.push_str("OFF").ok();
+        } else if d.usb[1] {
             text.push_str("USB").ok();
         } else if let Some(v) = s.right_battery {
             write!(text, "{}%", v.min(100)).ok();
@@ -859,19 +861,21 @@ impl Frame {
                 } else if let Some(value) = m.battery {
                     write!(text, "{}%", value.min(100)).ok();
                 } else {
-                    text.push_str("--%").ok();
+                    text.push_str("--").ok();
                 }
                 self.center(&text, 40, 2);
                 self.voltage("L", s.diagnostics.mv[0], 54);
                 self.rect(0, 63, 32, 1, true);
                 self.pair("R", "VDDH", 68);
                 text.clear();
-                if s.diagnostics.usb[1] {
+                if !s.split_connected && !s.wired_active {
+                    text.push_str("OFF").ok();
+                } else if s.diagnostics.usb[1] {
                     text.push_str("USB").ok();
                 } else if let Some(value) = s.right_battery {
                     write!(text, "{}%", value.min(100)).ok();
                 } else {
-                    text.push_str("--%").ok();
+                    text.push_str("--").ok();
                 }
                 self.center(&text, 78, 2);
                 self.voltage("R", s.diagnostics.mv[1], 92);

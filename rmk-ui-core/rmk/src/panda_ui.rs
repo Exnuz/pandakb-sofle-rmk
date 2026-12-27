@@ -439,24 +439,21 @@ pub async fn select() {
             0..=5 => open(choice + 6),
             6 => {
                 sys::SAVE_STATE.store(3, Relaxed);
-                let revision = sys::settings_revision();
-                let settings = crate::panda_persist::save().await;
-                let stats = crate::panda_persist::save_stats().await;
-                if settings && stats {
-                    sys::mark_saved_if(revision);
-                } else {
+                let system = sys::SYS_REV.load(Relaxed);
+                let rgb = crate::panda_colors::REVISION.load(Relaxed);
+                let saved = crate::panda_persist::save_all(system, rgb).await;
+                let changed = system != sys::SYS_REV.load(Relaxed)
+                    || rgb != crate::panda_colors::REVISION.load(Relaxed);
+                if !saved || changed {
                     sys::SAVED.store(false, Relaxed);
                 }
                 sys::SAVE_STATE.store(
-                    if settings && sys::settings_revision() != revision {
+                    if changed {
                         6
+                    } else if saved {
+                        1
                     } else {
-                        match (settings, stats) {
-                            (true, true) => 1,
-                            (false, false) => 2,
-                            (true, false) => 4,
-                            (false, true) => 5,
-                        }
+                        2
                     },
                     Relaxed,
                 );
