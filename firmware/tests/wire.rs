@@ -3,7 +3,12 @@
 mod codec;
 use codec::*;
 
-const SNAP: Snapshot = (65535, 0x3fff_ffff, 123, [0, 29, 255]);
+const SNAP: Snapshot = (
+    65535,
+    0x3fff_ffff,
+    123,
+    [0, 29, 255, 255, 255, 255, 255, 255],
+);
 
 #[test]
 fn ack_requires_recent_matching_send_even_across_wrap() {
@@ -32,7 +37,7 @@ fn no_disconnected_or_unrelated_peer() {
     let response = reply(0, SNAP);
     assert_eq!(read_reply(&response, 65535, 123), None);
     assert_eq!(read_reply(&response, 0, 124), None);
-    assert_eq!(read_reply(&reply(0, (0, 0, 0, [255; 3])), 0, 0), None);
+    assert_eq!(read_reply(&reply(0, (0, 0, 0, [255; 8])), 0, 0), None);
 }
 
 #[test]
@@ -51,7 +56,10 @@ fn reject_every_single_bit_corruption() {
 
 #[test]
 fn invalid_matrix_or_history_rejected_even_with_good_crc() {
-    for snap in [(3, 3 << 30, 123, [255; 3]), (3, 0, 123, [1, 32, 4])] {
+    for snap in [
+        (3, 3 << 30, 123, [255; 8]),
+        (3, 0, 123, [1, 32, 4, 255, 255, 255, 255, 255]),
+    ] {
         assert!(read_reply(&reply(5, snap), 5, 123).is_none());
     }
 }
@@ -91,7 +99,7 @@ fn discovery_never_applies_unbound_control_or_ack() {
 fn fixed_width_payload_crc_covers_both_directions_and_encoder_markers() {
     let payload = core::array::from_fn(|i| (i * 7) as u8);
     for marker in [30u8, 31] {
-        let snap = (44, 1 << marker, 2, [marker, 14, marker]);
+        let snap = (44, 1 << marker, 2, [marker, 14, marker, 3, 6, 9, 12, 15]);
         let a = long_query(78, 2, true, payload);
         let b = long_reply(78, snap, payload);
         assert!(is_long(LONG_PULSE));
@@ -99,7 +107,7 @@ fn fixed_width_payload_crc_covers_both_directions_and_encoder_markers() {
         assert_eq!(read_query(&a, 2), Some((78, true)));
         assert_eq!(read_reply(&b, 78, 2), Some(snap));
         assert_eq!(a[6..6 + CONTROL], payload);
-        assert_eq!(b[14..14 + CONTROL], payload);
+        assert_eq!(b[19..19 + CONTROL], payload);
         let short: [u8; QUERY] = a[..QUERY].try_into().unwrap();
         assert_eq!(read_query(&short, 2), None);
         for i in 0..a.len() * 8 {
@@ -150,4 +158,38 @@ fn adaptive_idle_and_recovery() {
     assert!(!c.ack(3));
     assert_eq!(c.finish(true, 0, false), 1);
     assert!(!c.degraded());
+}
+
+#[test]
+fn compact_input_never_starved_by_busy_control_and_idle_feedback_is_bounded() {
+    for (policy, period) in [(0, 80), (1, 40), (2, 150)] {
+        assert!(!control_slot(0, false, true, false, 600, policy));
+        assert!(!control_slot(1, true, true, false, 600, policy));
+        assert!(!control_slot(1, false, false, false, period - 1, policy));
+        assert!(control_slot(1, false, false, false, period, policy));
+        assert!(control_slot(1, false, true, false, 0, policy));
+        assert!(!control_slot(1, false, true, true, period + 100, policy));
+    }
+    assert_eq!(delay_ms(1, false, 0), 1);
+    assert_eq!(delay_ms(23, true, 1), 4);
+    assert_eq!(delay_ms(1, false, 2), 3);
+    assert_eq!(delay_ms(23, true, 2), 32);
+    assert_eq!(delay_ms(2000, true, 2), 4000);
+    assert_eq!(delay_ms(750, true, 2), 750);
+    assert!(duration(QUERY + REPLY) < duration(LONG_QUERY + LONG_REPLY));
+    assert!(duration(LONG_QUERY + LONG_REPLY) + LONG_PULSE + TURN_US * 2 + 32_000 < 78_000);
+}
+#[test]
+fn cable_diagnostics_distinguish_absence_fault_loss_and_recovery() {
+    let mut state = WireState::default();
+    assert!(!state.known());
+    assert_eq!(state.status(0, 1, false), 0);
+    assert_eq!(state.status(1, 0, false), 1);
+    assert_eq!(state.status(10, 0, true), 2);
+    assert!(state.known());
+    assert_eq!(state.status(20, 1, false), 2);
+    assert_eq!(state.status(31, 2, false), 4);
+    assert_eq!(state.status(110, 1, false), 3);
+    assert_eq!(state.status(204, 0, true), 2);
+    assert_eq!(state.status(213, 3, false), 6);
 }

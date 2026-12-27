@@ -333,7 +333,8 @@ pub fn frame_key(left: bool, m: &Model, s: &SystemModel, tick: u64) -> FrameKey 
     } else if screen == 1 {
         significant.diagnostics = Diagnostics {
             screen,
-            usb: s.diagnostics.usb,
+            usb: [false, s.diagnostics.usb[1]],
+            mv: s.diagnostics.mv,
             ..Default::default()
         };
     } else if screen == 2 {
@@ -391,7 +392,7 @@ pub fn frame_key(left: bool, m: &Model, s: &SystemModel, tick: u64) -> FrameKey 
     FrameKey {
         left,
         values: [
-            if speed || screen == 1 { m.wpm } else { 0 },
+            if speed { m.wpm } else { 0 },
             if show_tiles { m.layer as u16 } else { 0 },
             if show_tiles { m.mods as u16 } else { 0 },
             if show_tiles { m.leds as u16 } else { 0 },
@@ -535,10 +536,12 @@ impl Frame {
             self.rect(0, 7, s.route_progress.min(16) as i16, 1, true);
         }
         let mut text = heapless::String::<5>::new();
-        if let Some(value) = m.battery {
+        if m.usb {
+            text.push_str("USB").ok();
+        } else if let Some(value) = m.battery {
             write!(text, "{}%", value.min(100)).ok();
         } else {
-            text.push_str(if m.usb { "USB" } else { "--%" }).ok();
+            text.push_str("--%").ok();
         }
         self.text(&text, 32 - Self::text_width(&text, 1), 1, 1, true);
     }
@@ -560,29 +563,24 @@ impl Frame {
     fn compact(&mut self, m: &Model, s: &SystemModel) {
         let d = s.diagnostics;
         let mut text = heapless::String::<10>::new();
-        write!(text, "{}", m.wpm.min(999)).ok();
-        self.pair("WPM", &text, 12);
-        text.clear();
-        write!(text, "{}%", m.brightness.min(100)).ok();
+        self.voltage("L", d.mv[0], 12);
+        if m.brightness == 0 {
+            text.push_str("OFF").ok();
+        } else {
+            write!(text, "{}%", m.brightness.min(100)).ok();
+        }
         self.pair("RGB", &text, 21);
         self.rect(0, 29, 32, 1, true);
         text.clear();
-        if let Some(v) = s.right_battery {
+        if d.usb[1] {
+            text.push_str("USB").ok();
+        } else if let Some(v) = s.right_battery {
             write!(text, "{}%", v.min(100)).ok();
         } else {
             text.push_str("--").ok();
         }
         self.pair("R", &text, 34);
-        self.pair(
-            "VBUS",
-            match d.usb {
-                [true, true] => "L+R",
-                [true, false] => "L",
-                [false, true] => "R",
-                _ => "--",
-            },
-            43,
-        );
+        self.voltage("R", d.mv[1], 43);
         self.rect(0, 53, 32, 1, true);
     }
     fn diagnostic(&mut self, s: &SystemModel) {
@@ -648,7 +646,7 @@ impl Frame {
             1,
         );
     }
-    fn home_left(&mut self, m: &Model, s: &SystemModel, tick: u64) {
+    fn home_left(&mut self, m: &Model, s: &SystemModel, _key: &FrameKey) {
         match s.diagnostics.screen() {
             2 => {
                 self.diagnostic(s);
@@ -656,7 +654,7 @@ impl Frame {
             }
             1 => self.compact(m, s),
             #[cfg(not(feature = "no-pet"))]
-            _ => companion::draw(self, companion::pose(m, s, tick)),
+            _ => companion::draw(self, _key.pose),
             #[cfg(feature = "no-pet")]
             _ => self.compact(m, s),
         }
@@ -854,9 +852,11 @@ impl Frame {
                 return;
             }
             7 => {
-                self.pair("L", if s.diagnostics.usb[0] { "USB" } else { "-" }, 30);
+                self.pair("L", "VDDH", 30);
                 let mut text = heapless::String::<5>::new();
-                if let Some(value) = m.battery {
+                if s.diagnostics.usb[0] {
+                    text.push_str("USB").ok();
+                } else if let Some(value) = m.battery {
                     write!(text, "{}%", value.min(100)).ok();
                 } else {
                     text.push_str("--%").ok();
@@ -864,9 +864,11 @@ impl Frame {
                 self.center(&text, 40, 2);
                 self.voltage("L", s.diagnostics.mv[0], 54);
                 self.rect(0, 63, 32, 1, true);
-                self.pair("R", if s.diagnostics.usb[1] { "USB" } else { "-" }, 68);
+                self.pair("R", "VDDH", 68);
                 text.clear();
-                if let Some(value) = s.right_battery {
+                if s.diagnostics.usb[1] {
+                    text.push_str("USB").ok();
+                } else if let Some(value) = s.right_battery {
                     write!(text, "{}%", value.min(100)).ok();
                 } else {
                     text.push_str("--%").ok();
@@ -946,12 +948,17 @@ impl Frame {
         Self::draw_with_system(left, m, &SystemModel::default(), tick)
     }
     pub fn draw_with_system(left: bool, m: &Model, s: &SystemModel, tick: u64) -> Self {
+        Self::draw_keyed(m, s, tick, &frame_key(left, m, s, tick))
+    }
+    /// Reuse the pose computed during the cache check for this exact frame.
+    pub fn draw_keyed(m: &Model, s: &SystemModel, tick: u64, key: &FrameKey) -> Self {
+        let left = key.left;
         let mut f = Self::new();
         f.header(m, s);
         if m.page != 0 {
             f.menu(m, s, tick);
         } else if left {
-            f.home_left(m, s, tick);
+            f.home_left(m, s, key);
         } else if s.split_connected || s.control_ready {
             statistics::draw(&mut f, m, s);
         } else {

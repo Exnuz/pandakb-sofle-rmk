@@ -77,7 +77,7 @@ pub(crate) fn try_send_hid_report(report: Report) {
     }
 }
 
-/// Drain the previous host's queue and release its keyboard and mouse buttons.
+/// Drain the previous host's queue and release all four HID report families.
 pub(crate) fn clear_and_release_report_channel(transport: ConnectionType) {
     if let Some(ch) = report_channel(transport) {
         ch.clear();
@@ -85,6 +85,8 @@ pub(crate) fn clear_and_release_report_channel(transport: ConnectionType) {
         let _ = ch.try_send(Report::MouseReport(usbd_hid::descriptor::MouseReport {
             buttons: 0, x: 0, y: 0, wheel: 0, pan: 0,
         }));
+        let _ = ch.try_send(Report::MediaKeyboardReport(usbd_hid::descriptor::MediaKeyboardReport { usage_id: 0 }));
+        let _ = ch.try_send(Report::SystemControlReport(usbd_hid::descriptor::SystemControlReport { usage_id: 0 }));
     }
 }
 

@@ -141,7 +141,8 @@ class ProvenanceTests(unittest.TestCase):
 
     def test_custom_keycode_order_preserves_existing_layouts(self):
         keys = json.loads((Path(__file__).resolve().parents[1] / 'firmware/vial.json').read_text(encoding='utf-8'))['customKeycodes']
-        self.assertEqual(len(keys), 34)
+        self.assertEqual(len(keys), 35)
+        self.assertEqual(keys[34]['name'], 'OLED Next')
         self.assertEqual([keys[i]['name'] for i in [0, 8, 16, 26, 30, 31, 32, 33]],
                          ['BT1', 'Dongle', 'Menu', 'Reserved 26', 'Profile +', 'Profile -', 'Stat Next', 'Stat Prev'])
 

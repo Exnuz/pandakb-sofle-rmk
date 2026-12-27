@@ -300,7 +300,8 @@ pub(crate) async fn run_peripheral_session<
         #[cfg(feature = "host_lock")]
         let mut pressed =
             MatrixState::new(matrix_config.rows as usize, matrix_config.cols as usize);
-        set_peripheral_connected(id, true);
+        // The wire remains the control transport through GATT discovery.
+        // The negotiated manager publishes connected only after Hello/Start.
         if let Err(e) = run_central_manager_task(
             id,
             stack,

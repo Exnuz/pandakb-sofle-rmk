@@ -17,6 +17,7 @@ def main():
         [sys.executable, 'tools/test_dfu.py'],
         [sys.executable, 'tools/colors/tests/test_server.py'],
         ['cargo', '+1.99.1', 'test', '--locked', '--manifest-path', 'firmware/tests/Cargo.toml', '--tests'],
+        ['cargo', '+1.99.1', 'test', '--locked', '--manifest-path', 'firmware/tests/Cargo.toml', '--features', 'fast-wire', '--test', 'wire'],
         ['cargo', '+1.99.1', 'run', '--locked', '--manifest-path', 'firmware/tests/Cargo.toml', '--bin', 'verify'],
         ['node', '--test', *[str(p.relative_to(ROOT)) for p in sorted((ROOT / 'tools/colors/tests').glob('*.test.mjs'))]],
     ]

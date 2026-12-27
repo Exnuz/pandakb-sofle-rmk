@@ -11,6 +11,7 @@ license = "MIT"
 
 [features]
 no-pet = []
+fast-wire = []
 
 [dependencies]
 embedded-graphics = "0.8"

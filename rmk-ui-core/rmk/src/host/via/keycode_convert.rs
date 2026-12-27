@@ -90,7 +90,8 @@ pub(crate) fn to_via_keycode(key_action: KeyAction) -> u16 {
                     0
                 }
             },
-            Action::User(id @ 0..=33) => (id as u16) | 0x7E00,
+            Action::User(id @ 192..=223) => 0x52C0 | u16::from(id - 192),
+            Action::User(id @ 0..=34) => (id as u16) | 0x7E00,
             Action::Light(action) => crate::panda_lighting::to_keycode(action).unwrap_or(0),
             _ => {
                 warn!("Action: {:?} in vial is not supported yet", a);
@@ -140,6 +141,10 @@ pub(crate) fn to_via_keycode(key_action: KeyAction) -> u16 {
             0
         }
     }
+}
+
+pub(crate) fn dance_action_supported(code: u16) -> bool {
+    code == 0 || matches!(from_via_keycode(code), KeyAction::Single(_) | KeyAction::Tap(_))
 }
 
 /// Convert via keycode to KeyAction.
@@ -201,9 +206,8 @@ pub(crate) fn from_via_keycode(via_keycode: u16) -> KeyAction {
             KeyAction::Single(Action::OneShotModifier(m))
         }
         0x52C0..=0x52DF => {
-            // TODO: Layer tap toggle
-            warn!("Layer tap toggle {:#X} not supported", via_keycode);
-            KeyAction::No
+            // Internal range reserved for TT(layer). Preserves storage ABI.
+            KeyAction::Single(Action::User(192 + (via_keycode as u8 & 31)))
         }
         0x52E0..=0x52FF => {
             // Persistent default layer (PDF)
@@ -283,7 +287,7 @@ pub(crate) fn from_via_keycode(via_keycode: u16) -> KeyAction {
             );
             KeyAction::No
         }
-        0x7E00..=0x7E21 => {
+        0x7E00..=0x7E22 => {
             // QK_KB_N, aka UserN
             KeyAction::Single(Action::User(via_keycode as u8))
         }

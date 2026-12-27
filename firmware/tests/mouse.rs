@@ -132,3 +132,22 @@ fn duplicate_mouse_buttons_keep_drag_until_last_release() {
         assert_eq!(state.report.buttons, 0);
     }
 }
+
+#[test]
+fn relative_mouse_axes_are_not_repeated_by_clicks_or_other_category() {
+    use rmk_types::keycode::HidKeyCode::*;
+    let mut m = mouse::MouseState::new();
+    let config = config::MouseKeyConfig::default();
+    m.process(MouseWheelUp, true, &config);
+    m.process(MouseLeft, true, &config);
+    assert_ne!(m.event_report(MouseLeft).x, 0);
+    assert_eq!(m.event_report(MouseLeft).wheel, 0);
+    assert_eq!(m.event_report(MouseWheelUp).x, 0);
+    assert_ne!(m.event_report(MouseWheelUp).wheel, 0);
+    for pressed in [true, false] {
+        m.process(MouseBtn1, pressed, &config);
+        let r = m.event_report(MouseBtn1);
+        assert_eq!((r.x, r.y, r.wheel, r.pan), (0, 0, 0, 0));
+        assert_eq!(r.buttons, u8::from(pressed));
+    }
+}

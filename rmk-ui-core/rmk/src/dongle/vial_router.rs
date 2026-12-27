@@ -194,7 +194,11 @@ impl DongleRouter {
         self.fail_pending();
     }
 
-    pub(super) fn accept_reply(&self, report: VialReport) {
+    pub(super) fn accept_reply(&self, mut report: VialReport) {
+        if report[..3]==[2,0xb9,1] {
+            report[22..24].copy_from_slice(&crate::panda_link::stack_units().to_le_bytes());
+            report[24..26].copy_from_slice(&crate::panda_system::VERSION.to_le_bytes());
+        }
         if !self.link_connected.load(Ordering::Relaxed) {
             return;
         }
@@ -556,6 +560,24 @@ mod tests {
             router.to_keyboard.try_receive().is_err(),
             "and the request is not parked for whichever keyboard reconnects next"
         );
+    }
+
+    #[test]
+    fn receiver_enriches_only_the_reserved_diagnostics_tail() {
+        let router = DongleRouter::new();
+        router.link_up();
+        let mut req = [0; 32];
+        req[..2].copy_from_slice(&[2,0xb9]);
+        block_on(router.forward_report(req));
+        assert_eq!(router.to_keyboard.try_receive().unwrap(),req);
+        let mut reply=req;
+        reply[2]=1;
+        reply[21]=3;
+        router.accept_reply(reply);
+        let got=router.to_host.try_receive().unwrap();
+        assert_eq!(got[..22],reply[..22]);
+        assert_eq!(got[24..26],crate::panda_system::VERSION.to_le_bytes());
+        assert_eq!(got[22..24],crate::panda_link::stack_units().to_le_bytes());
     }
 
     #[test]

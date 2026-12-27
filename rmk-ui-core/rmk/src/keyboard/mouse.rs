@@ -294,6 +294,22 @@ impl MouseState {
         }
     }
 
+    /// Relative axes are impulses. A button or the other category must
+    /// never replay a previous movement or wheel delta.
+    pub fn event_report(&self, key: HidKeyCode) -> MouseReport {
+        let mut r = self.get_report();
+        let kind = MouseCategory::try_from(key);
+        if !matches!(kind, Ok(MouseCategory::Movement(_))) {
+            r.x = 0;
+            r.y = 0;
+        }
+        if !matches!(kind, Ok(MouseCategory::Wheel(_))) {
+            r.wheel = 0;
+            r.pan = 0;
+        }
+        r
+    }
+
     /// Return a copy of the current report with diagonal compensation applied.
     /// The internal `self.report` retains raw (uncompensated) axis values so that
     /// repeated recalculations do not shrink the non-repeated axis over time.

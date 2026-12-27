@@ -11,3 +11,12 @@ jobs:
         run: rustup toolchain install 1.99.1 --profile minimal
       - name: Runtime, editor and release regressions
         run: python3 tools/verify.py
+      - name: Install ARM build tools
+        run: |
+          rustup target add --toolchain 1.99.1 thumbv7em-none-eabihf
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libclang-dev binutils-arm-none-eabi gcc-arm-none-eabi libnewlib-arm-none-eabi
+      - name: Check LEFT, RIGHT and RECEIVER images and memory budgets
+        run: |
+          python3 tools/build_firmware.py
+          python3 tools/regression.py

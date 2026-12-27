@@ -134,6 +134,7 @@ impl NorFlash for Flash {
 }
 fn progress(n: u32) -> Progress {
     Progress {
+        days: Default::default(),
         physical: n.saturating_mul(2),
         total: n,
         lifetime_secs: n / 5,
@@ -323,7 +324,7 @@ fn journal_roundtrip_crc_marker_and_version() {
     let p = progress(u32::MAX);
     let bytes = journal::encode(p, u32::MAX);
     assert_eq!(journal::decode(&bytes), Some((u32::MAX, p)));
-    for index in 0..72 {
+    for index in 0..124 {
         let mut broken = bytes;
         broken[index] ^= 1;
         assert_eq!(journal::decode(&broken), None, "{index}");
@@ -334,7 +335,7 @@ fn journal_roundtrip_crc_marker_and_version() {
 }
 #[test]
 fn journal_power_loss_at_every_initial_commit_byte() {
-    for cut in 0..=4160 {
+    for cut in 0..=4224 {
         let mut flash = Flash::new();
         flash.budget = cut;
         let _ = block_on(journal::append(&mut flash, progress(1)));
@@ -358,7 +359,8 @@ fn interrupted_recycle_never_erases_latest_commit() {
         assert!(block_on(journal::append(&mut base, progress(n))).unwrap());
     }
     for cut in [
-        0, 1, 100, 2048, 4095, 4096, 4097, 4131, 4132, 4135, 4136, 4139, 4140, 4143, 4144,
+        0, 1, 100, 2048, 4095, 4096, 4097, 4131, 4132, 4135, 4136, 4139, 4140, 4143, 4144, 4172,
+        4219, 4220, 4221, 4222, 4223, 4224,
     ] {
         let mut flash = base.clone();
         flash.budget = cut;
@@ -613,4 +615,37 @@ fn journal_v3_migrates_v4_retains_link_on_xp_reset() {
     state.reset(25);
     assert_eq!(state.progress.link, old.link);
     assert_eq!(journal::decode(&journal::encode(old, 2)), Some((2, old)));
+}
+
+#[test]
+fn dated_counters_heatmap_and_v4_upgrade() {
+    let p = progress(33);
+    let mut bytes = journal::encode(p, 8);
+    bytes[29] = 4;
+    bytes[8..12].copy_from_slice(&56u32.to_le_bytes());
+    bytes[72..124].fill(255);
+    let crc = panda_record::crc(&[&bytes[4..12], &bytes[16..72]].concat());
+    bytes[12..16].copy_from_slice(&crc.to_le_bytes());
+    assert_eq!(journal::decode(&bytes), Some((8, p)));
+    let mut s = State::new();
+    s.restore(p);
+    s.key(9, 5, true, 0);
+    s.key(9, 5, true, 1);
+    assert_eq!(s.heat[59], 1);
+    assert!(!s.dated());
+    s.set_clock(20123, 86399000);
+    s.record(4, true, 2);
+    s.advance(1002);
+    assert_eq!(s.progress.days[1].chars, 1);
+    assert_eq!(s.progress.days[0].day, 20124);
+    s.key(0, 0, true, 1003);
+    s.record(6, true, 1004);
+    assert_eq!(s.progress.days[0].presses, 1);
+    assert_eq!(
+        journal::decode(&journal::encode(s.progress, 9)),
+        Some((9, s.progress))
+    );
+    s.reset(1010);
+    assert_eq!(s.heat, [0; 60]);
+    assert_eq!(s.progress.days[0].day, 20124);
 }

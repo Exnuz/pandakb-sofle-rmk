@@ -251,8 +251,12 @@ wire exchanges. An increase in TRRS first (RIGHT) confirms that the wire
 delivered new key presses before their BLE copies. The count resets on LEFT
 restart and wraps at 65536. Open Connection, screens & power to select Auto, BLE only or Prefer wire, then
 Preview settings and Save all. VDDH is a rail estimate. Settings never isolate power.
-The optional linkReference in device exports is for manual restoration.
+RC9.26 adds Auto OLED, performance presets and layer transition speed. Importing
+linkReference stages an editable draft. When offline, restore it manually after connecting.
+Preview before saving. Activity & errors reads aggregate counters with no text history.
+Sync local date explicitly after LEFT restarts. Four dated records are retained.
+The heat map and wire log cover the current session.
 
 Откройте «Связь, экраны и питание», выберите экран и режим связи.
 Нажмите «Применить в ОЗУ», затем «Сохранить всё». Настройки linkReference
-из JSON восстанавливаются вручную. Прошивка не коммутирует питание.
+из JSON загружаются в черновик. После офлайн-импорта нажмите «Из черновика». Прошивка не коммутирует питание.

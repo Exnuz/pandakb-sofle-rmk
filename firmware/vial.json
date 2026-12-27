@@ -619,6 +619,11 @@
       "name": "Stat Prev",
       "title": "Previous statistics page",
       "shortName": "STAT PREV"
+    },
+    {
+      "name": "OLED Next",
+      "title": "Cycle left dashboard",
+      "shortName": "OLED NEXT"
     }
   ],
   "rgb_matrix": {

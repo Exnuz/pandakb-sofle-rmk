@@ -158,6 +158,8 @@ mod boot {
 #[path = "../../rmk-ui-core/rmk/src/panda_prefs.rs"]
 mod panda_prefs;
 mod panda_stats {
+    pub fn sync_day(_:u32,_:u32)->bool{false}
+    pub fn activity_page(_:u8,_:&mut [u8;32])->bool{false}
     pub fn set_link(_: [u8; 11]) {}
     pub fn set_duration(_: u8) {}
     pub fn set_options(_: [u8; 16]) {}

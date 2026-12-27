@@ -37,6 +37,21 @@ impl HeldBuffer {
         }
     }
 
+    pub fn consume_chord(&mut self, actions: &[KeyAction]) {
+        self.keys
+            .retain(|item| item.state != KeyState::WaitingCombo || !actions.contains(&item.action));
+    }
+
+    /// Synthetic releases may only unwind a previously reported hold.
+    pub fn cancel_dance(&mut self, pos: KeyboardEventPos) -> Option<Action> {
+        match self.remove(pos)?.state {
+            KeyState::FlowTapped(action) | KeyState::ProcessedButReleaseNotReportedYet(action) => {
+                Some(action)
+            }
+            _ => None,
+        }
+    }
+
     /// Find a held key by the key action
     pub fn find_action(&self, action: &KeyAction) -> Option<&HeldKey> {
         self.keys.iter().find(|x| x.action == *action)
@@ -77,8 +92,13 @@ impl HeldBuffer {
     where
         P: FnMut(&HeldKey) -> bool,
     {
-        // Support that the held buffer is already sorted by the timeout time
-        self.keys.iter().find(|&x| predicate(x)).copied()
+        // Arbitration temporarily sorts by press time. Find the earliest
+        // deadline even when a different key has just been reinserted.
+        self.keys
+            .iter()
+            .filter(|x| predicate(x))
+            .min_by_key(|x| x.timeout_time)
+            .copied()
     }
 
     pub fn is_empty(&self) -> bool {

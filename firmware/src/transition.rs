@@ -16,8 +16,15 @@ impl LayerBlend {
         }
     }
 
-    pub fn step(&mut self, now: u32, layer: u8, enabled: bool, previous: Option<&Pixels>) -> u8 {
-        if !enabled {
+    pub fn step(
+        &mut self,
+        now: u32,
+        layer: u8,
+        enabled: bool,
+        previous: Option<&Pixels>,
+        duration_ms: u16,
+    ) -> u8 {
+        if !enabled || duration_ms == 0 {
             self.layer = None;
             self.start = None;
             return 100;
@@ -28,12 +35,13 @@ impl LayerBlend {
             self.from = *previous;
             self.start = Some(now);
         }
-        let elapsed = self.start.map_or(100, |start| now.wrapping_sub(start));
-        if elapsed >= 100 {
+        let duration = u32::from(duration_ms);
+        let elapsed = self.start.map_or(duration, |start| now.wrapping_sub(start));
+        if elapsed >= duration {
             self.start = None;
             return 100;
         }
-        elapsed as u8
+        (elapsed * 100 / duration) as u8
     }
 
     pub fn apply(&self, frame: &mut Pixels, progress: u8, brightness: u8) {
@@ -54,24 +62,24 @@ impl LayerBlend {
 fn rapid_layer_changes_wrap_and_abort_when_lights_go_off() {
     let mut t = LayerBlend::new();
     let mut frame = [[40; 3]; 36];
-    assert_eq!(t.step(0, 0, true, None), 100);
-    assert_eq!(t.step(u32::MAX - 49, 1, true, Some(&[[0; 3]; 36])), 0);
-    let half = t.step(0, 1, true, None);
+    assert_eq!(t.step(0, 0, true, None, 100), 100);
+    assert_eq!(t.step(u32::MAX - 49, 1, true, Some(&[[0; 3]; 36]), 100), 0);
+    let half = t.step(0, 1, true, None, 100);
     t.apply(&mut frame, half, 100);
     assert_eq!(frame, [[20; 3]; 36]);
-    assert_eq!(t.step(10, 2, true, Some(&frame)), 0);
+    assert_eq!(t.step(10, 2, true, Some(&frame), 100), 0);
     let mut next = [[10; 3]; 36];
     t.apply(&mut next, 50, 100);
     assert_eq!(next, [[15; 3]; 36]);
-    assert_eq!(t.step(15, 2, false, Some(&next)), 100);
-    assert_eq!(t.step(16, 3, true, Some(&next)), 100);
+    assert_eq!(t.step(15, 2, false, Some(&next), 100), 100);
+    assert_eq!(t.step(16, 3, true, Some(&next), 100), 100);
 }
 
 #[test]
 fn eco_cap_applies_even_during_an_active_fade() {
     let mut t = LayerBlend::new();
-    t.step(0, 0, true, None);
-    t.step(1, 1, true, Some(&[[48; 3]; 36]));
+    t.step(0, 0, true, None, 100);
+    t.step(1, 1, true, Some(&[[48; 3]; 36]), 100);
     for progress in 0..100 {
         let mut frame = [[9; 3]; 36];
         t.apply(&mut frame, progress, 20);

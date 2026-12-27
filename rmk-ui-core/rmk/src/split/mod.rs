@@ -230,6 +230,11 @@ pub(crate) enum SplitMessage {
         frame: [u8; 6],
         history: [u8; 3],
     },
+    // RC9.26 is negotiated by version, preserving all preceding enum tags.
+    LinkFrame8 {
+        frame: [u8; 6],
+        history: [u8; 8],
+    },
 }
 
 // -----------------------------------------------------------------------

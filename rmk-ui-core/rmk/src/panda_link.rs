@@ -3,7 +3,7 @@ use crate::{panda_system as sys, panda_ui as ui};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering::Relaxed};
 
 const DEFAULT: [u8; 11] = [0, 0, 0, 100, 100, 100, 100, 0, 0, 1, 1];
-const LIMIT: [u8; 11] = [2, 2, 1, 100, 100, 200, 200, 3, 3, 3, 1];
+const LIMIT: [u8; 11] = [2, 3, 1, 100, 100, 200, 200, 3, 3, 3, 45];
 static CONFIG: [AtomicU8; 11] = [const { AtomicU8::new(0) }; 11];
 static READY: AtomicBool = AtomicBool::new(false);
 static LEFT: AtomicBool = AtomicBool::new(true);
@@ -40,7 +40,9 @@ pub fn settings() -> [u8; 11] {
     core::array::from_fn(get)
 }
 fn valid(data: &[u8; 11]) -> bool {
-    data[10] == 1 && data.iter().zip(LIMIT).all(|(&x, max)| x <= max)
+    data[10] & 1 == 1
+        && policy_bits(data[10]) < 3
+        && data.iter().zip(LIMIT).all(|(&x, max)| x <= max)
 }
 fn install(data: [u8; 11]) {
     for (a, v) in CONFIG.iter().zip(data) {
@@ -57,6 +59,12 @@ pub fn apply(data: [u8; 11], expected: u16) -> bool {
     }
     if settings() != data {
         install(data);
+        if data[0] == 1 {
+            wire_event(5);
+        }
+        if let Some(level) = percent(true) {
+            sys::LEFT_BATTERY.store(level, Relaxed);
+        }
         sys::mark_dirty();
         ui::touch();
     }
@@ -70,7 +78,55 @@ pub fn mode() -> u8 {
     }
 }
 pub fn dashboard() -> u8 {
-    get(1)
+    match get(1) {
+        3 => u8::from(!ui::usb_powered()),
+        n => n,
+    }
+}
+pub fn cycle_dashboard() {
+    let mut next = settings();
+    next[1] = (dashboard() + 1) % 3;
+    apply(next, sys::SYS_REV.load(Relaxed));
+}
+fn policy_bits(x: u8) -> u8 {
+    (x >> 1) & 3
+}
+pub fn policy() -> u8 {
+    policy_bits(get(10))
+}
+pub fn transition_ms() -> u16 {
+    [100, 0, 50, 150, 200, 300][usize::from(get(10) >> 3)]
+}
+static OLED: AtomicBool = AtomicBool::new(true);
+pub fn set_oled_visible(v: bool) {
+    OLED.store(v, Relaxed);
+}
+pub fn peer_fresh() -> bool {
+    fresh()
+}
+pub fn right_oled() -> bool {
+    !fresh() || PEER.load(Relaxed) & 12 != 8
+}
+static WIRE: AtomicU8 = AtomicU8::new(0);
+static LOG: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+static LOG_POS: AtomicU8 = AtomicU8::new(0);
+fn log(code: u8) {
+    let pos = LOG_POS.fetch_add(1, Relaxed);
+    LOG[usize::from(pos % 8)].store(((now() / 1000) << 8) | u32::from(code), Relaxed);
+}
+pub fn wire_event(status: u8) {
+    let prev = WIRE.swap(status, Relaxed);
+    if matches!(status, 0 | 3 | 5 | 6) {
+        RTT.store(0, Relaxed);
+        QUALITY.store(255, Relaxed);
+        FAULT.store(0, Relaxed);
+    }
+    if status != prev && matches!(status, 3 | 6) {
+        log(16 + status);
+    }
+}
+pub fn stack_units() -> u16 {
+    STACK.load(Relaxed)
 }
 pub fn shared() -> bool {
     get(2) != 0
@@ -79,6 +135,12 @@ pub fn brightness(left: bool, requested: u8) -> u8 {
     ((u16::from(requested.min(100)) * u16::from(get(if left { 3 } else { 4 })) + 50) / 100) as u8
 }
 pub fn power(usb: bool, base: u8) -> u8 {
+    if policy() == 2 {
+        return 1;
+    }
+    if policy() == 1 && usb {
+        return 2;
+    }
     match get(if usb { 7 } else { 8 }) {
         0 => base,
         v => v - 1,
@@ -118,7 +180,19 @@ pub fn mv(left: bool) -> u16 {
     if left != LEFT.load(Relaxed) && !fresh() {
         return 0;
     }
+    if left == LEFT.load(Relaxed) {
+        let f = FILTER.load(Relaxed);
+        if f == 0 {
+            return 0;
+        }
+        return (i32::from(f) + i32::from(get(if left { 5 } else { 6 })) - 100).clamp(0, 6000)
+            as u16;
+    }
     VOLTS[usize::from(!left)].load(Relaxed)
+}
+pub fn percent(left: bool) -> Option<u8> {
+    let v = mv(left);
+    (v > 0).then(|| ((v.saturating_sub(3564) + 3) / 6).min(100) as u8)
 }
 pub fn battery_adc(raw: u16) -> u8 {
     let left = LEFT.load(Relaxed);
@@ -130,15 +204,17 @@ pub fn battery_adc(raw: u16) -> u8 {
         (3 * old + input + 2) / 4
     };
     FILTER.store(filtered, Relaxed);
-    let calibrated = (i32::from(filtered) + i32::from(get(if left { 5 } else { 6 })) - 100)
-        .clamp(0, 6000) as u16;
-    VOLTS[usize::from(!left)].store(calibrated, Relaxed);
-    ((calibrated.saturating_sub(3564) + 3) / 6).min(100) as u8
+    percent(left).unwrap_or(0)
 }
 pub fn sample(ok: bool, elapsed_us: u32, fault: u8) {
+    if !ok && fault == 1 && matches!(WIRE.load(Relaxed), 0 | 3 | 5) {
+        return;
+    }
     let code = if ok { 0 } else { fault.clamp(1, 8) };
     COUNT[usize::from(code)].fetch_add(1, Relaxed);
-    FAULT.store(code, Relaxed);
+    if FAULT.swap(code, Relaxed) != code && code != 0 {
+        log(code);
+    }
     let target = if ok { 100u16 } else { 0 };
     let prev = QUALITY.load(Relaxed);
     QUALITY.store(
@@ -201,7 +277,10 @@ pub fn receive_config(d: [u8; 12]) {
 pub fn report_frame() -> [u8; 8] {
     let mut d = [0; 8];
     d[0] = 1;
-    d[1] = u8::from(ui::usb_powered()) | (u8::from(VISIBLE.load(Relaxed)) << 1);
+    d[1] = u8::from(ui::usb_powered())
+        | (u8::from(VISIBLE.load(Relaxed)) << 1)
+        | 8
+        | (u8::from(OLED.load(Relaxed)) << 2);
     d[2..4].copy_from_slice(&mv(false).to_le_bytes());
     d[4..6].copy_from_slice(&SCAN_MAX.load(Relaxed).to_le_bytes());
     d[6..8].copy_from_slice(&STACK.load(Relaxed).to_le_bytes());
@@ -224,7 +303,7 @@ pub fn stack_used(bytes: u32) {
     STACK.fetch_max(bytes.div_ceil(4).min(65535) as u16, Relaxed);
 }
 pub fn packet(req: &[u8; 32], out: &mut [u8; 32]) -> bool {
-    if req[0] != 2 || !(0xb6..=0xb9).contains(&req[1]) {
+    if req[0] != 2 || !(0xb6..=0xbb).contains(&req[1]) {
         return false;
     }
     *out = *req;
@@ -272,7 +351,31 @@ pub fn packet(req: &[u8; 32], out: &mut [u8; 32]) -> bool {
                 chunk.copy_from_slice(&value.to_le_bytes());
             }
         }
+        0xba => {
+            out[2] = req[2];
+            if req[2] == 0 {
+                let idx = LOG_POS.load(Relaxed);
+                for i in 0..8 {
+                    let val = LOG[usize::from(idx.wrapping_sub(i + 1) % 8)].load(Relaxed);
+                    let start = 3 + usize::from(i) * 3;
+                    out[start] = val as u8;
+                    let age = (now() / 1000).saturating_sub(val >> 8).min(65535) as u16;
+                    out[start + 1..start + 3].copy_from_slice(&age.to_le_bytes());
+                }
+            } else if !crate::panda_stats::activity_page(req[2], out) {
+                out[0] = 255;
+            }
+        }
+        0xbb => {
+            *out = *req;
+            let day = u32::from_le_bytes(req[2..6].try_into().unwrap());
+            let secs = u32::from_le_bytes(req[6..10].try_into().unwrap());
+            if !crate::panda_stats::sync_day(day, secs) {
+                out[0] = 255;
+            }
+        }
         _ => {
+            out[21] = WIRE.load(Relaxed);
             out[2] = 1;
             for (chunk, n) in out[3..].chunks_exact_mut(2).zip(COUNT.iter()) {
                 chunk.copy_from_slice(&n.load(Relaxed).to_le_bytes());

@@ -1,12 +1,12 @@
 # Sofle RGB · RMK for nRF52840
 
-**RC9.20 local candidate** | [English](docs/RC9_20.md) | [Russian](docs/RC9_20_RU.md) | [Credits](ACKNOWLEDGEMENTS.md) | [Previous public RC9.5](https://github.com/Exnuz/pandakb-sofle-rmk/releases/tag/ui-rc9.5)
+**RC9.26 local candidate** | [English](docs/RC9_26.md) | [Russian](docs/RC9_26_RU.md) | [Credits](ACKNOWLEDGEMENTS.md) | [Previous public RC9.5](https://github.com/Exnuz/pandakb-sofle-rmk/releases/tag/ui-rc9.5)
 
 **Hardware testing pending.** Check the [board profile](docs/HARDWARE.md)
-before flashing. Use the local RC9.20 firmware ZIP and extract the UF2 for each role.
+before flashing. Use the local RC9.26 firmware ZIP and extract the UF2 for each role.
 The source ZIP is for building. Do not mix nRF52840 and RP2040 files.
 
-RC9.20 adds an experimental parallel RIGHT key path on P0.08 with automatic BLE fallback and OLED status. Matched halves can start over the wire without a BLE session. BLE carries control traffic when available. Check [electrical limits](docs/HARDWARE.md) before connecting a cable.
+RC9.26 adds an experimental parallel RIGHT key path on P0.08 with automatic BLE fallback and OLED status. Matched halves can start over the wire without a BLE session. BLE carries control traffic when available. Check [electrical limits](docs/HARDWARE.md) before connecting a cable.
 
 The firmware includes eight statistics pages,
 local typing progress, unlockable accessories, reactive lighting and mouse controls.
@@ -39,7 +39,7 @@ Experimental RMK firmware for the PandaKB Sofle with nice!nano v2–compatible n
 
 ## Build and flash
 
-Install Rust with the `thumbv7em-none-eabihf` target, a host C compiler, Clang with libclang, `arm-none-eabi-objcopy` and Python 3.11+. RC9.20 is built with Rust 1.99.1.
+Install Rust with the `thumbv7em-none-eabihf` target, a host C compiler, Clang with libclang, `arm-none-eabi-objcopy` and Python 3.11+. RC9.26 is built with Rust 1.99.1.
 
 ```sh
 rustup target add thumbv7em-none-eabihf
@@ -60,20 +60,20 @@ Run `python tools/test_build_provenance.py` to check this safeguard.
 
 | Board | Firmware |
 | --- | --- |
-| Left half | `PandaKB_Sofle_LEFT_UI_RC9_20.uf2` |
-| Right half | `PandaKB_Sofle_RIGHT_UI_RC9_20.uf2` |
-| USB receiver | `PandaKB_Sofle_RECEIVER_UI_RC9_20.uf2` |
+| Left half | `PandaKB_Sofle_LEFT_UI_RC9_26.uf2` |
+| Right half | `PandaKB_Sofle_RIGHT_UI_RC9_26.uf2` |
+| USB receiver | `PandaKB_Sofle_RECEIVER_UI_RC9_26.uf2` |
 
 1. Back up your layout in Vial using **File → Save current layout**.
 2. Connect each board individually and double-press Reset to open the `NICENANO` drive.
 3. Copy the matching UF2 to the drive and reopen Vial after the keyboard restarts.
 
-For RC9.20, update all roles that you use together. Export your Vial layout and
+For RC9.26, update all roles that you use together. Export your Vial layout and
 color JSON before updating. See the [migration table](docs/MIGRATION.md).
 RC8.1 is the minimum color-capabilities protocol version, not the current
 recommended firmware. Existing RC8 storage identifiers and geometry are retained;
 upgrade persistence still requires the hardware checks in the recovery guide.
-`release/verification.json` describes historical RC8 tests, not RC9.20 acceptance.
+`release/verification.json` describes historical RC8 tests, not RC9.26 acceptance.
 
 ## Tools and verification
 

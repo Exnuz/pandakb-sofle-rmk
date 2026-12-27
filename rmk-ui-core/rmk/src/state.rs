@@ -268,6 +268,8 @@ mod tests {
             matches!(USB_REPORT_CHANNEL.try_receive(), Ok(Report::MouseReport(report)) if report.buttons == 0),
             "USB_REPORT_CHANNEL should release mouse buttons after the keyboard report"
         );
+        assert!(matches!(USB_REPORT_CHANNEL.try_receive(), Ok(Report::MediaKeyboardReport(r)) if r.usage_id == 0));
+        assert!(matches!(USB_REPORT_CHANNEL.try_receive(), Ok(Report::SystemControlReport(r)) if r.usage_id == 0));
         assert!(USB_REPORT_CHANNEL.try_receive().is_err());
     }
 
@@ -301,10 +303,10 @@ mod tests {
                 .try_receive()
                 .expect("USB_REPORT_CHANNEL should contain keyboard all-up report"),
         );
-        assert!(
-            USB_REPORT_CHANNEL.try_receive().is_err(),
-            "USB_REPORT_CHANNEL should contain only the all-up report"
-        );
+        assert!(matches!(USB_REPORT_CHANNEL.try_receive(), Ok(Report::MouseReport(r)) if r.buttons == 0));
+        assert!(matches!(USB_REPORT_CHANNEL.try_receive(), Ok(Report::MediaKeyboardReport(r)) if r.usage_id == 0));
+        assert!(matches!(USB_REPORT_CHANNEL.try_receive(), Ok(Report::SystemControlReport(r)) if r.usage_id == 0));
+        assert!(USB_REPORT_CHANNEL.try_receive().is_err());
     }
 
     #[cfg(all(not(feature = "_no_usb"), feature = "_ble"))]
@@ -330,10 +332,10 @@ mod tests {
                 .try_receive()
                 .expect("BLE_REPORT_CHANNEL should contain keyboard all-up report"),
         );
-        assert!(
-            BLE_REPORT_CHANNEL.try_receive().is_err(),
-            "BLE_REPORT_CHANNEL should contain only the all-up report"
-        );
+        assert!(matches!(BLE_REPORT_CHANNEL.try_receive(), Ok(Report::MouseReport(r)) if r.buttons == 0));
+        assert!(matches!(BLE_REPORT_CHANNEL.try_receive(), Ok(Report::MediaKeyboardReport(r)) if r.usage_id == 0));
+        assert!(matches!(BLE_REPORT_CHANNEL.try_receive(), Ok(Report::SystemControlReport(r)) if r.usage_id == 0));
+        assert!(BLE_REPORT_CHANNEL.try_receive().is_err());
     }
 
     #[cfg(not(feature = "_no_usb"))]

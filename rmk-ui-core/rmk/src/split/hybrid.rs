@@ -1,4 +1,4 @@
-//! RC9.20. Both transports share one edge sequence and one publisher.
+//! RC9.26. Both transports share one edge sequence and one publisher.
 //! A boot tag correlates snapshots. It is not authentication.
 use super::SplitMessage;
 use crate::input_device::rotary_encoder::Direction;
@@ -54,13 +54,13 @@ pub(super) fn set_legacy(old: bool) {
         WORK.signal(());
     }
 }
-pub(crate) fn record(id: u8, pressed: bool) -> ([u8; 6], [u8; 3]) {
+pub(crate) fn record(id: u8, pressed: bool) -> ([u8; 6], [u8; 8]) {
     SOURCE.lock(|s| {
         let mut src = s.borrow_mut();
         (src.update_id(id, pressed).pack(), src.history)
     })
 }
-pub(super) fn image() -> ([u8; 6], [u8; 3]) {
+pub(super) fn image() -> ([u8; 6], [u8; 8]) {
     SOURCE.lock(|s| {
         let src = s.borrow();
         (src.frame.pack(), src.history)
@@ -77,7 +77,7 @@ pub fn begin_right() -> u16 {
     }
     tag
 }
-pub fn right_snapshot() -> (u16, u32, u16, [u8; 3]) {
+pub fn right_snapshot() -> (u16, u32, u16, [u8; 8]) {
     SOURCE.lock(|s| {
         let s = s.borrow();
         (
@@ -131,7 +131,7 @@ pub fn wired_presses() -> u16 {
     ROUTER.lock(|s| s.borrow().wire_count)
 }
 
-pub fn left_receive(seq: u16, keys: u32, cookie: u16, history: [u8; 3]) -> bool {
+pub fn left_receive(seq: u16, keys: u32, cookie: u16, history: [u8; 8]) -> bool {
     if !allow_wire()
         || crate::panda_link::mode() == 1
         || cookie == 0
@@ -157,24 +157,25 @@ pub fn left_receive(seq: u16, keys: u32, cookie: u16, history: [u8; 3]) -> bool 
     }
     active
 }
-pub(crate) fn left_begin(cookie: u16, snap: [u8; 6]) -> bool {
+pub(crate) fn left_begin(cookie: u16, snap: [u8; 6], watchdog: bool) -> bool {
     let repeated = ROUTER.lock(|s| {
         let mut router = s.borrow_mut();
         let image = Frame::unpack(snap);
         let repeated = router.already_seen(cookie, image);
         router.hello(cookie, image, now());
+        router.watch(watchdog);
         repeated
     });
     WORK.signal(());
     repeated
 }
-pub(crate) fn left_frame(snap: [u8; 6], history: Option<[u8; 3]>) {
+pub(crate) fn left_frame(snap: [u8; 6], history: Option<[u8; 8]>) {
     let (wake, count) = ROUTER.lock(|s| {
         let mut r = s.borrow_mut();
         let prev = r.radio_count;
         let f = Frame::unpack(snap);
         if let Some(hist) = history {
-            r.radio_history(f, hist);
+            r.observe_radio(now(), f, hist);
         } else {
             r.radio(f);
         }
@@ -192,7 +193,7 @@ pub(crate) fn left_disconnect() {
     WORK.signal(());
 }
 /// Sole publisher for hybrid RIGHT matrix. The shipped Sofle has row offset
-/// five and column offset zero. No timer polling while BLE is available.
+/// five and column offset zero. Only arm a BLE watchdog for actual holds.
 pub async fn start_left() {
     loop {
         let (edge, deadline) = ROUTER.lock(|s| {
@@ -253,6 +254,9 @@ fn control(data: [u8; 32]) {
     {
         let _ = IN.try_send(msg);
     }
+}
+pub fn pending_control() -> bool {
+    standalone() && !OUT.is_empty()
 }
 pub fn left_payload() -> [u8; 32] {
     payload()
@@ -319,6 +323,7 @@ pub async fn control_left() {
         }
         OUT.clear();
         if !crate::DIAGNOSTIC_SPLIT.load(Relaxed) {
+            crate::panda_stats::right_disconnected();
             crate::panda_system::RIGHT_VERSION.store(0, Relaxed);
             crate::panda_system::RIGHT_BATTERY.store(255, Relaxed);
             crate::panda_colors::set_sync(false, None);
@@ -329,7 +334,7 @@ pub async fn control_left() {
 pub async fn control_right() {
     loop {
         wait_standalone().await;
-        reset_control();
+        // Preserve the last complete screen on a live BLE→wire handoff.
         let mut palette = super::panda_sync::PaletteRx::new();
         palette.enable_delta(true);
         let mut stats = crate::panda_stats_model::RemoteRx::new();
@@ -381,6 +386,9 @@ pub async fn control_right() {
         OUT.clear();
         if !crate::DIAGNOSTIC_SPLIT.load(Relaxed) {
             reset_control();
+            crate::state::update_status(|c| *c = rmk_types::connection::ConnectionStatus::new());
+            crate::panda_system::TEST.store(false, Relaxed);
+            crate::panda_stats::right_disconnected();
         }
     }
 }

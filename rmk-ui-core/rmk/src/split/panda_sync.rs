@@ -384,6 +384,15 @@ impl ReconnectKeys {
             }
         }
     }
+    /// Any encoder movement makes an offline lone-key replay ambiguous.
+    pub fn encoder(&mut self, now: u32) {
+        if !self.online {
+            self.last = now;
+            self.ambiguous = true;
+            self.candidate = None;
+            self.tap = None;
+        }
+    }
     pub fn offline(&mut self) {
         if self.online {
             self.candidate = None;

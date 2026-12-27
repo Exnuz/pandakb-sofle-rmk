@@ -7,6 +7,7 @@ use core::{
 };
 use embassy_sync::{blocking_mutex::Mutex, signal::Signal};
 const EMPTY: Progress = Progress {
+    days: [crate::panda_stats_model::Day::EMPTY; 4],
     link: [0; 11],
     options: [0; 16],
     left_keys: 0,
@@ -114,6 +115,48 @@ pub fn record(usage: u8, mods: u8, time: u32) {
         });
         changed(time);
     }
+}
+// Only the PC knows local civil time. Never assign undated input to a guessed day.
+pub fn sync_day(day: u32, seconds: u32) -> bool {
+    if !(1..=65534).contains(&day) || seconds >= 86400 || !APPLIED.load(Relaxed) {
+        return false;
+    }
+    let t = now();
+    STATE.lock(|s| {
+        let mut s = s.borrow_mut();
+        s.advance(t);
+        s.set_clock(day as u16, seconds * 1000);
+    });
+    changed(t);
+    true
+}
+pub fn activity_page(page: u8, out: &mut [u8; 32]) -> bool {
+    STATE.lock(|s| {
+        let s = s.borrow();
+        out[3] = s.dated() as u8;
+        match page {
+            1..=2 => {
+                for (i, d) in s.progress.days[usize::from(page - 1) * 2..]
+                    .iter()
+                    .take(2)
+                    .enumerate()
+                {
+                    d.encode(&mut out[4 + i * 13..]);
+                }
+            }
+            3..=12 => {
+                for (i, n) in s.heat[usize::from(page - 3) * 6..]
+                    .iter()
+                    .take(6)
+                    .enumerate()
+                {
+                    out[4 + i * 4..8 + i * 4].copy_from_slice(&n.to_le_bytes());
+                }
+            }
+            _ => return false,
+        }
+        true
+    })
 }
 pub fn set_link(data: [u8; 11]) {
     STATE.lock(|s| s.borrow_mut().progress.link = data);

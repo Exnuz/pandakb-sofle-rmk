@@ -331,6 +331,7 @@ pub async fn command(id: u8) {
         27 => open(7),
         28 => open(5),
         29 => open(10),
+        34 => crate::panda_link::cycle_dashboard(),
         32 | 33 => crate::panda_stats::change_page(id == 32),
         30 | 31 => {
             light::profile((light::PROFILE.load(Relaxed) + if id == 30 { 1 } else { 4 }) % 5);

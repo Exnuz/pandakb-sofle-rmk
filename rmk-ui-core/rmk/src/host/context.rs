@@ -173,7 +173,7 @@ impl<'a> KeyboardContext<'a> {
     /// Returns `false` when `idx` is out of range (no slot written).
     pub async fn set_combo(&self, idx: u8, config: ComboConfig) -> bool {
         let valid = self.keymap.with_combos_mut(|combos| {
-            if (idx as usize) >= combos.len() {
+            if (idx as usize) >= combos.len() || combos[idx as usize].as_ref().is_some_and(|c| c.keys_pressed() != 0) {
                 return false;
             }
             combos[idx as usize] = if config.actions.is_empty() && config.output == KeyAction::No {

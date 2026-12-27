@@ -65,7 +65,9 @@ impl<'stack, 'server, 'c, P: PacketPool> SplitReader
             match self.conn.next().await {
                 GattConnectionEvent::Disconnected { reason } => {
                     error!("Disconnected from central: {:?}", reason);
-                    update_status(|c| *c = ConnectionStatus::new());
+                    if !crate::split::hybrid::wired_active() {
+                        update_status(|c| *c = ConnectionStatus::new());
+                    }
                     return Err(SplitDriverError::Disconnected);
                 }
                 GattConnectionEvent::Gatt { event: gatt_event } => {
@@ -213,15 +215,16 @@ pub async fn initialize_nrf_ble_split_peripheral_and_run<
             crate::DIAGNOSTIC_SPLIT.store(false, core::sync::atomic::Ordering::Relaxed);
             crate::panda_lighting::wake();
             publish_event(CentralConnectedEvent { connected: false });
-            crate::panda_system::TEST.store(false, core::sync::atomic::Ordering::Relaxed);
-            crate::panda_stats::right_disconnected();
+            if !crate::split::hybrid::wired_active() {
+                crate::panda_system::TEST.store(false, core::sync::atomic::Ordering::Relaxed);
+                crate::panda_stats::right_disconnected();
+            }
             publish_event(SleepStateEvent::new(false));
             match split_peripheral_advertise(id, central_addr, &mut peripheral, &server).await {
                 Ok(conn) => {
                     retry_attempt = 0;
                     info!("Connected to the central");
-                    crate::split::hybrid::reset_control();
-                    crate::DIAGNOSTIC_SPLIT.store(true, core::sync::atomic::Ordering::Relaxed);
+                    // Continue serving wire control until Hello negotiates the BLE stream.
                     crate::panda_lighting::wake();
                     publish_event(CentralConnectedEvent { connected: true });
                     let mut peripheral =
@@ -249,7 +252,10 @@ pub async fn initialize_nrf_ble_split_peripheral_and_run<
                     let mut sub = KeyboardEvent::subscriber();
                     sub.clear();
                     let delay = crate::split::panda_sync::retry_delay_ms(
-                        crate::panda_system::POWER.load(core::sync::atomic::Ordering::Relaxed),
+                        crate::panda_link::power(
+                            crate::panda_ui::usb_powered(),
+                            crate::panda_system::POWER.load(core::sync::atomic::Ordering::Relaxed),
+                        ),
                         true,
                         retry_attempt,
                     );
@@ -275,7 +281,10 @@ pub async fn initialize_nrf_ble_split_peripheral_and_run<
                     let e = defmt::Debug2Format(&e);
                     error!("Advertise error: {:?}", e);
                     let delay = crate::split::panda_sync::retry_delay_ms(
-                        crate::panda_system::POWER.load(core::sync::atomic::Ordering::Relaxed),
+                        crate::panda_link::power(
+                            crate::panda_ui::usb_powered(),
+                            crate::panda_system::POWER.load(core::sync::atomic::Ordering::Relaxed),
+                        ),
                         false,
                         retry_attempt,
                     );
@@ -304,7 +313,10 @@ async fn split_peripheral_advertise<'a, 'b, C: Controller>(
 ) -> Result<GattConnection<'a, 'b, DefaultPacketPool>, BleHostError<C::Error>> {
     if let Some(addr) = central_addr {
         let directed = Adv::Directed(Address::random(addr));
-        let eco = crate::panda_system::POWER.load(core::sync::atomic::Ordering::Relaxed) == 1;
+        let eco = crate::panda_link::power(
+            crate::panda_ui::usb_powered(),
+            crate::panda_system::POWER.load(core::sync::atomic::Ordering::Relaxed),
+        ) == 1;
         match advertise(
             peripheral,
             &server.server,
@@ -318,7 +330,10 @@ async fn split_peripheral_advertise<'a, 'b, C: Controller>(
         }
     }
     let seeking = Adv::SplitPeripheral { id: id as u8 };
-    let eco = crate::panda_system::POWER.load(core::sync::atomic::Ordering::Relaxed) == 1;
+    let eco = crate::panda_link::power(
+        crate::panda_ui::usb_powered(),
+        crate::panda_system::POWER.load(core::sync::atomic::Ordering::Relaxed),
+    ) == 1;
     advertise(
         peripheral,
         &server.server,
@@ -387,6 +402,8 @@ pub async fn track_physical_keys() {
                             embassy_time::Instant::now().as_millis() as u32,
                         )
                     });
+                } else {
+                    RECONNECT.lock(|s| s.borrow_mut().encoder(at.as_millis() as u32));
                 }
                 if online {
                     if e.pressed {
@@ -411,7 +428,7 @@ pub async fn track_physical_keys() {
 }
 static RECONNECT_EVENTS: embassy_sync::channel::Channel<
     crate::RawMutex,
-    (KeyboardEvent, [u8; 6], [u8; 3], Instant),
+    (KeyboardEvent, [u8; 6], [u8; 8], Instant),
     32,
 > = embassy_sync::channel::Channel::new();
 fn complete_reconnect(online: bool) {
@@ -432,7 +449,7 @@ fn complete_reconnect(online: bool) {
     RECONNECT_DONE.signal((snapshot.0, snapshot.1, reconnect_revision(), frame));
 }
 static OVERFLOW: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub async fn reconnect_next_key(link: bool) -> Option<(KeyboardEvent, [u8; 6], [u8; 3])> {
+pub async fn reconnect_next_key(link: bool) -> Option<(KeyboardEvent, [u8; 6], [u8; 8])> {
     use crate::split::{hybrid, hybrid_model::Frame};
     loop {
         RECONNECT_EVENTS.ready_to_receive().await;

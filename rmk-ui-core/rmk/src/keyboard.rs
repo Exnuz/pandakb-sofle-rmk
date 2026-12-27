@@ -3,7 +3,7 @@ use core::fmt::Debug;
 use embassy_futures::yield_now;
 #[cfg(feature = "_ble")]
 use embassy_sync::signal::Signal;
-use embassy_time::{Duration, Instant, Timer, with_deadline};
+use embassy_time::{Duration, Instant, with_deadline};
 use heapless::Vec;
 use rmk_types::action::{Action, KeyAction, KeyboardAction};
 use rmk_types::fork::StateBits;
@@ -39,6 +39,7 @@ pub(crate) mod held_buffer;
 pub(crate) mod morse;
 pub(crate) mod mouse;
 pub(crate) mod oneshot;
+mod ownership;
 #[cfg(feature = "steno")]
 pub(crate) mod steno;
 
@@ -144,72 +145,73 @@ impl Runnable for Keyboard<'_> {
     /// The report is sent using `send_report`.
     async fn run(&mut self) -> ! {
         loop {
-            // Process explicitly queued events before new input.
-            // Maybe it can be removed in the future?
             if !self.unprocessed_events.is_empty() {
-                // Process unprocessed events
                 let e = self.unprocessed_events.remove(0);
-                debug!("Unprocessed event: {:?}", e);
-                self.process_inner(e).await
-            } else if let Some(key) = self.next_buffered_key() {
-                // Process buffered held key
-                self.process_buffered_key(key).await
-            } else {
-                // Race input against the next pending report or one-shot expiry.
-                let deadline = [
-                    self.mouse.next_deadline(),
-                    self.osm_deadline,
-                    self.osl_deadline,
-                    #[cfg(all(feature = "panda_usb", feature = "_nrf_ble", feature = "storage"))]
-                    self.overrides.next_deadline().map(Instant::from_millis),
-                ]
-                .into_iter()
-                .flatten()
-                .min();
-                let event = if let Some(deadline) = deadline {
-                    match with_deadline(
-                        deadline,
-                        self.keyboard_event_subscriber.next_message_pure(),
-                    )
-                    .await
-                    {
-                        Ok(event) => event,
-                        Err(_) => {
-                            // Deadline expired: fire pending one-shot expiry and/or mouse repeat
-                            self.fire_oneshot_timeout().await;
-                            if self
-                                .mouse
-                                .next_deadline()
-                                .is_some_and(|d| d <= Instant::now())
-                            {
-                                self.fire_mouse_repeat().await;
-                            }
-                            #[cfg(all(
-                                feature = "panda_usb",
-                                feature = "_nrf_ble",
-                                feature = "storage"
-                            ))]
-                            if self
-                                .overrides
-                                .next_deadline()
-                                .is_some_and(|at| at <= Instant::now().as_millis())
-                            {
-                                self.send_keyboard_report_with_resolved_modifiers(true)
-                                    .await;
-                            }
-                            continue;
-                        }
-                    }
-                } else {
-                    // No repeat pending, wait indefinitely
-                    self.keyboard_event_subscriber.next_message_pure().await
-                };
-                self.process_inner(event).await
-            };
+                self.process_inner(e).await;
+                continue;
+            }
 
-            // Run any macros triggered while handling the event.
-            while let Ok((macro_idx, event)) = crate::channel::MACRO_TRIGGER_CHANNEL.try_receive() {
-                self.execute_macro(macro_idx, event).await;
+            while self.macro_cursor.is_none() {
+                let Ok((id, _)) = crate::channel::MACRO_TRIGGER_CHANNEL.try_receive() else {
+                    break;
+                };
+                if let Some(start) = self.keymap.get_macro_sequence_start(id) {
+                    // Vial can rewrite the buffer during a Delay. Finish the same
+                    // program, including releases, even when its slot is edited.
+                    self.macro_program = self.keymap.get_macro_sequences();
+                    self.macro_cursor = Some((start, 0, Instant::now()));
+                }
+            }
+
+            let key = self.next_buffered_key();
+            let deadline = [
+                key.map(|k| k.timeout_time),
+                self.mouse.next_deadline(),
+                self.osm_deadline,
+                self.osl_deadline,
+                self.macro_cursor.map(|(_, _, at)| at),
+                #[cfg(all(feature = "panda_usb", feature = "_nrf_ble", feature = "storage"))]
+                self.overrides.next_deadline().map(Instant::from_millis),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+
+            if let Some(at) = deadline {
+                if at > Instant::now()
+                    && let Ok(event) =
+                        with_deadline(at, self.keyboard_event_subscriber.next_message_pure()).await
+                {
+                    self.process_inner(event).await;
+                    continue;
+                }
+                let now = Instant::now();
+                self.fire_oneshot_timeout().await;
+                if self.mouse.next_deadline().is_some_and(|d| d <= now) {
+                    self.fire_mouse_repeat().await;
+                }
+                #[cfg(all(feature = "panda_usb", feature = "_nrf_ble", feature = "storage"))]
+                if self
+                    .overrides
+                    .next_deadline()
+                    .is_some_and(|t| t <= now.as_millis())
+                {
+                    self.send_keyboard_report_with_resolved_modifiers(true)
+                        .await;
+                }
+                if let Some(k) = key.filter(|k| k.timeout_time <= now) {
+                    if k.state == KeyState::WaitingCombo {
+                        self.dispatch_combos(&k.action, k.event).await;
+                    } else {
+                        self.handle_morse_timeout(&k).await;
+                    }
+                }
+                if self.macro_cursor.is_some_and(|(_, _, at)| at <= now) {
+                    self.advance_macro().await;
+                }
+            } else {
+                let event = self.keyboard_event_subscriber.next_message_pure().await;
+                self.process_inner(event).await;
             }
         }
     }
@@ -289,6 +291,13 @@ pub struct Keyboard<'a> {
     gui_guard: crate::panda_input::GuiGuard,
     dynamic_keys: crate::panda_input::DynamicKeys,
     combo_release: bool,
+    layers: ownership::Layers,
+    tap_toggle: ownership::TapToggle,
+    macro_owners: ownership::MacroOwners,
+    macro_cursor: Option<(usize, usize, Instant)>,
+    macro_program: [u8; MACRO_SPACE_SIZE],
+    macro_step: bool,
+    count_slot: Option<usize>,
     resync_active: bool,
     resync_sources: Vec<KeyboardEventPos, 64>,
 
@@ -339,6 +348,13 @@ impl<'a> Keyboard<'a> {
             gui_guard: crate::panda_input::GuiGuard::default(),
             dynamic_keys: crate::panda_input::DynamicKeys::default(),
             combo_release: false,
+            layers: ownership::Layers::default(),
+            tap_toggle: ownership::TapToggle::default(),
+            macro_owners: ownership::MacroOwners::default(),
+            macro_cursor: None,
+            macro_program: [0; MACRO_SPACE_SIZE],
+            macro_step: false,
+            count_slot: None,
             resync_active: false,
             resync_sources: Vec::new(),
             media_report: MediaKeyboardReport { usage_id: 0 },
@@ -572,7 +588,48 @@ impl<'a> Keyboard<'a> {
         // Process key
         let key_action = &self.keymap.get_action_with_layer_cache(event);
 
-        if self.combo_on {
+        if event.pressed && !matches!(key_action, KeyAction::Single(Action::User(192..=223))) {
+            self.tap_toggle = ownership::TapToggle::default();
+        }
+        if self.resync_active && key_action.is_morse() {
+            // A snapshot does not contain tap timing. Never synthesize a tap
+            // from an interrupted dance, nor a new dance from a restored down.
+            if let Some(action) = self.held_buffer.cancel_dance(event.pos) {
+                self.process_key_action_normal(
+                    action,
+                    KeyboardEvent {
+                        pressed: false,
+                        ..event
+                    },
+                )
+                .await;
+            }
+            self.keymap.with_combos_mut(|cs| {
+                for c in cs.iter_mut().flatten() {
+                    if !c.is_triggered() && c.config.contains(key_action) {
+                        c.reset();
+                    }
+                }
+            });
+            if event.pressed
+                || !self.keymap.with_combos(|cs| {
+                    cs.iter()
+                        .flatten()
+                        .any(|c| c.is_triggered() && c.config.contains(key_action))
+                })
+            {
+                return;
+            }
+        }
+        // ComboOff prevents new chords, but existing owners must unwind.
+        if self.combo_on
+            || !event.pressed
+                && self.keymap.with_combos(|cs| {
+                    cs.iter()
+                        .flatten()
+                        .any(|c| c.is_triggered() && c.config.contains(key_action))
+                })
+        {
             if let (Some(key_action), is_combo) =
                 self.process_combo(key_action, event, event_time).await
             {
@@ -891,8 +948,8 @@ impl<'a> Keyboard<'a> {
                             held_key.action
                         };
 
-                        // Note: Morse like actions are not expected here.
-                        assert!(!action.is_morse());
+                        // A permissive hold may have just activated a layer
+                        // where this physical neighbour is itself a dance.
                         debug!(
                             "Tap Key {:?} now press down, action: {:?}",
                             held_key.event, action
@@ -938,7 +995,7 @@ impl<'a> Keyboard<'a> {
         let check_held_buffer = event.pressed
             || self
                 .held_buffer
-                .find_action(key_action)
+                .find_pos(event.pos)
                 .is_some_and(|k| matches!(k.state, KeyState::Pressed(_) | KeyState::Released(_)));
 
         if check_held_buffer {
@@ -953,7 +1010,7 @@ impl<'a> Keyboard<'a> {
                 .filter(|k| matches!(k.state, KeyState::Pressed(_) | KeyState::Released(_)))
             {
                 // Releasing a key is already buffered
-                if !event.pressed && held_key.action == *key_action {
+                if !event.pressed && held_key.event.pos == event.pos {
                     debug!("Releasing a held key: {:?}", event);
                     let _ = decisions.push((held_key.event.pos, HeldKeyDecision::Release));
                     decision_for_current_key = KeyBehaviorDecision::Release;
@@ -1296,7 +1353,7 @@ impl<'a> Keyboard<'a> {
             self.process_key_action(&action, new_event, true, Instant::now())
                 .await;
             debug!("[Combo] {:?} triggered", action);
-            embassy_time::Timer::after_millis(20).await;
+            yield_now().await;
             // Reset other combos shadowed by the one that just fired.
             self.reset_shadowed_combos(&combo_actions);
         }
@@ -1415,10 +1472,9 @@ impl<'a> Keyboard<'a> {
 
             if let Some((next_action, triggered_actions)) = triggered {
                 debug!("[Combo] {:?} triggered", next_action);
-                self.held_buffer
-                    .keys
-                    .retain(|item| item.state != KeyState::WaitingCombo);
+                self.held_buffer.consume_chord(&triggered_actions);
                 self.reset_shadowed_combos(&triggered_actions);
+                self.flush_waiting_keys().await;
                 return (Some(next_action), true);
             }
             (None, false)
@@ -1476,11 +1532,15 @@ impl<'a> Keyboard<'a> {
     async fn dispatch_combos(&mut self, key_action: &KeyAction, event: KeyboardEvent) {
         self.trigger_delayed_combo(key_action, event).await;
 
+        self.flush_waiting_keys().await;
+    }
+
+    async fn flush_waiting_keys(&mut self) {
         // Dispatch all keys with state `WaitingCombo` in the held buffer
         let mut i = 0;
         while i < self.held_buffer.keys.len() {
             if self.held_buffer.keys[i].state == KeyState::WaitingCombo {
-                let key = self.held_buffer.keys.swap_remove(i);
+                let key = self.held_buffer.keys.remove(i);
                 debug!("[Combo] Dispatching combo: {:?}", key);
                 self.process_key_action(&key.action, key.event, false, key.press_time)
                     .await;
@@ -1489,7 +1549,7 @@ impl<'a> Keyboard<'a> {
             }
         }
 
-        // Reset triggered combo states
+        // Reset incomplete combo states
         self.keymap.with_combos_mut(|combos| {
             combos
                 .iter_mut()
@@ -1508,7 +1568,7 @@ impl<'a> Keyboard<'a> {
         if self.resync_active
             && matches!(
                 action,
-                Action::User(_)
+                Action::User(0..=191 | 224..=255)
                     | Action::KeyboardControl(_)
                     | Action::TriggerMacro(_)
                     | Action::Light(_)
@@ -1555,8 +1615,7 @@ impl<'a> Keyboard<'a> {
                 }
             }
             Action::LayerToggle(layer_num) => {
-                // Toggle a layer when the key is release
-                if !event.pressed {
+                if !event.pressed && !self.layers.toggle_held(layer_num) {
                     self.keymap.toggle_layer(layer_num);
                 }
             }
@@ -1688,8 +1747,8 @@ impl<'a> Keyboard<'a> {
         if event.pressed {
             self.process_key_action_normal(action, event).await;
 
-            // Wait 10ms, then send release
-            Timer::after_millis(10).await;
+            // HID reports are ordered by the channel, including rapid taps.
+            yield_now().await;
 
             event.pressed = false;
             self.process_key_action_normal(action, event).await;
@@ -1849,7 +1908,11 @@ impl<'a> Keyboard<'a> {
             }
             KeyboardAction::ComboOn => self.combo_on = true,
             KeyboardAction::ComboOff => self.combo_on = false,
-            KeyboardAction::ComboToggle => self.combo_on = !self.combo_on,
+            KeyboardAction::ComboToggle => {
+                if event.pressed {
+                    self.combo_on = !self.combo_on;
+                }
+            }
             KeyboardAction::Bootloader => {
                 // When releasing the key, process the boot action
                 if !event.pressed {
@@ -1897,6 +1960,10 @@ impl<'a> Keyboard<'a> {
             key = bound;
         }
 
+        // Never re-trigger one-shot keyboard-page media keys on reconnect.
+        if self.resync_active && event.pressed && ownership::suppress_restored_key(key) {
+            return;
+        }
         // Pre-check
         if event.pressed {
             // Record last press time, only for the simple key
@@ -1945,11 +2012,14 @@ impl<'a> Keyboard<'a> {
 
     /// Process layer switch action.
     fn process_action_layer_switch(&mut self, layer_num: u8, event: KeyboardEvent) {
-        // Change layer state only when the key's state is changed
-        if event.pressed {
-            self.keymap.activate_layer(layer_num);
-        } else {
-            self.keymap.deactivate_layer(layer_num);
+        match self.layers.hold(
+            layer_num,
+            event.pressed,
+            self.keymap.is_layer_active(layer_num),
+        ) {
+            Some(true) => self.keymap.activate_layer(layer_num),
+            Some(false) => self.keymap.deactivate_layer(layer_num),
+            None => (),
         }
     }
 
@@ -1969,6 +2039,9 @@ impl<'a> Keyboard<'a> {
             });
         }
 
+        if event.pressed && self.resync_active {
+            return;
+        }
         self.media_report.usage_id = if event.pressed { key.into() } else { 0 };
 
         self.send_media_report().await;
@@ -1977,6 +2050,9 @@ impl<'a> Keyboard<'a> {
     /// Process system control action. System control keys are keys in system page, such as power key.
     async fn process_action_system_control(&mut self, key: SystemControlKey, event: KeyboardEvent) {
         if event.pressed {
+            if self.resync_active {
+                return;
+            }
             self.system_control_report.usage_id = key as u8;
             self.send_system_control_report().await;
         } else {
@@ -1996,7 +2072,7 @@ impl<'a> Keyboard<'a> {
         self.keymap.set_mouse_buttons(self.mouse.report.buttons);
 
         if let MouseAction::SendReport = action {
-            self.send_mouse_report().await;
+            self.send_mouse_report(key).await;
         }
     }
 
@@ -2016,6 +2092,29 @@ impl<'a> Keyboard<'a> {
     }
 
     async fn process_user(&mut self, id: u8, event: KeyboardEvent) {
+        if (192..=223).contains(&id) {
+            let layer = id - 192;
+            if layer as usize >= self.keymap.num_layer() {
+                return;
+            }
+            let term = self
+                .keymap
+                .morse_default_profile()
+                .hold_timeout_ms()
+                .unwrap_or(200);
+            if self.resync_active {
+                self.tap_toggle = ownership::TapToggle::default();
+            } else if self.tap_toggle.update(
+                layer,
+                event.pressed,
+                Instant::now().as_millis() as u32,
+                term.into(),
+            ) {
+                self.layers.toggle_held(layer);
+            }
+            self.process_action_layer_switch(layer, event);
+            return;
+        }
         if self.resync_active {
             return;
         }
@@ -2026,7 +2125,7 @@ impl<'a> Keyboard<'a> {
             return;
         }
         // Preserve the unused legacy EC11 hold command at ID 26.
-        if (9..=33).contains(&id) && id != 26 {
+        if (9..=34).contains(&id) && id != 26 {
             if !event.pressed {
                 crate::panda_ui::command(id).await;
             }
@@ -2078,139 +2177,67 @@ impl<'a> Keyboard<'a> {
         }
     }
 
-    async fn execute_macro(&mut self, macro_idx: u8, event: KeyboardEvent) {
-        // Read macro operations until the end of the macro
-        let macro_idx = self.keymap.get_macro_sequence_start(macro_idx);
-        if let Some(macro_start_idx) = macro_idx {
-            let mut offset = 0;
-            loop {
-                // First, get the next macro operation
-                let (operation, new_offset) = self
-                    .keymap
-                    .get_next_macro_operation(macro_start_idx, offset);
-                // Execute the operation
-                match operation {
-                    MacroOperation::Press(k) => {
-                        self.macro_texting = false;
-                        self.register_key(k, event);
-                        self.send_keyboard_report_with_resolved_modifiers(true)
-                            .await;
-                    }
-                    MacroOperation::Release(k) => {
-                        self.macro_texting = false;
-                        self.unregister_key(k, event);
-                        self.send_keyboard_report_with_resolved_modifiers(false)
-                            .await;
-                    }
-                    MacroOperation::Tap(k) => {
-                        self.macro_texting = false;
-                        self.register_key(k, event);
-                        self.send_keyboard_report_with_resolved_modifiers(true)
-                            .await;
-                        embassy_time::Timer::after_millis(2).await;
-                        self.unregister_key(k, event);
-                        self.send_keyboard_report_with_resolved_modifiers(false)
-                            .await;
-                    }
-                    // A macro can't trigger another macro: that would re-enter this queue, and a
-                    // self- or cycle-triggering macro would loop here forever. Drop it at the source.
-                    #[cfg(feature = "vial")]
-                    MacroOperation::PressAction(Action::TriggerMacro(_))
-                    | MacroOperation::ReleaseAction(Action::TriggerMacro(_))
-                    | MacroOperation::TapAction(Action::TriggerMacro(_)) => {
-                        warn!("A macro cannot trigger another macro");
-                    }
-                    // Extended (16-bit) keycodes (BT profile, PDF, ...) run the decoded action
-                    // through the normal dispatcher, with press/release synthesized from the event.
-                    #[cfg(feature = "vial")]
-                    MacroOperation::PressAction(action) => {
-                        self.macro_texting = false;
-                        self.process_key_action_normal(
-                            action,
-                            KeyboardEvent {
-                                pressed: true,
-                                ..event
-                            },
-                        )
-                        .await;
-                    }
-                    #[cfg(feature = "vial")]
-                    MacroOperation::ReleaseAction(action) => {
-                        self.macro_texting = false;
-                        self.process_key_action_normal(
-                            action,
-                            KeyboardEvent {
-                                pressed: false,
-                                ..event
-                            },
-                        )
-                        .await;
-                    }
-                    #[cfg(feature = "vial")]
-                    MacroOperation::TapAction(action) => {
-                        self.macro_texting = false;
-                        self.process_key_action_normal(
-                            action,
-                            KeyboardEvent {
-                                pressed: true,
-                                ..event
-                            },
-                        )
-                        .await;
-                        embassy_time::Timer::after_millis(2).await;
-                        self.process_key_action_normal(
-                            action,
-                            KeyboardEvent {
-                                pressed: false,
-                                ..event
-                            },
-                        )
-                        .await;
-                    }
-                    MacroOperation::Text(k, is_cap) => {
-                        self.macro_texting = true;
-                        self.macro_caps = is_cap;
-                        if is_cap {
-                            self.send_keyboard_report_with_resolved_modifiers(true)
-                                .await;
-                            embassy_time::Timer::after_millis(12).await;
-                        }
-                        self.register_keycode(k, event);
-                        self.send_keyboard_report_with_resolved_modifiers(true)
-                            .await;
-                        embassy_time::Timer::after_millis(12).await;
-                        self.unregister_keycode(k, event);
-                        self.send_keyboard_report_with_resolved_modifiers(false)
-                            .await;
-                        if is_cap {
-                            self.macro_caps = false;
-                            embassy_time::Timer::after_millis(12).await;
-                            self.send_keyboard_report_with_resolved_modifiers(false)
-                                .await;
-                        }
-                    }
-                    MacroOperation::Delay(t) => {
-                        embassy_time::Timer::after_millis(t as u64).await;
-                    }
-                    MacroOperation::End => {
-                        if self.macro_texting {
-                            //restore the state of the keyboard (held modifiers, etc.) after text typing
-                            self.send_keyboard_report_with_resolved_modifiers(false)
-                                .await;
-                            self.macro_texting = false;
-                        }
-                        break;
-                    }
-                };
-
-                offset = new_offset;
-                if offset > MACRO_SPACE_SIZE {
-                    break;
-                }
-                embassy_time::Timer::after_millis(1).await;
+    /// Advance one macro operation per deadline. Long Delay operations and
+    /// text pacing share the input scheduler with mouse, combo and TD timers.
+    async fn advance_macro(&mut self) {
+        let Some((start, offset, _)) = self.macro_cursor.take() else {
+            return;
+        };
+        let (op, next) =
+            MacroOperation::get_next_macro_operation(&self.macro_program, start, offset);
+        let mut delay = 1u64;
+        self.macro_step = true;
+        match op {
+            MacroOperation::End => {
+                self.macro_step = false;
+                return;
             }
-        } else {
-            error!("Macro not found");
+            MacroOperation::Delay(ms) => delay = ms.into(),
+            MacroOperation::Press(k) => self.macro_key(Action::Key(KeyCode::Hid(k)), true).await,
+            MacroOperation::Release(k) => self.macro_key(Action::Key(KeyCode::Hid(k)), false).await,
+            MacroOperation::Tap(k) => self.macro_tap(Action::Key(KeyCode::Hid(k))).await,
+            #[cfg(feature = "vial")]
+            MacroOperation::TapAction(a) => self.macro_tap(a).await,
+            #[cfg(feature = "vial")]
+            MacroOperation::PressAction(a) => self.macro_key(a, true).await,
+            #[cfg(feature = "vial")]
+            MacroOperation::ReleaseAction(a) => self.macro_key(a, false).await,
+            MacroOperation::Text(k, caps) => {
+                let mut event = KeyboardEvent::key(254, 16, true);
+                self.macro_texting = true;
+                self.macro_caps = caps;
+                self.register_keycode(k, event);
+                self.send_keyboard_report_with_resolved_modifiers(true)
+                    .await;
+                event.pressed = false;
+                self.unregister_keycode(k, event);
+                self.macro_caps = false;
+                self.macro_texting = false;
+                self.send_keyboard_report_with_resolved_modifiers(false)
+                    .await;
+                delay = 12;
+            }
+        }
+        self.macro_step = false;
+        if next > offset && next <= MACRO_SPACE_SIZE {
+            self.macro_cursor = Some((start, next, Instant::now() + Duration::from_millis(delay)));
+        }
+    }
+
+    async fn macro_key(&mut self, action: Action, down: bool) {
+        if matches!(action, Action::TriggerMacro(_) | Action::No) {
+            return;
+        }
+        if let Some(slot) = self.macro_owners.update(action, down) {
+            self.process_key_action_normal(action, KeyboardEvent::key(254, slot, down))
+                .await;
+        }
+    }
+
+    async fn macro_tap(&mut self, action: Action) {
+        if !matches!(action, Action::TriggerMacro(_) | Action::No) {
+            self.process_key_action_tap(action, KeyboardEvent::key(254, 17, true))
+                .await;
         }
     }
 
@@ -2226,7 +2253,11 @@ impl<'a> Keyboard<'a> {
         let raw_keys = self.held_keycodes.map(|key| key as u8);
         #[cfg(all(feature = "panda_usb", feature = "_nrf_ble", feature = "storage"))]
         let (raw_keys, modifiers) = {
-            let match_mods = self.resolve_explicit_modifiers(pressed).into_bits();
+            let match_mods = if self.macro_texting {
+                modifiers
+            } else {
+                self.resolve_explicit_modifiers(pressed).into_bits()
+            };
             let layer = self.keymap.active_layer();
             let now = Instant::now().as_millis();
             crate::panda_persist::with_overrides(|rules| {
@@ -2250,6 +2281,18 @@ impl<'a> Keyboard<'a> {
             modifiers,
             crate::panda_input::WIN_LOCK.load(core::sync::atomic::Ordering::Relaxed),
         );
+        if let Some(slot) = self.count_slot.take() {
+            let usage = raw_keys[slot];
+            if usage != 0
+                && !raw_keys
+                    .iter()
+                    .enumerate()
+                    .any(|(i, k)| i != slot && *k == usage)
+            {
+                crate::panda_wpm::record(usage, modifiers);
+                crate::panda_stats::record(usage, modifiers, Instant::now().as_millis() as u32);
+            }
+        }
         KeyboardReport {
             modifier: modifiers,
             reserved: 0,
@@ -2285,8 +2328,8 @@ impl<'a> Keyboard<'a> {
 
     /// Send mouse report. Rate is implicitly bounded by the repeat interval
     /// for movement/wheel, but button events are sent immediately.
-    pub(crate) async fn send_mouse_report(&mut self) {
-        self.send_report(Report::MouseReport(self.mouse.get_report()))
+    pub(crate) async fn send_mouse_report(&mut self, key: HidKeyCode) {
+        self.send_report(Report::MouseReport(self.mouse.event_report(key)))
             .await;
         yield_now().await;
     }
@@ -2320,14 +2363,11 @@ impl<'a> Keyboard<'a> {
             .or_else(|| self.held_keycodes.iter().position(|&k| k == HidKeyCode::No));
 
         if let Some(slot) = slot {
-            if !self.resync_active && matches!(event.pos, crate::event::KeyboardEventPos::Key(_)) {
-                let effective_mods = self.resolve_modifiers(true).into_bits();
-                let mods = self.gui_guard.visible(
-                    effective_mods,
-                    crate::panda_input::WIN_LOCK.load(core::sync::atomic::Ordering::Relaxed),
-                );
-                crate::panda_wpm::record(key as u8, mods);
-                crate::panda_stats::record(key as u8, mods, Instant::now().as_millis() as u32);
+            if !self.resync_active
+                && !self.macro_step
+                && matches!(event.pos, KeyboardEventPos::Key(_))
+            {
+                self.count_slot = Some(slot);
             }
             self.held_keycodes[slot] = key;
             self.registered_keys[slot] = Some(event);

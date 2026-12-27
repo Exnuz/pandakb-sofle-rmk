@@ -481,17 +481,17 @@ mod hybrid {
         let mut r = Router::new();
         let f = Frame::default();
         for t in 0..5 {
-            assert!(!r.wire(t, 1, f, [255; 3]));
+            assert!(!r.wire(t, 1, f, [255; 8]));
         }
         r.hello(1, f, 5);
-        assert!(!r.wire(6, 1, f, [255; 3]));
-        assert!(!r.wire(106, 1, f, [255; 3]));
-        assert!(!r.wire(107, 2, f, [255; 3]));
-        assert!(r.wire(108, 1, f, [255; 3]));
+        assert!(!r.wire(6, 1, f, [255; 8]));
+        assert!(!r.wire(106, 1, f, [255; 8]));
+        assert!(!r.wire(107, 2, f, [255; 8]));
+        assert!(r.wire(108, 1, f, [255; 8]));
         assert!(r.active(207));
         assert!(!r.active(208));
         r.hello(2, f, 209);
-        assert!(!r.wire(210, 1, f, [255; 3]));
+        assert!(!r.wire(210, 1, f, [255; 8]));
     }
     #[test]
     fn fastest_transport_wins_and_no_duplicate_on_crossover() {
@@ -502,7 +502,7 @@ mod hybrid {
         let up = s.update(4, 5, false);
         r.radio(up);
         assert!(r.wire(12, 321, up, s.history));
-        assert!(!r.wire(13, 321, down, [29, 255, 255]));
+        assert!(!r.wire(13, 321, down, [29, 255, 255, 255, 255, 255, 255, 255]));
         assert_eq!(
             drain(&mut r),
             [
@@ -596,20 +596,20 @@ mod hybrid {
     fn bad_history_and_impossible_masks_cannot_press_keys_or_renew_link() {
         let (mut r, mut s) = pair();
         let f = s.update(3, 3, true);
-        assert!(!r.wire(14, 321, f, [30, 0, 0]));
-        assert!(!r.wire(18, 321, f, [20, 0, 0]));
-        assert!(!r.wire(22, 321, Frame { seq: 0, held: 4 }, [255; 3]));
+        assert!(!r.wire(14, 321, f, [30, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!r.wire(18, 321, f, [20, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!r.wire(22, 321, Frame { seq: 0, held: 4 }, [255; 8]));
         let invalid = Frame {
             seq: 1,
             held: 3 << 30,
         };
-        assert!(!r.wire(28, 321, invalid, [255; 3]));
+        assert!(!r.wire(28, 321, invalid, [255; 8]));
         r.radio(invalid);
         assert!(!r.active(109));
         assert!(r.pop().is_none());
     }
     #[test]
-    fn gap_over_three_edges_keeps_fifo_but_bounds_held_state_repair() {
+    fn gap_over_eight_edges_keeps_fifo_but_bounds_held_state_repair() {
         let (mut r, mut s) = pair();
         r.radio(s.update(0, 0, true));
         assert!(r.pop().unwrap().down);
@@ -617,6 +617,10 @@ mod hybrid {
         s.update(0, 1, true);
         s.update(0, 1, false);
         s.update(0, 2, true);
+        for _ in 0..3 {
+            s.update(0, 3, true);
+            s.update(0, 3, false);
+        }
         assert!(!r.wire(12, 321, s.frame, s.history));
         assert!(!r.wire(43, 321, s.frame, s.history));
         assert!(r.pop().is_none());
@@ -667,5 +671,25 @@ mod hybrid {
             bits ^= 1 << edge.id;
         }
         assert_eq!(bits, 0);
+    }
+}
+
+#[test]
+fn offline_encoder_cancels_pending_tap_both_before_and_after_release() {
+    for moment in [0, 1] {
+        let mut keys = sync::ReconnectKeys::new();
+        keys.key(0, 0, true, 100);
+        if moment == 0 {
+            keys.encoder(103);
+        }
+        keys.key(0, 0, false, 110);
+        if moment == 1 {
+            keys.encoder(133);
+        }
+        assert_eq!(keys.connect(200), (0, None));
+        keys.offline();
+        keys.key(0, 1, true, 5000);
+        keys.key(0, 1, false, 5100);
+        assert_eq!(keys.connect(5200), (0, Some(1)));
     }
 }

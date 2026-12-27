@@ -1,4 +1,4 @@
-//! Standalone tests/preview of the actual RC9.20 renderer, without USB/BLE devices.
+//! Standalone tests/preview of the actual RC9.26 renderer, without USB/BLE devices.
 #![allow(dead_code, unexpected_cfgs)]
 extern crate self as embassy_time;
 pub struct Instant;
@@ -29,6 +29,8 @@ mod pixel_font;
 mod render;
 #[path = "../../rmk-ui-core/rmk/src/panda_system.rs"]
 mod system;
+#[path = "../src/transition.rs"]
+mod transition;
 use render::{Frame, Model, Stats, SystemModel, frame_key};
 
 fn model(history: &[u8; 30]) -> Model<'_> {
@@ -756,11 +758,11 @@ fn export_actual_framebuffer_preview() {
         examples.push((label, s, 0, 0, page, 100));
     }
     let mut html = String::from(
-        "<!doctype html><meta charset='utf-8'><title>RC9.20 actual framebuffer preview</title><style>body{background:#121720;color:#e8f1fa;font:14px system-ui;margin:28px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}.card{background:#1d2633;border-radius:12px;padding:12px}.pair{display:flex;gap:22px;justify-content:center}svg{width:96px;height:384px;border:6px solid #060a10;image-rendering:pixelated}h2{font-size:14px}</style><h1>RC9.20 · actual Rust framebuffer</h1><p>Top left shows the key path between halves (TRRS, BLE, or --). Bottom shows the host. HOST? means RIGHT awaits fresh status. Q is wire quality. MS is round-trip time in milliseconds. TR and BT count presses delivered by each path, ER counts errors. Default graph shows 15 × 4-second bars. Logical 32×128 view; hardware rotation is tested separately. No hardware connected.</p><div class='grid'>",
+        "<!doctype html><meta charset='utf-8'><title>RC9.26 actual framebuffer preview</title><style>body{background:#121720;color:#e8f1fa;font:14px system-ui;margin:28px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}.card{background:#1d2633;border-radius:12px;padding:12px}.pair{display:flex;gap:22px;justify-content:center}svg{width:96px;height:384px;border:6px solid #060a10;image-rendering:pixelated}h2{font-size:14px}</style><h1>RC9.26 · actual Rust framebuffer</h1><p>Top left shows the key path between halves (TRRS, BLE, or --). Bottom shows the host. HOST? means RIGHT awaits fresh status. Q is wire quality. MS is round-trip time in milliseconds. TR and BT count presses delivered by each path, ER counts errors. Default graph shows 15 × 4-second bars. Logical 32×128 view; hardware rotation is tested separately. No hardware connected.</p><div class='grid'>",
     );
     for (label, screen, event, page) in [
         ("Panda · cable connected", 0, 7, 0),
-        ("Compact · typing and power", 1, 0, 0),
+        ("Compact · RGB and power", 1, 0, 0),
         ("Link · counters and quality", 2, 0, 0),
         ("Battery estimates and USB", 0, 0, 7),
         ("Panda · wireless fallback", 0, 8, 0),
@@ -1033,6 +1035,19 @@ fn preview_913_and_event_frames() {
         assert!(!frames.contains(&frame.pixels));
         frames.push(frame.pixels);
     }
+    for (page, usb) in [(7, true), (0, false)] {
+        let mut sample = settings();
+        sample.right_battery = Some(76);
+        sample.diagnostics = sample_diagnostics(1);
+        sample.diagnostics.usb[0] = usb;
+        let mut m = model(&[0; 30]);
+        m.page = page;
+        m.usb = usb;
+        m.brightness = 0;
+        let frame = Frame::draw_with_system(true, &m, &sample, 500);
+        assert!(!frames.contains(&frame.pixels));
+        frames.push(frame.pixels);
+    }
     if let Ok(path) = std::env::var("SOFLE_WEB_FRAMES") {
         use std::fmt::Write;
         let mut module = String::from(
@@ -1077,7 +1092,7 @@ fn diagnostic_screen_and_compact_are_distinct_and_keep_host_footer() {
     s.right_battery = Some(100);
     for mode in 0..=2 {
         s.diagnostics = sample_diagnostics(mode);
-        s.diagnostics.usb = [true, true];
+        s.diagnostics.usb = [true, false];
         s.diagnostics.wire_presses = u16::MAX;
         s.diagnostics.ble_presses = u16::MAX;
         s.diagnostics.errors = u16::MAX;
@@ -1260,7 +1275,7 @@ fn benchmark_left_frames() {
             }
             key = Some(next_key);
             draws += 1;
-            let next = Frame::draw_with_system(true, &m, &s, i * 50).hardware();
+            let next = Frame::draw_keyed(&m, &s, i * 50, &next_key).hardware();
             for (prev, page) in previous.chunks_exact(128).zip(next.chunks_exact(128)) {
                 bytes += u64::from(
                     display_update::dirty_spans(prev, page, i == 0)
@@ -1274,5 +1289,112 @@ fn benchmark_left_frames() {
             "{label}: {} ns/frame incl. hardware packing, {draws}/1200 draws, {bytes} modeled bus bytes/min",
             times[2]
         );
+    }
+}
+
+#[test]
+fn compact_is_independent_of_wpm_and_tracks_actual_light_and_usb() {
+    let hist = [0; 30];
+    let mut m = model(&hist);
+    let mut s = settings();
+    s.diagnostics = sample_diagnostics(1);
+    s.right_battery = Some(81);
+    m.usb = true;
+    m.brightness = 0;
+    let key = frame_key(true, &m, &s, 0);
+    let original = Frame::draw_keyed(&m, &s, 0, &key);
+    let mut expected = Frame::new();
+    expected.text("USB", 21, 1, 1, true);
+    expected.text("OFF", 21, 21, 1, true);
+    assert_eq!(
+        region(&original, 17, 1, 15, 5),
+        region(&expected, 17, 1, 15, 5)
+    );
+    assert_eq!(
+        region(&original, 17, 21, 15, 5),
+        region(&expected, 17, 21, 15, 5)
+    );
+    m.wpm = 999;
+    assert_eq!(key, frame_key(true, &m, &s, 0));
+    assert_eq!(
+        original.pixels,
+        Frame::draw_with_system(true, &m, &s, 0).pixels
+    );
+    for i in 0..2 {
+        let mut changed = s;
+        changed.diagnostics.mv[i] += 20;
+        assert_ne!(key, frame_key(true, &m, &changed, 0));
+        assert_ne!(
+            original.pixels,
+            Frame::draw_with_system(true, &m, &changed, 0).pixels
+        );
+    }
+    s.diagnostics.usb[1] = true;
+    assert_ne!(key, frame_key(true, &m, &s, 0));
+    let on_usb = Frame::draw_with_system(true, &m, &s, 0);
+    assert_ne!(original.pixels, on_usb.pixels);
+    s.right_battery = None;
+    assert_eq!(
+        on_usb.pixels,
+        Frame::draw_with_system(true, &m, &s, 0).pixels
+    );
+    m.brightness = 20;
+    assert_ne!(
+        on_usb.pixels,
+        Frame::draw_with_system(true, &m, &s, 0).pixels
+    );
+}
+
+#[test]
+fn latency_is_sampled_and_expired_immediately_without_wire() {
+    let mut meter = display_update::WireMeter::default();
+    let start = u32::MAX - 100;
+    for i in 0..250 {
+        assert_eq!(
+            meter.read(start.wrapping_add(i), true, 94, 4356 + i as u16, false),
+            (94, 44)
+        );
+    }
+    assert_eq!(meter.read(149, true, 95, 5099, false), (95, 51));
+    assert_eq!(meter.read(150, false, 95, 5099, false), (255, 0));
+    assert_eq!(meter.read(151, true, 90, 3599, true), (90, 36));
+    assert_eq!(meter.read(650, true, 91, 4600, true), (90, 36));
+    assert_eq!(meter.read(651, true, 91, 4600, true), (91, 46));
+}
+
+#[test]
+fn failed_i2c_retries_back_off_and_recover_with_wrapping_clock() {
+    let mut retry = display_update::PanelRetry::default();
+    let mut now = u32::MAX - 200;
+    for delay in [100, 200, 400, 800, 1600, 2000, 2000] {
+        assert!(retry.ready(now));
+        retry.finish(now, false);
+        now = now.wrapping_add(delay);
+        assert!(!retry.ready(now.wrapping_sub(1)));
+    }
+    assert!(retry.ready(now));
+    retry.finish(now, true);
+    assert!(retry.ready(now));
+    retry.finish(now, false);
+    assert!(retry.ready(now + 100));
+}
+
+#[test]
+fn layer_fade_duration_handles_zero_and_timer_wrap() {
+    for duration_ms in [0u16, 50, 100, 150, 200, 300] {
+        let mut blend = transition::LayerBlend::new();
+        let start = u32::MAX - 31;
+        let previous = [[48; 3]; 36];
+        blend.step(start, 1, true, None, duration_ms);
+        let initial = blend.step(start, 2, true, Some(&previous), duration_ms);
+        if duration_ms == 0 {
+            assert_eq!(initial, 100);
+            continue;
+        }
+        assert_eq!(initial, 0);
+        let mid = start.wrapping_add(u32::from(duration_ms) / 2);
+        assert_eq!(blend.step(mid, 2, true, None, duration_ms), 50);
+        let end = start.wrapping_add(u32::from(duration_ms));
+        assert_eq!(blend.step(end, 2, true, None, duration_ms), 100);
     }
 }

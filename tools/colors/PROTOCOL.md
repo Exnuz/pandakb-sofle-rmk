@@ -139,7 +139,7 @@ follow LEFT idle flag, RGB L/R 0–100, VDDH L/R correction in mV + 100, USB/bat
 inherit/auto/eco/normal, notice off/900/1800/3000 ms, format 1), system revision LE16 at
 13, ready at 15. B7 echoes the values and expected revision after volatile update.
 Verify with B6 before B5 Save all. Device exports include linkReference when connected.
-Use this reference manually. Imports never switch transport automatically.
+Import stages a local draft. Imports never switch transport automatically.
 
 B8 and B9 byte 2 is 1. B8 byte 3 bits are LEFT USB, RIGHT USB, fresh RIGHT, RIGHT RGB visible.
 Byte 4 is smoothed response quality (255 unknown), 5 last fault. LE16 from 6 are RTT µs,
@@ -147,3 +147,21 @@ radio-first count, VDDH L/R mV, valid, errors, invalid, timeout, scan last/max/p
 stack L/R in 4-byte units. B9 LE16 counters at 3 are OK, absent/timeout, invalid/CRC,
 DMA stop, busy, clock, late, UART, degraded. Diagnostic counters can wrap. Neither these
 readings nor VBUS establish safe power sharing. Link quality is unrelated to BLE RSSI.
+
+## RC9.26 extension
+
+AC[16] = 1 enables the following only if AC[15] = 1. B6/B7 still carry 11 bytes.
+LEFT dashboard 3 selects Panda on VBUS and Overview on battery. Config byte 10
+is 1 | (policy << 1) | (transition << 3). Policies 0–2 are balanced, performance,
+saver. Transitions 0–5 select 100, 0, 50, 150, 200, 300 ms. B9[21] gives
+absent/probe/live/lost/fault/disabled/stopped. A connected receiver appends
+stack in units of 4 bytes and firmware version at LE16 offsets 22 and 24.
+
+BA selects a page in byte 2. Page 0 holds eight wire events from byte 3, each
+a code and LE16 age in seconds (saturates at 65535). Pages 1–2 hold two
+13-byte day records at offset 4 (local days since 1970 LE16, text count LE32,
+active seconds LE24, peak WPM LE16, physical presses LE16 saturating at 65535).
+Pages 3–12 hold six LE32 physical counters per matrix row from byte 4.
+BA[3] on nonzero pages indicates clock sync. Reads are live and can span a press.
+BB sets local days since epoch and seconds since midnight as LE32 at 2 and 6.
+This is explicit, never sent during discovery. Sync again after reboot or a time zone change.

@@ -308,7 +308,7 @@ pub fn verify() {
     CLOCK.fetch_add(120_000, Relaxed);
     menu::timeout();
     assert_eq!(page(), 0);
-    for n in 9..=33 {
+    for n in 9..=34 {
         let code = 0x7e00 + n;
         assert_eq!(
             keycode_convert::to_via_keycode(keycode_convert::from_via_keycode(code)),

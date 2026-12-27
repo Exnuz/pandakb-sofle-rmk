@@ -14,7 +14,8 @@ pub fn verify() {
     assert_eq!(capabilities_reply[12..14], [0x99, 1]);
     assert_eq!(capabilities_reply[14], 1);
     assert_eq!(capabilities_reply[15], 1);
-    assert!(capabilities_reply[16..].iter().all(|v| *v == 0));
+    assert_eq!(capabilities_reply[16], 1);
+    assert!(capabilities_reply[17..].iter().all(|v| *v == 0));
     assert!(panda_reply::matches(
         &capabilities_request,
         &capabilities_reply
@@ -276,4 +277,30 @@ fn link_policy_and_telemetry() {
     assert_eq!(link::mv(false), 4100);
     assert!(!link::right_visible());
     assert!(crate::panda_system::RIGHT_BATTERY.load(Relaxed) > 80);
+    let mut cfg = link::settings();
+    cfg[10] = 45;
+    cfg[5] = 130;
+    assert!(link::apply(cfg, crate::panda_system::SYS_REV.load(Relaxed)));
+    assert_eq!(link::mv(true), 3943);
+    assert_eq!(
+        (link::policy(), link::transition_ms(), link::power(true, 2)),
+        (2, 300, 1)
+    );
+    link::cycle_dashboard();
+    assert_eq!(link::dashboard(), 0);
+    link::wire_event(3);
+    link::sample(false, 0, 1);
+    assert_eq!((link::quality(), link::rtt_us()), (255, 0));
+    let mut req = [0; 32];
+    req[..2].copy_from_slice(&[2, 0xba]);
+    link::packet(&req, &mut q);
+    assert_eq!(q[3], 19);
+    for v in [0, 7, 47, 49, 255] {
+        cfg[10] = v;
+        assert!(!link::apply(
+            cfg,
+            crate::panda_system::SYS_REV.load(Relaxed)
+        ));
+    }
+    link::restore([0; 11]);
 }

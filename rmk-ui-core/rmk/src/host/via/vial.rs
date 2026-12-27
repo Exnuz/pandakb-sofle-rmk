@@ -303,7 +303,15 @@ pub(crate) async fn process_vial<'a>(
 
                     let morse_idx = report.output_data[3];
 
+                    report.input_data[0] = 0xff;
                     if (morse_idx as usize) < ctx.morses_len() {
+                        // Reject a nested action before touching any of the four fields.
+                        for pair in report.output_data[4..12].chunks_exact(2) {
+                            if !super::keycode_convert::dance_action_supported(LittleEndian::read_u16(pair)) {
+                                return;
+                            }
+                        }
+                        report.input_data[0] = 0;
                         // Extract morse (also known as "tap dance" in vial)
                         let tap = from_via_keycode(LittleEndian::read_u16(&report.output_data[4..6]));
                         let hold = from_via_keycode(LittleEndian::read_u16(&report.output_data[6..8]));
@@ -376,7 +384,9 @@ pub(crate) async fn process_vial<'a>(
                         output,
                         layer: None,
                     };
-                    ctx.set_combo(combo_idx, config).await;
+                    if !ctx.set_combo(combo_idx, config).await {
+                        report.input_data[0] = 0xff;
+                    }
                 }
                 VialDynamic::DynamicVialKeyOverrideGet => {
                     report.input_data.fill(0);

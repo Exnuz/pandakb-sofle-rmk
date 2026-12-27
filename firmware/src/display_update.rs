@@ -81,6 +81,57 @@ pub fn power_plan(
         shift,
     }
 }
+/// A missing panel must not monopolize the executor. Only throttle the bus:
+/// menu state, statistics and wake events still advance at their normal rate.
+#[derive(Default)]
+pub struct PanelRetry {
+    failed_at: u32,
+    delay_ms: u32,
+}
+impl PanelRetry {
+    pub fn ready(&self, now: u32) -> bool {
+        now.wrapping_sub(self.failed_at) >= self.delay_ms
+    }
+    pub fn finish(&mut self, now: u32, ok: bool) {
+        self.failed_at = now;
+        self.delay_ms = if ok {
+            0
+        } else {
+            (self.delay_ms * 2).clamp(100, 2000)
+        };
+    }
+}
+
+/// Sample changing wire metrics at most four times a second without delaying
+/// route transitions, key counters, or other OLED content.
+#[derive(Default)]
+pub struct WireMeter {
+    reading: Option<(u32, u8, u16)>,
+}
+impl WireMeter {
+    pub fn read(
+        &mut self,
+        now: u32,
+        active: bool,
+        quality: u8,
+        rtt_us: u16,
+        saver: bool,
+    ) -> (u8, u16) {
+        if !active {
+            self.reading = None;
+            return (255, 0);
+        }
+        let interval = if saver { 500 } else { 250 };
+        if let Some((at, q, rtt)) = self.reading
+            && now.wrapping_sub(at) < interval
+        {
+            return (q, rtt);
+        }
+        let rtt = ((u32::from(rtt_us) + 50) / 100) as u16;
+        self.reading = Some((now, quality, rtt));
+        (quality, rtt)
+    }
+}
 /// Link changes are independent of keyboard host or RGB animation speed.
 #[derive(Default)]
 pub struct RouteNotice {

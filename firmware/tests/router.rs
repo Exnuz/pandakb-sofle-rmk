@@ -28,6 +28,7 @@ impl Timer {
         .await
     }
 }
+mod panda_link { pub fn stack_units()->u16{100} }
 mod panda_system {
     pub const VERSION: u16 = 0x0808;
     pub static RECEIVER_VERSION: core::sync::atomic::AtomicU16 =

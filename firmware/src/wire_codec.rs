@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: MIT
-//! RC9.20 physical link. Both fixed frame sizes carry CRC-16. The tags
+//! RC9.26 physical link. Both fixed frame sizes carry CRC-16. The tags
 //! distinguish compact key polls from larger, bidirectional control slots.
 //! A session cookie correlates devices, it is not authentication.
-const QUERY_TAG: u8 = 0xc3;
-const REPLY_TAG: u8 = 0x3c;
+const QUERY_TAG: u8 = 0xc4;
+const REPLY_TAG: u8 = 0x3e;
 pub const QUERY: usize = 8;
-pub const REPLY: usize = 16;
+pub const REPLY: usize = 21;
 pub const CONTROL: usize = 32;
 pub const LONG_QUERY: usize = QUERY + CONTROL;
 pub const LONG_REPLY: usize = REPLY + CONTROL;
-pub type Snapshot = (u16, u32, u16, [u8; 3]);
+pub type Snapshot = (u16, u32, u16, [u8; 8]);
 pub const EMPTY: [u8; CONTROL] = [255; CONTROL];
 pub const TURN_US: u64 = 900;
+#[cfg(feature = "fast-wire")]
+pub const BAUD: u64 = 115_200;
+#[cfg(not(feature = "fast-wire"))]
 pub const BAUD: u64 = 57_600;
 pub const RX_MARGIN_US: u64 = 5_200;
 pub const TX_WINDOW_US: u64 = 3_800;
@@ -95,7 +98,7 @@ fn pack_reply<const N: usize>(id: u16, (seq, keys, cookie, history): Snapshot) -
     f[3..5].copy_from_slice(&seq.to_le_bytes());
     f[5..9].copy_from_slice(&keys.to_le_bytes());
     f[9..11].copy_from_slice(&cookie.to_le_bytes());
-    f[11..14].copy_from_slice(&history);
+    f[11..19].copy_from_slice(&history);
     f
 }
 pub fn reply(id: u16, snap: Snapshot) -> [u8; REPLY] {
@@ -105,7 +108,7 @@ pub fn reply(id: u16, snap: Snapshot) -> [u8; REPLY] {
 }
 pub fn long_reply(id: u16, snap: Snapshot, payload: [u8; CONTROL]) -> [u8; LONG_REPLY] {
     let mut f = pack_reply(id, snap);
-    f[14..14 + CONTROL].copy_from_slice(&payload);
+    f[19..19 + CONTROL].copy_from_slice(&payload);
     seal(&mut f);
     f
 }
@@ -123,7 +126,7 @@ pub fn read_reply<const N: usize>(f: &[u8; N], id: u16, cookie: u16) -> Option<S
     }
     let seq = u16::from_le_bytes([f[3], f[4]]);
     let keys = u32::from_le_bytes(f[5..9].try_into().ok()?);
-    let history: [u8; 3] = f[11..14].try_into().ok()?;
+    let history: [u8; 8] = f[11..19].try_into().ok()?;
     // The encoder cannot be held clockwise and counterclockwise together.
     if keys >> 30 == 3 || history.iter().any(|&v| v > 31 && v != 255) {
         return None;
@@ -176,6 +179,66 @@ impl Cadence {
             self.recent = false;
             self.failures = 0;
             if idle && self.absent > 3 { 2000 } else { 500 }
+        }
+    }
+}
+
+/// A short input poll always follows a control slot, even under saturation.
+/// An occasional empty slot collects reports and palette ACKs from RIGHT.
+pub fn control_slot(
+    cookie: u16,
+    ble: bool,
+    pending: bool,
+    previous_long: bool,
+    elapsed_ms: u64,
+    policy: u8,
+) -> bool {
+    extended(cookie, ble)
+        && !previous_long
+        && (pending
+            || elapsed_ms
+                >= match policy {
+                    1 => 40,
+                    2 => 150,
+                    _ => 80,
+                })
+}
+pub fn delay_ms(base: u64, idle: bool, policy: u8) -> u64 {
+    match (base, policy) {
+        (23, 1) => 4,
+        (23, 2) => 32,
+        (1, 2) if !idle => 3,
+        (500, 2) if idle => 1000,
+        (2000, 2) => 4000,
+        _ => base,
+    }
+}
+#[derive(Default)]
+pub struct WireState {
+    last: Option<u64>,
+}
+impl WireState {
+    pub fn known(&self) -> bool {
+        self.last.is_some()
+    }
+    pub fn status(&mut self, now: u64, fault: u8, accepted: bool) -> u8 {
+        if fault == 3 {
+            return 6;
+        }
+        if accepted {
+            self.last = Some(now);
+            return 2;
+        }
+        if fault == 0 {
+            return 1;
+        }
+        if fault != 1 {
+            return 4;
+        }
+        match self.last {
+            Some(t) if now.saturating_sub(t) < 100 => 2,
+            Some(_) => 3,
+            None => 0,
         }
     }
 }

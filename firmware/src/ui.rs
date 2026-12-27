@@ -23,6 +23,18 @@ use rmk::panda_ui as state;
 use rmk::split::hybrid;
 use rmk::types::{self, battery::BatteryStatus};
 pub static PHASE: AtomicU8 = AtomicU8::new(1);
+// Last applied brightness after per-half adjustment, sleep, mode and safety cap.
+// A lit LED can still be dark in a black palette or during a layer fade.
+static APPLIED_RGB: AtomicU8 = AtomicU8::new(0);
+fn battery_percent(left: bool) -> Option<u8> {
+    if state::usb_powered() {
+        return None;
+    }
+    link_config::percent(left).or_else(|| match state::battery() {
+        BatteryStatus::Available { level, .. } => level,
+        _ => None,
+    })
+}
 bind_interrupts!(struct UiIrqs{TWISPI0=>twim::InterruptHandler<TWISPI0>;SPIM3=>spim::InterruptHandler<SPI3>;});
 async fn command(i2c: &mut twim::Twim<'static>, bytes: &[u8]) -> bool {
     let mut b = [0u8; 32];
@@ -145,6 +157,7 @@ fn system_model(
     now: u32,
     avg: u16,
     split_connected: bool,
+    meter: &mut display_update::WireMeter,
 ) -> render::SystemModel {
     let v = rmk::panda_stats::snapshot(now);
     let opts = rmk::panda_prefs::extra();
@@ -166,6 +179,7 @@ fn system_model(
     } else {
         0
     };
+    let wired = hybrid::wired_active();
     let mut diagnostics = render::Diagnostics {
         screen: dashboard,
         ..Default::default()
@@ -176,10 +190,19 @@ fn system_model(
         diagnostics.mv = [link_config::mv(true), link_config::mv(false)].map(|mv| mv / 10 * 10);
         if dashboard == 2 {
             diagnostics.mode = link_config::mode();
-            diagnostics.quality = link_config::quality();
+            (diagnostics.quality, diagnostics.rtt_tenth_ms) = meter.read(
+                now,
+                wired && diagnostics.mode != 1,
+                link_config::quality(),
+                link_config::rtt_us(),
+                link_config::policy() == 2,
+            );
             diagnostics.errors = link_config::errors();
-            diagnostics.fault = link_config::fault();
-            diagnostics.rtt_tenth_ms = (link_config::rtt_us().saturating_add(50)) / 100;
+            diagnostics.fault = if diagnostics.mode == 1 {
+                0
+            } else {
+                link_config::fault()
+            };
             diagnostics.wire_presses = hybrid::wired_presses();
             diagnostics.ble_presses = link_config::radio_presses();
         }
@@ -242,9 +265,22 @@ fn system_model(
         version: system::VERSION,
         right_version: system::RIGHT_VERSION.load(Relaxed),
         receiver_version: system::RECEIVER_VERSION.load(Relaxed),
-        right_battery: match system::RIGHT_BATTERY.load(Relaxed) {
-            value @ 0..=100 => Some(value),
-            _ => None,
+        right_battery: if diagnostics.usb[1] {
+            None
+        } else if left && (dashboard == 1 || page == 7) {
+            // Recompute calibrated live telemetry. Keep the BLE level fallback
+            // only for older peers without LinkReport support.
+            link_config::percent(false).or_else(|| {
+                if system::RIGHT_VERSION.load(Relaxed) >= 0x0914 {
+                    return None;
+                }
+                match system::RIGHT_BATTERY.load(Relaxed) {
+                    value @ 0..=100 => Some(value),
+                    _ => None,
+                }
+            })
+        } else {
+            None
         },
         power: system::POWER.load(Relaxed),
         timeout: system::TIMEOUT.load(Relaxed),
@@ -258,7 +294,7 @@ fn system_model(
         test_col: system::TEST_COL.load(Relaxed),
         test_encoder: system::TEST_ENCODER.load(Relaxed),
         split_connected,
-        wired_active: rmk::split::hybrid::wired_active(),
+        wired_active: wired,
         current: state::menu_current_mask(page),
         dirty: system::DIRTY.load(Relaxed),
         saved: system::SAVED.load(Relaxed),
@@ -302,10 +338,7 @@ async fn rgb_task(mut spi: spim::Spim<'static>) {
     loop {
         let started = Instant::now();
         let now = started.as_millis() as u32;
-        rmk::panda_lighting::set_battery(match state::battery() {
-            BatteryStatus::Available { level, .. } => level,
-            _ => None,
-        });
+        rmk::panda_lighting::set_battery(battery_percent(left));
         let connected = left || hybrid::control_ready();
         let testing = system::TEST.load(Relaxed) && connected;
         let page = if testing {
@@ -361,6 +394,7 @@ async fn rgb_task(mut spi: spim::Spim<'static>) {
             && !testing
         {
             previous_key = None;
+            APPLIED_RGB.store(0, Relaxed);
             let _ = embassy_time::with_deadline(
                 started + Duration::from_millis(250),
                 rmk::panda_lighting::RGB_WAKE.wait(),
@@ -385,6 +419,7 @@ async fn rgb_task(mut spi: spim::Spim<'static>) {
             layer,
             mode == 1 && plan.brightness != 0 && rgb_anim != 2,
             previous.as_ref(),
+            link_config::transition_ms(),
         );
         let ripple = if mode == 9 && plan.brightness > 0 {
             if left {
@@ -415,6 +450,7 @@ async fn rgb_task(mut spi: spim::Spim<'static>) {
             };
             blend.apply(&mut frame, blend_step, plan.brightness);
             if previous.as_ref() == Some(&frame) || write_leds(&mut spi, &frame).await {
+                APPLIED_RGB.store(if mode == 4 { 0 } else { plan.brightness }, Relaxed);
                 previous = Some(frame);
                 previous_key = Some(key);
             }
@@ -476,6 +512,8 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
     let mut wave = transition::Greeting::default();
     let mut panel_on = false;
     let mut panel_contrast = None;
+    let mut retry = display_update::PanelRetry::default();
+    let mut meter = display_update::WireMeter::default();
     loop {
         let started = Instant::now();
         let uptime = started.as_millis();
@@ -546,10 +584,7 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
             live_history[29] = live_history[29].max(shown.min(255) as u8);
             avg = mean;
         }
-        let battery = match state::battery() {
-            BatteryStatus::Available { level, .. } => level,
-            _ => None,
-        };
+        let battery = battery_percent(left);
         let model = render::Model {
             wpm: shown,
             layer: state::LAYER.load(Relaxed),
@@ -561,7 +596,11 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
             link,
             page,
             selection: state::SELECTION.load(Relaxed),
-            brightness: state::BRIGHT.load(Relaxed),
+            brightness: if page == 0 {
+                APPLIED_RGB.load(Relaxed)
+            } else {
+                state::BRIGHT.load(Relaxed)
+            },
             history: &live_history,
         };
         if left {
@@ -569,7 +608,7 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
             let current = (
                 model.leds & 2,
                 model.layer,
-                model.brightness,
+                APPLIED_RGB.load(Relaxed),
                 system::VOLUME_EVENT.load(Relaxed),
             );
             if let Some((caps, layer, bright, vol)) = last {
@@ -623,15 +662,22 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
         } else {
             power_at = None;
         }
-        if !plan.awake {
+        if event != 0 && now.wrapping_sub(event_at) >= 2000 {
+            event = 0;
+        }
+        let panel_ready = retry.ready(now);
+        if panel_ready && !plan.awake {
             if panel_on {
-                if command(&mut i2c, &[0xAE]).await {
+                let ok = command(&mut i2c, &[0xAE]).await;
+                retry.finish(now, ok);
+                if ok {
                     panel_on = false;
                 } else {
                     initialized = false;
                 }
             }
-        } else {
+        } else if panel_ready {
+            let was_initialized = initialized;
             if initialized && !panel_on {
                 if command(&mut i2c, &[0xAF]).await {
                     panel_on = true;
@@ -646,57 +692,66 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
                     initialized = false;
                 }
             }
-            let mut system = system_model(
-                page,
-                plan.eco,
-                Instant::now().as_millis() as u32,
-                avg,
-                split_connected,
-            );
-            system.stats.link_ms = link_ms;
-            if event != 0 && now.wrapping_sub(event_at) < 2000 {
-                system.stats.event = event;
-                system.stats.event_ms = now.wrapping_sub(event_at) as u16;
+            // Do not immediately launch another I²C transaction if wake or
+            // contrast just failed. Back off and reinitialize next time.
+            if was_initialized && !initialized {
+                retry.finish(now, false);
             } else {
-                event = 0;
-            }
-            if page == 0 {
-                system.route_progress = route_progress;
-                if route_event != 0 && left {
-                    system.stats.event = route_event;
-                    system.stats.event_ms = u16::from(16 - route_progress) * 100;
+                let mut system = system_model(
+                    page,
+                    plan.eco,
+                    Instant::now().as_millis() as u32,
+                    avg,
+                    split_connected,
+                    &mut meter,
+                );
+                system.stats.link_ms = link_ms;
+                if event != 0 {
+                    system.stats.event = event;
+                    system.stats.event_ms = now.wrapping_sub(event_at) as u16;
                 }
-            }
-            system.stats.charging = charging;
-            system.stats.charge_ms = power_at.map_or(u32::MAX, |at| now.wrapping_sub(at));
-            system.stats.lost_ms = lost_at.map_or(u32::MAX, |at| now.wrapping_sub(at));
-            if system.stats.lost_ms > 3000 {
-                lost_at = None;
-            }
-            let key = if splash {
-                UiKey::Boot(left)
-            } else {
-                UiKey::Live(render::frame_key(left, &model, &system, tick))
-            };
-            if previous_key != Some(key) || !initialized {
-                let frame = if splash {
-                    let mut f = render::Frame::new();
-                    f.center("RC9.20", 36, 1);
-                    f.center(if left { "LEFT" } else { "RIGHT" }, 52, 1);
-                    f.hardware()
+                if page == 0 {
+                    system.route_progress = route_progress;
+                    if route_event != 0 && left {
+                        system.stats.event = route_event;
+                        system.stats.event_ms = u16::from(16 - route_progress) * 100;
+                    }
+                }
+                system.stats.charging = charging;
+                system.stats.charge_ms = power_at.map_or(u32::MAX, |at| now.wrapping_sub(at));
+                system.stats.lost_ms = lost_at.map_or(u32::MAX, |at| now.wrapping_sub(at));
+                if system.stats.lost_ms > 3000 {
+                    lost_at = None;
+                }
+                let key = if splash {
+                    UiKey::Boot(left)
                 } else {
-                    let f = render::Frame::draw_with_system(left, &model, &system, tick);
-                    f.hardware()
+                    UiKey::Live(render::frame_key(left, &model, &system, tick))
                 };
-                if frame == previous && initialized
-                    || display(&mut i2c, &frame, &previous, &mut initialized, plan.contrast).await
-                {
-                    previous = frame;
-                    previous_key = Some(key);
-                    panel_on = true;
-                    panel_contrast = Some(plan.contrast);
+                if previous_key != Some(key) || !initialized {
+                    let frame = if let UiKey::Live(ref cached) = key {
+                        render::Frame::draw_keyed(&model, &system, tick, cached).hardware()
+                    } else {
+                        let mut f = render::Frame::new();
+                        f.center("RC9.26", 36, 1);
+                        f.center(if left { "LEFT" } else { "RIGHT" }, 52, 1);
+                        f.hardware()
+                    };
+                    let ok = frame == previous && initialized
+                        || display(&mut i2c, &frame, &previous, &mut initialized, plan.contrast)
+                            .await;
+                    retry.finish(now, ok);
+                    if ok {
+                        previous = frame;
+                        previous_key = Some(key);
+                        panel_on = true;
+                        panel_contrast = Some(plan.contrast);
+                    }
                 }
             }
+        }
+        if !left {
+            link_config::set_oled_visible(initialized && panel_on && plan.awake);
         }
         let active = now.wrapping_sub(system::LAST_ACTIVITY.load(Relaxed)) < 5000;
         Timer::at(
@@ -710,8 +765,12 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
                     && link != 1
                 {
                     200
+                } else if link_config::policy() == 2 && page == 0 {
+                    if active { 100 } else { 200 }
                 } else if plan.eco && !active {
                     100
+                } else if link_config::policy() == 1 && active && state::usb_powered() {
+                    33
                 } else {
                     50
                 }),

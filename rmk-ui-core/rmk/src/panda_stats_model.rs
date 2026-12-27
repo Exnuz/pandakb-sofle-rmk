@@ -12,9 +12,43 @@ pub fn set_duration(mode: u8) {
 fn duration() -> u32 {
     DURATION.load(core::sync::atomic::Ordering::Relaxed)
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Day {
+    pub day: u16,
+    pub chars: u32,
+    pub seconds: u32,
+    pub peak: u16,
+    pub presses: u16,
+}
+impl Day {
+    pub const EMPTY: Self = Self {
+        day: 0,
+        chars: 0,
+        seconds: 0,
+        peak: 0,
+        presses: 0,
+    };
+    pub fn encode(self, d: &mut [u8]) {
+        d[..2].copy_from_slice(&self.day.to_le_bytes());
+        d[2..6].copy_from_slice(&self.chars.to_le_bytes());
+        d[6..9].copy_from_slice(&self.seconds.to_le_bytes()[..3]);
+        d[9..11].copy_from_slice(&self.peak.to_le_bytes());
+        d[11..13].copy_from_slice(&self.presses.to_le_bytes());
+    }
+    pub fn decode(d: &[u8]) -> Self {
+        Self {
+            day: u16::from_le_bytes([d[0], d[1]]),
+            chars: u32::from_le_bytes(d[2..6].try_into().unwrap()),
+            seconds: u32::from_le_bytes([d[6], d[7], d[8], 0]),
+            peak: u16::from_le_bytes([d[9], d[10]]),
+            presses: u16::from_le_bytes([d[11], d[12]]),
+        }
+    }
+}
 pub const ACTIVE_MS: u32 = 5000;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Progress {
+    pub days: [Day; 4],
     pub link: [u8; 11],
     pub options: [u8; 16],
     pub left_keys: u32,
@@ -95,6 +129,8 @@ struct Award {
     value: u32,
 }
 pub struct State {
+    pub heat: [u32; 60],
+    day_clock: Option<(u16, u32)>,
     pub fingers: [u32; 10],
     pub session_best: u16,
     pub combo: u32,
@@ -130,7 +166,10 @@ impl State {
     pub const fn new() -> Self {
         Self {
             fingers: [0; 10],
+            heat: [0; 60],
+            day_clock: None,
             progress: Progress {
+                days: [Day::EMPTY; 4],
                 link: [0; 11],
                 options: [0; 16],
                 left_keys: 0,
@@ -180,6 +219,7 @@ impl State {
             lifetime_secs: progress.lifetime_secs.saturating_add(self.active_secs),
             best: progress.best.max(self.progress.best),
             achievements: progress.achievements | self.progress.achievements,
+            days: progress.days,
             link: progress.link,
             options: progress.options,
             page: progress.page.min(7),
@@ -195,7 +235,11 @@ impl State {
         let link = self.progress.link;
         let options = self.progress.options;
         let rate = self.progress.gesture_rate;
+        let clock = self.day_clock;
         *self = Self::new();
+        if let Some((day, ms)) = clock {
+            self.set_clock(day, ms);
+        }
         self.progress.link = link;
         self.progress.options = options;
         self.progress.gesture_rate = rate;
@@ -263,9 +307,27 @@ impl State {
             now
         }
     }
+    pub fn set_clock(&mut self, day: u16, ms: u32) {
+        if day == 0 || ms >= 86400000 {
+            return;
+        }
+        if self.progress.days[0].day != day {
+            if let Some(i) = self.progress.days.iter().position(|v| v.day == day) {
+                self.progress.days[..=i].rotate_right(1);
+            } else {
+                self.progress.days.rotate_right(1);
+                self.progress.days[0] = Day { day, ..Day::EMPTY };
+            }
+        }
+        self.day_clock = Some((day, ms));
+    }
+    pub fn dated(&self) -> bool {
+        self.day_clock.is_some()
+    }
     pub fn advance(&mut self, now: u32) {
         let now = self.ordered(now);
         let elapsed = now.wrapping_sub(self.last_tick);
+        let mut next_active = 0;
         if self.has_text {
             let age = self.last_tick.wrapping_sub(self.last_text);
             let active = elapsed.min(ACTIVE_MS.saturating_sub(age));
@@ -277,10 +339,24 @@ impl State {
             let secs = sum / 1000;
             self.active_remainder = sum % 1000;
             self.active_secs = self.active_secs.saturating_add(secs);
+            if let Some((_, ms)) = self.day_clock {
+                next_active = active.saturating_sub(86400000 - ms) / 1000;
+                let d = &mut self.progress.days[0];
+                d.seconds = d.seconds.saturating_add(secs - next_active).min(86400);
+            }
             self.progress.lifetime_secs = self.progress.lifetime_secs.saturating_add(secs);
             if secs != 0 {
                 self.revision = self.revision.wrapping_add(1);
             }
+        }
+        if let Some((day, ms)) = self.day_clock {
+            let sum = u64::from(ms) + u64::from(elapsed);
+            self.set_clock(
+                day.saturating_add((sum / 86400000) as u16),
+                (sum % 86400000) as u32,
+            );
+            let d = &mut self.progress.days[0];
+            d.seconds = d.seconds.saturating_add(next_active).min(86400);
         }
         self.last_tick = now;
         let sum = self.minute_remainder as u64 + elapsed as u64;
@@ -306,6 +382,10 @@ impl State {
         if candidate != 0 {
             let wpm = (candidate / 5).min(u16::MAX as u32) as u16;
             self.session_best = self.session_best.max(wpm);
+            if self.dated() {
+                let d = &mut self.progress.days[0];
+                d.peak = d.peak.max(wpm);
+            }
             if wpm > self.progress.best {
                 self.progress.best = wpm;
                 self.revision = self.revision.wrapping_add(1);
@@ -356,6 +436,12 @@ impl State {
         if pressed {
             self.held |= bit;
             if !was_down {
+                let count = &mut self.heat[row as usize * 6 + col as usize];
+                *count = count.saturating_add(1);
+                if self.dated() {
+                    let d = &mut self.progress.days[0];
+                    d.presses = d.presses.saturating_add(1);
+                }
                 self.progress.physical = self.progress.physical.saturating_add(1);
                 self.session_physical = self.session_physical.saturating_add(1);
                 let side = usize::from(row >= 5);
@@ -412,6 +498,10 @@ impl State {
         }
         let previous_level = level(self.progress.total);
         let previous_unlock = unlocked(self.progress.total);
+        if self.dated() {
+            let d = &mut self.progress.days[0];
+            d.chars = d.chars.saturating_add(1);
+        }
         self.progress.total = self.progress.total.saturating_add(1);
         self.session = self.session.saturating_add(1);
         let slot = self.minute_slot as usize;

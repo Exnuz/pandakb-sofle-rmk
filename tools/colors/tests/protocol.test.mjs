@@ -633,3 +633,31 @@ test('RC9.20 link settings require a matching readback and reject stale save',as
  device.config[0]=1;await assert.rejects(save(),/link settings/);
  assert.equal(device.persisted,1);
 });
+
+test('RC9.26 activity reads dates, error ages and 60 counters only on request',async()=>{
+ class ActivityDevice extends AdvancedDevice {
+  emit(r){if(r[1]===0xac)r.set([1,1],15);super.emit(r);}
+  async sendReport(id,request){
+   const r=request.slice(),op=r[1],v=new DataView(r.buffer);
+   if(op<182||op>187)return super.sendReport(id,request);
+   if(op===182)r.set([0,3,1,100,100,100,100,0,0,1,45,this.sysRevision,0,1],2);
+   if(op===184||op===185)r[2]=1;
+   if(op===185){r[21]=3;v.setUint16(22,512,true);v.setUint16(24,0x91a,true);}
+   if(op===186){
+    if(!r[2])r.set([19,255,1],3);
+    else if(r[2]<3){r[3]=1;if(r[2]===1){v.setUint16(4,20000,true);v.setUint32(6,123456,true);v.setUint32(10,80000,true);v.setUint16(13,123,true);v.setUint16(15,1000,true);}}
+    else for(let j=0;j<6;j++)v.setUint32(4+j*4,6*(r[2]-3)+j,true);
+   }
+   if(op===187){this.date=v.getUint32(2,true);this.sec=v.getUint32(6,true);}
+   this.emit(r);
+  }
+ }
+ const device=new ActivityDevice(),c=new Colors(new Transport(device),'rmk');
+ await c.identify();assert.equal(c.linkStats.receiverStack,2048);assert.equal(c.linkStats.receiverVersion,0x91a);
+ assert.equal(device.date,undefined);
+ const a=await c.activity(true,new Date(2026,0,1,10,20,30));
+ assert.equal(device.sec,37230);assert.equal(device.date,20454);
+ assert.deepEqual(a.days,[{date:'2024-10-04',chars:123456,seconds:80000,peak:123,presses:1000}]);
+ assert.deepEqual(a.heat,Array.from({length:60},(_,i)=>i));
+ assert.deepEqual(a.errors,[{code:19,age:511}]);
+});

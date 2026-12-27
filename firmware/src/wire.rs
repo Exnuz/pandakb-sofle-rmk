@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! RC9.20 experimental one-wire matrix link. Requires verified P0.08 wiring,
+//! RC9.26 experimental one-wire matrix link. Requires verified P0.08 wiring,
 //! a common ground and compatible logic levels. Cannot isolate power rails.
 //! UARTE1 alternates directions only while disabled. P0.08 either samples
 //! with a pull-up or drives low (S0D1). No busy waits or extra IRQ handlers.
@@ -81,8 +81,13 @@ impl Link {
             .set_as_input_output(Pull::Up, OutputDrive::Standard0Disconnect1);
     }
     fn enable(&self) {
-        UART.baudrate()
-            .write(|w| w.set_baudrate(Baudrate::Baud57600));
+        UART.baudrate().write(|w| {
+            w.set_baudrate(if codec::BAUD == 115_200 {
+                Baudrate::Baud115200
+            } else {
+                Baudrate::Baud57600
+            })
+        });
         UART.config().write(|w| w.0 = 0);
         UART.psel().rts().write_value(NC);
         UART.psel().cts().write_value(NC);
@@ -181,12 +186,12 @@ impl Link {
         id: u16,
         cookie: u16,
         ack: bool,
+        long: bool,
     ) -> Result<(codec::Snapshot, [u8; CONTROL]), u8> {
         if self.pin.is_low() {
             return Err(4);
         }
         let _clock = self.clock().await.ok_or(5u8)?;
-        let long = codec::extended(cookie, rmk::DIAGNOSTIC_SPLIT.load(Ordering::Relaxed));
         let pulse = if long {
             codec::LONG_PULSE
         } else {
@@ -210,7 +215,7 @@ impl Link {
             }
             let reply = self.receive::<LONG_REPLY>().await?;
             let snap = codec::read_reply(&reply, id, cookie).ok_or(2u8)?;
-            (snap, reply[14..14 + CONTROL].try_into().unwrap())
+            (snap, reply[19..19 + CONTROL].try_into().unwrap())
         } else {
             if !self
                 .transmit(&codec::query(id, cookie, ack), deadline)
@@ -237,10 +242,15 @@ impl Link {
     async fn left(&mut self) -> Result<(), ()> {
         let mut cadence = Cadence::default();
         let mut id = 0u16;
+        let mut state = codec::WireState::default();
+        let mut previous_long = false;
+        let mut last_control = Instant::now();
         loop {
             let mode = policy::mode();
             if mode == 1 || !hybrid::allow_wire() {
                 cadence = Cadence::default();
+                state = codec::WireState::default();
+                policy::wire_event(5);
                 Timer::after_millis(250).await;
                 continue;
             }
@@ -253,7 +263,19 @@ impl Link {
             };
             id = id.wrapping_add(1);
             let start = Instant::now();
-            let result = self.poll(id, cookie, cadence.ack(cookie)).await;
+            let long = codec::control_slot(
+                cookie,
+                rmk::DIAGNOSTIC_SPLIT.load(Ordering::Relaxed),
+                hybrid::pending_control(),
+                previous_long,
+                last_control.elapsed().as_millis(),
+                policy::policy(),
+            );
+            if long {
+                last_control = start;
+            }
+            previous_long = long;
+            let result = self.poll(id, cookie, cadence.ack(cookie), long).await;
             let elapsed = start.elapsed().as_micros().min(u32::MAX as u64) as u32;
             let mut accepted = 0;
             let fault = match result {
@@ -271,7 +293,13 @@ impl Link {
                 Ok(_) => 6,
                 Err(code) => code,
             };
-            let delay = cadence.finish(fault == 0, accepted, policy::idle());
+            let idle = policy::idle();
+            let delay = codec::delay_ms(
+                cadence.finish(fault == 0, accepted, idle),
+                idle,
+                policy::policy(),
+            );
+            policy::wire_event(state.status(Instant::now().as_millis(), fault, accepted != 0));
             policy::sample(
                 fault == 0,
                 elapsed,
@@ -284,7 +312,17 @@ impl Link {
             if fault == 3 {
                 return Err(());
             }
-            Timer::after_millis(delay).await;
+            if delay > 100 && fault == 1 && state.known() {
+                // A failed retry burst can be shorter than the 100 ms lease.
+                // Publish loss at expiry, not at the next multi-second probe.
+                Timer::after_millis(100).await;
+                if policy::mode() != 1 {
+                    policy::wire_event(state.status(Instant::now().as_millis(), fault, false));
+                }
+                Timer::after_millis(delay - 100).await;
+            } else {
+                Timer::after_millis(delay).await;
+            }
         }
     }
 
@@ -384,10 +422,13 @@ pub async fn run(
         mem: DMA.init([0; LONG_REPLY]),
     };
     link.release();
-    let _ = if left {
+    let result = if left {
         link.left().await
     } else {
         link.right().await
     };
+    if result.is_err() {
+        policy::wire_event(6);
+    }
     link.release();
 }

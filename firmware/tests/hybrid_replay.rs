@@ -193,3 +193,128 @@ fn full_snapshot_repairs_last_release_and_slow_radio_never_blocks_source() {
     assert!(model::acknowledged(65535, 0));
     assert!(!model::acknowledged(0, 65535));
 }
+
+#[test]
+fn cold_wire_replays_eight_edges_between_first_two_responses() {
+    for start in [0, u16::MAX - 2] {
+        let mut dst = Router::new();
+        let mut src = Source::new();
+        src.frame.seq = start;
+        dst.discover(TAG, 1);
+        assert!(!exchange(&src, &mut dst, 1));
+        assert!(dst.pop().is_none());
+        for id in [30, 1, 31, 2] {
+            src.update_id(id, true);
+            src.update_id(id, false);
+        }
+        assert!(exchange(&src, &mut dst, 12));
+        dst.hello(TAG, src.frame, 13);
+        dst.observe_radio(14, src.frame, src.history);
+        for id in [30, 1, 31, 2] {
+            for down in [true, false] {
+                assert_eq!(
+                    dst.pop(),
+                    Some(model::Edge {
+                        id,
+                        down,
+                        resync: false
+                    })
+                );
+            }
+        }
+        assert!(dst.pop().is_none());
+    }
+}
+#[test]
+fn held_watchdog_refreshes_on_identical_images_not_stale_and_releases_once() {
+    let mut dst = Router::new();
+    let mut src = Source::new();
+    dst.watch(true);
+    dst.hello(TAG, src.frame, 0);
+    assert_eq!(dst.expiry(), None);
+    let stale = src.frame;
+    dst.observe_radio(10, src.update_id(3, true), src.history);
+    assert!(dst.pop().unwrap().down);
+    for now in (80..=4000).step_by(80) {
+        dst.tick(now);
+        dst.observe_radio(now, src.frame, src.history);
+        assert!(dst.pop().is_none());
+    }
+    dst.observe_radio(4100, stale, [255; 8]);
+    dst.observe_radio(
+        4200,
+        Frame {
+            seq: src.frame.seq,
+            held: 0,
+        },
+        src.history,
+    );
+    assert_eq!(dst.expiry(), Some(4480));
+    dst.tick(4479);
+    assert!(dst.pop().is_none());
+    dst.tick(4480);
+    assert_eq!(
+        dst.pop(),
+        Some(model::Edge {
+            id: 3,
+            down: false,
+            resync: true
+        })
+    );
+    dst.tick(4900);
+    assert!(dst.pop().is_none());
+    dst.observe_radio(5100, src.frame, src.history);
+    assert_eq!(
+        dst.pop(),
+        Some(model::Edge {
+            id: 3,
+            down: true,
+            resync: true
+        })
+    );
+    dst.observe_radio(5200, src.update_id(3, false), src.history);
+    assert!(!dst.pop().unwrap().down);
+    assert_eq!(dst.expiry(), None);
+}
+#[test]
+fn wire_keeps_modifier_alive_after_radio_stalls_and_legacy_never_false_times_out() {
+    let mut dst = Router::new();
+    let mut src = Source::new();
+    dst.hello(TAG, src.update_id(8, true), 0);
+    assert!(dst.pop().unwrap().down);
+    dst.tick(6000);
+    assert!(dst.pop().is_none());
+    dst.hello(TAG, src.frame, 6100);
+    dst.watch(true);
+    assert!(!exchange(&src, &mut dst, 6101));
+    for now in (6120..=7000).step_by(20) {
+        assert!(exchange(&src, &mut dst, now));
+    }
+    assert!(dst.pop().is_none());
+    dst.tick(7100);
+    assert!(!dst.pop().unwrap().down);
+    assert!(dst.pop().is_none());
+}
+#[test]
+fn radio_exactly_eight_lost_edges_with_sequence_rollover() {
+    let mut dst = Router::new();
+    let mut src = Source::new();
+    src.frame.seq = 65534;
+    dst.watch(true);
+    dst.hello(TAG, src.frame, 0);
+    for i in 0..8 {
+        src.update_id(i, true);
+    }
+    dst.observe_radio(80, src.frame, src.history);
+    for id in 0..8 {
+        assert_eq!(
+            dst.pop(),
+            Some(model::Edge {
+                id,
+                down: true,
+                resync: false
+            })
+        );
+    }
+    assert!(dst.pop().is_none());
+}

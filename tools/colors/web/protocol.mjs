@@ -197,7 +197,7 @@ export class Colors {
       this.colorTargetRole = capability[8] === 0 ? 'hardware-handed-qmk' : 'left-central';
       this.capability = { version: 1, layers: 8, ledsPerLayer: 72, ledMap: profile.map, flagWrite: this.platform === 'qmk' ? 'single' : 'chunked' };
       if (this.platform === 'rmk' && capability[12] === 0x99 && capability[13] === 1) {this.capability.extended = 1;if(capability[14]===1)this.capability.advanced=1;}
-      if(this.capability.advanced && capability[15]===1)this.capability.link=1;
+      if(this.capability.advanced && capability[15]===1)this.capability.link=capability[16]===1?2:1;
       this.linkSettings=null;this.linkStats=null;this.linkUnsaved=false;this.linkEdited=false;
       const snapshot = await this.readPalette();
       if (this.capability.extended) await this.statusRequest();
@@ -314,6 +314,33 @@ export class Colors {
     const read=cmd=>this.transport.exchange([2,cmd],r=>r[0]===2&&r[1]===cmd);
     this.linkStats=decodeLink(await read(0xb8),await read(0xb9));
   }
+  async activity(sync=false,date=new Date()){
+    return this.operation('activity','read',async()=>{
+      this.requireBaseline();
+      if(this.capability?.link!==2)throw new Error('Requires RC9.26');
+      if(sync){
+        const d=Math.floor(Date.UTC(date.getFullYear(),date.getMonth(),date.getDate())/86400000);
+        const sec=date.getHours()*3600+date.getMinutes()*60+date.getSeconds();
+        if(!(d>=1&&d<=65534))throw new Error('Check computer date');
+        const b=[2,187,...[d,sec].flatMap(x=>[x&255,x>>8&255,x>>16&255,0])];
+        await this.transport.exchange(b,echoOf(b));
+      }
+      const result={days:[],heat:[],errors:[],synced:false};
+      for(let i=0;i<13;i++){
+        const r=await this.transport.exchange([2,186,i],r=>r[0]===2&&r[1]===186&&r[2]===i);
+        if(i===0){
+          for(let j=3;j<27;j+=3)if(r[j])result.errors.push({code:r[j],age:r[j+1]|r[j+2]<<8});
+        }else if(i<=2){
+          result.synced=r[3]===1;
+          for(let j=4;j<30;j+=13){
+            const day=r[j]|r[j+1]<<8;
+            if(day)result.days.push({date:new Date(day*86400000).toISOString().slice(0,10),chars:u32(r,j+2),seconds:u32(r,j+6)&0xffffff,peak:r[j+9]|r[j+10]<<8,presses:r[j+11]|r[j+12]<<8});
+          }
+        }else for(let j=4;j<28;j+=4)result.heat.push(u32(r,j));
+      }
+      return result;
+    });
+  }
   async readLink(){
     return this.operation('link-status','read',async()=>{
       this.requireBaseline();if(!this.capability?.link)throw new Error('Requires RC9.20');
@@ -322,6 +349,7 @@ export class Colors {
   }
   async previewLink(next){
     const values=validateLink(next);
+    if(this.capability?.link!==2&&(values[1]>2||values[10]!==1))throw new Error('These settings need RC9.26');
     return this.operation('link-preview','read-back',async()=>{
       this.requireBaseline();const old=await this.linkRequest();
       if(!old.ready||!sameProject(old.values,this.linkSettings))throw new Error('Link settings changed or unavailable. Read the device again.');

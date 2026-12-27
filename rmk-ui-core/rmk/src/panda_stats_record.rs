@@ -7,7 +7,7 @@ pub const PAGES: usize = 4;
 pub const RECORD: usize = 128;
 pub const PER_PAGE: usize = PAGE / RECORD;
 pub const SLOTS: usize = PER_PAGE * PAGES;
-const BODY: usize = 72;
+const BODY: usize = 124;
 const _: () = core::assert!(BASE as usize + PAGES * PAGE == 0xE0000);
 #[repr(align(4))]
 struct Buffer([u8; RECORD]);
@@ -22,6 +22,7 @@ fn checksum(data: &[u8; RECORD]) -> u32 {
         1 => 36,
         2 => 44,
         3 => 60,
+        4 => 72,
         _ => BODY,
     };
     let mut covered = [0; BODY - 8];
@@ -33,18 +34,21 @@ pub fn encode(progress: Progress, sequence: u32) -> [u8; RECORD] {
     let mut data = [255; RECORD];
     data[..4].copy_from_slice(b"PKS1");
     data[4..8].copy_from_slice(&sequence.to_le_bytes());
-    data[8..12].copy_from_slice(&56u32.to_le_bytes());
+    data[8..12].copy_from_slice(&108u32.to_le_bytes());
     data[16..20].copy_from_slice(&progress.total.to_le_bytes());
     data[20..24].copy_from_slice(&progress.lifetime_secs.to_le_bytes());
     data[24..26].copy_from_slice(&progress.best.to_le_bytes());
     data[26..28].copy_from_slice(&progress.achievements.to_le_bytes());
     data[28] = progress.page.min(7);
-    data[29..32].copy_from_slice(&[4, progress.gesture_rate.min(3), 0]);
+    data[29..32].copy_from_slice(&[5, progress.gesture_rate.min(3), 0]);
     data[36..40].copy_from_slice(&progress.left_keys.to_le_bytes());
     data[40..44].copy_from_slice(&progress.right_keys.to_le_bytes());
     data[32..36].copy_from_slice(&progress.physical.to_le_bytes());
     data[44..60].copy_from_slice(&progress.options);
     data[60..71].copy_from_slice(&progress.link);
+    for (d, buf) in progress.days.iter().zip(data[72..124].chunks_exact_mut(13)) {
+        d.encode(buf);
+    }
     let crc = checksum(&data);
     data[12..16].copy_from_slice(&crc.to_le_bytes());
     data[RECORD - 4..].fill(0);
@@ -59,6 +63,7 @@ pub fn decode(data: &[u8; RECORD]) -> Option<(u32, Progress)> {
                 2 => 28,
                 3 => 44,
                 4 => 56,
+                5 => 108,
                 _ => return None,
             })
             .to_le_bytes()
@@ -78,7 +83,14 @@ pub fn decode(data: &[u8; RECORD]) -> Option<(u32, Progress)> {
     Some((
         u32::from_le_bytes(data[4..8].try_into().unwrap()),
         Progress {
-            link: if data[29] == 4 {
+            days: if data[29] == 5 {
+                core::array::from_fn(|i| {
+                    crate::panda_stats_model::Day::decode(&data[72 + i * 13..])
+                })
+            } else {
+                Default::default()
+            },
+            link: if data[29] >= 4 {
                 data[60..71].try_into().unwrap()
             } else {
                 [0; 11]

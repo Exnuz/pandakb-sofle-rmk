@@ -20,7 +20,7 @@ The authoritative complete pins/diode direction/encoder mappings are
 Check those against the actual PCB before installing. Radio, storage and
 bootloader assumptions do not establish support for arbitrary controller clones.
 
-## RC9.20 electrical limits
+## RC9.26 electrical limits
 
 This profile reserves UARTE1 and P0.08 on both halves. Check this contact before using the build.
 RP2040 RC8 uses GP1 at the corresponding footprint position. See the [nice!nano mapping](https://github.com/zmkfirmware/zmk/blob/main/app/module/boards/nicekeyboards/nice_nano/arduino_pro_micro_pins.dtsi).

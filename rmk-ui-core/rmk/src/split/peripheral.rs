@@ -123,6 +123,8 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
         #[cfg(feature = "_ble")]
         let mut link = false;
         #[cfg(feature = "_ble")]
+        let mut extended_link = false;
+        #[cfg(feature = "_ble")]
         let mut report_due = embassy_time::Instant::now();
         #[cfg(feature = "_ble")]
         let mut repair_due = report_due;
@@ -152,7 +154,7 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                                 capabilities: 0,
                             },
                             Some((_, frame, history)) if link => {
-                                SplitMessage::LinkFrame { frame, history }
+                                link_frame(extended_link, frame, history)
                             }
                             Some((key, frame, _))
                                 if hybrid
@@ -178,7 +180,7 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                     with_feature("_ble"): _ = async {if resync_pending {embassy_time::Timer::at(hello_deadline).await;} else {core::future::pending::<()>().await;}}.fuse() => SplitMessage::PandaHello{version:0,capabilities:0},
                     with_feature("_ble"): _ = async {if link {embassy_time::Timer::at(repair_due).await;} else {core::future::pending::<()>().await;}}.fuse() => {
                         let (frame,history)=super::hybrid::image();
-                        SplitMessage::LinkFrame{frame,history}
+                        link_frame(extended_link,frame,history)
                     },
                     with_feature("_ble"): _ = async {if link {embassy_time::Timer::at(report_due).await;} else {core::future::pending::<()>().await;}}.fuse()=>SplitMessage::LinkReport(crate::panda_link::report_frame()),
                     ack = async {
@@ -220,7 +222,10 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                             });
                             hybrid = matches!(split_message,SplitMessage::PandaHello{version,..} if version>=0x090e);
                             link = matches!(split_message,SplitMessage::PandaHello{version,..} if version>=0x0914);
+                            extended_link = matches!(split_message,SplitMessage::PandaHello{version,..} if version>=0x091a);
                             super::hybrid::set_legacy(!link);
+                            crate::DIAGNOSTIC_SPLIT
+                                .store(true, core::sync::atomic::Ordering::Relaxed);
                             let fresh = matches!(split_message,SplitMessage::PandaHello{version,..} if version>=0x090d);
                             if fresh {
                                 if self
@@ -504,22 +509,31 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                             embassy_time::Instant::now() + embassy_time::Duration::from_secs(1);
                     }
                     #[cfg(feature = "_ble")]
-                    if let SplitMessage::LinkFrame { frame, .. } = e {
+                    if let SplitMessage::LinkFrame { frame, .. }
+                    | SplitMessage::LinkFrame8 { frame, .. } = e
+                    {
                         let now = embassy_time::Instant::now();
                         let seq = super::hybrid_model::Frame::unpack(frame).seq;
                         repair_due = now
-                            + embassy_time::Duration::from_millis(if last_image == Some(seq) {
-                                1000
-                            } else {
-                                80
-                            });
+                            + embassy_time::Duration::from_millis(
+                                if last_image == Some(seq)
+                                    && (!extended_link
+                                        || super::hybrid_model::Frame::unpack(frame).held == 0)
+                                {
+                                    1000
+                                } else {
+                                    80
+                                },
+                            );
                         last_image = Some(seq);
                     }
                     #[cfg(feature = "_ble")]
                     if matches!(e,SplitMessage::Key(key) if key.pressed)
                         || matches!(
                             e,
-                            SplitMessage::PandaHybridFrame(_) | SplitMessage::LinkFrame { .. }
+                            SplitMessage::PandaHybridFrame(_)
+                                | SplitMessage::LinkFrame { .. }
+                                | SplitMessage::LinkFrame8 { .. }
                         )
                     {
                         pending_wake = None;
@@ -594,7 +608,9 @@ pub(super) fn apply_control(
                 clock,
                 activity,
             );
-            system::LAST_ACTIVITY.store(activity, Relaxed);
+            if crate::panda_link::shared() {
+                system::LAST_ACTIVITY.store(activity, Relaxed);
+            }
             system::POWER.store(power.min(2), Relaxed);
             crate::panda_lighting::wake();
             system::TIMEOUT.store(timeout.min(3), Relaxed);
@@ -752,5 +768,17 @@ pub(super) fn apply_control(
         }
 
         _ => (),
+    }
+}
+
+#[cfg(feature = "_ble")]
+fn link_frame(extended: bool, frame: [u8; 6], history: [u8; 8]) -> SplitMessage {
+    if extended {
+        SplitMessage::LinkFrame8 { frame, history }
+    } else {
+        SplitMessage::LinkFrame {
+            frame,
+            history: [history[0], history[1], history[2]],
+        }
     }
 }

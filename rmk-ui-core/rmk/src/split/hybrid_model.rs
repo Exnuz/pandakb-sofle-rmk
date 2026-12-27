@@ -5,6 +5,9 @@ use heapless::Deque;
 // Bits 30 and 31 represent the two directions of RIGHT's one EC11.
 // A valid snapshot cannot hold both directions simultaneously.
 pub const TIMEOUT: u64 = 100;
+/// Only negotiated peers send fresh images every 80 ms while a key is held.
+pub const HOLD_TIMEOUT: u64 = 480;
+pub const HISTORY: usize = 8;
 pub fn valid(mask: u32) -> bool {
     mask >> 30 != 3
 }
@@ -32,13 +35,13 @@ impl Frame {
 }
 pub struct Source {
     pub frame: Frame,
-    pub history: [u8; 3],
+    pub history: [u8; HISTORY],
 }
 impl Source {
     pub const fn new() -> Self {
         Self {
             frame: Frame { seq: 0, held: 0 },
-            history: [255; 3],
+            history: [255; HISTORY],
         }
     }
     pub fn update(&mut self, row: u8, col: u8, pressed: bool) -> Frame {
@@ -53,7 +56,8 @@ impl Source {
             if (self.frame.held & bit != 0) != pressed {
                 self.frame.held ^= bit;
                 self.frame.seq = self.frame.seq.wrapping_add(1);
-                self.history = [id, self.history[0], self.history[1]];
+                self.history.rotate_right(1);
+                self.history[0] = id;
             }
         }
         self.frame
@@ -77,6 +81,9 @@ pub struct Router {
     last: Option<u64>,
     gap_since: Option<u64>,
     qualified: bool,
+    candidate: Option<Frame>,
+    last_radio: Option<u64>,
+    watchdog: bool,
     synced: bool,
     queue: Deque<Edge, 64>,
     delivered: u32,
@@ -93,6 +100,9 @@ impl Router {
             last: None,
             gap_since: None,
             qualified: false,
+            candidate: None,
+            last_radio: None,
+            watchdog: false,
             synced: false,
             queue: Deque::new(),
             delivered: 0,
@@ -102,14 +112,30 @@ impl Router {
         self.qualified && self.last.is_some_and(|t| now.saturating_sub(t) < TIMEOUT)
     }
     pub fn expiry(&self) -> Option<u64> {
-        if self.ble || !self.synced {
-            None
-        } else {
-            self.last.map(|t| t + TIMEOUT)
+        if !self.synced {
+            return None;
         }
+        if !self.ble {
+            return self.last.map(|t| t + TIMEOUT);
+        }
+        if !self.watchdog || self.frame.held == 0 {
+            return None;
+        }
+        self.last_radio
+            .map(|t| (t + HOLD_TIMEOUT).max(self.last.map_or(0, |w| w + TIMEOUT)))
+    }
+    pub fn watch(&mut self, enabled: bool) {
+        self.watchdog = enabled;
     }
     pub fn tick(&mut self, now: u64) {
-        if !self.ble && self.synced && !self.active(now) {
+        if self.ble && self.expiry().is_some_and(|t| now >= t) {
+            // BLE can remain logically connected for seconds after loss of power.
+            self.reconcile(0);
+            self.synced = false;
+            self.qualified = false;
+            self.last = None;
+            self.candidate = None;
+        } else if !self.ble && self.synced && !self.active(now) {
             self.reconcile(0);
             self.synced = false;
             self.qualified = false;
@@ -126,6 +152,7 @@ impl Router {
         if cookie != 0 && !self.ble && !self.active(now) && cookie != self.cookie {
             self.last = None;
             self.qualified = false;
+            self.candidate = None;
             self.cookie = cookie;
         }
     }
@@ -148,6 +175,8 @@ impl Router {
         }
         self.tick(now);
         self.gap_since = None;
+        self.last_radio = Some(now);
+        self.candidate = None;
         if cookie != self.cookie {
             self.last = None;
             self.qualified = false;
@@ -180,9 +209,26 @@ impl Router {
         }
         self.frame.seq = snap.seq;
     }
-    /// A periodic full snapshot repairs a dropped last release, and can
-    /// reconstruct up to three missing edges in exact order after overflow.
-    pub fn radio_history(&mut self, snap: Frame, history: [u8; 3]) {
+    /// A fresh duplicate is useful only if it matches the full image.
+    /// Stale or inconsistent reports must not keep an old modifier alive.
+    pub fn observe_radio(&mut self, now: u64, snap: Frame, history: [u8; HISTORY]) {
+        if !self.ble || !valid(snap.held) || snap.seq.wrapping_sub(self.frame.seq) >= 0x8000 {
+            return;
+        }
+        if !self.synced {
+            self.reconcile(snap.held);
+            self.frame.seq = snap.seq;
+            self.synced = true;
+            self.candidate = None;
+        } else {
+            self.radio_history(snap, history);
+        }
+        if self.frame == snap {
+            self.last_radio = Some(now);
+        }
+    }
+    /// A periodic full snapshot repairs a dropped last release or FIFO gap.
+    pub fn radio_history(&mut self, snap: Frame, history: [u8; HISTORY]) {
         if !self.ble || !valid(snap.held) {
             return;
         }
@@ -190,7 +236,7 @@ impl Router {
         if n == 0 || n >= 0x8000 {
             return;
         }
-        if n <= 3 {
+        if n <= HISTORY && (self.watchdog || n <= 3 || history[3] != 255) {
             let mut mask = self.frame.held;
             for &id in history[..n].iter().rev() {
                 if id >= 32 {
@@ -212,7 +258,7 @@ impl Router {
             self.radio(snap);
         }
     }
-    pub fn wire(&mut self, now: u64, cookie: u16, snap: Frame, history: [u8; 3]) -> bool {
+    pub fn wire(&mut self, now: u64, cookie: u16, snap: Frame, history: [u8; HISTORY]) -> bool {
         self.tick(now);
         if cookie == 0 || cookie != self.cookie || !valid(snap.held) {
             return false;
@@ -222,7 +268,7 @@ impl Router {
             return false;
         }
         let n = delta as usize;
-        if self.synced && n <= 3 {
+        if self.synced && n <= HISTORY {
             let mut check = self.frame.held;
             for &id in history[..n].iter().rev() {
                 if id >= 32 {
@@ -243,9 +289,45 @@ impl Router {
         self.qualified = self.last.is_some_and(|t| now.saturating_sub(t) < TIMEOUT);
         self.last = Some(now);
         if !self.qualified {
+            self.candidate = (!self.synced).then_some(snap);
             return false;
         }
-        if !self.synced || n > 3 {
+        // Never publish the discovery frame on its own. Validate the entire
+        // transition chain first, including quick presses between the polls.
+        if !self.synced
+            && let Some(base) = self.candidate.take()
+        {
+            let count = snap.seq.wrapping_sub(base.seq) as usize;
+            if count <= HISTORY {
+                let mut mask = base.held;
+                for &id in history[..count].iter().rev() {
+                    if id >= 32 {
+                        self.qualified = false;
+                        self.last = None;
+                        return false;
+                    }
+                    mask ^= 1 << id;
+                    if !valid(mask) {
+                        self.qualified = false;
+                        self.last = None;
+                        return false;
+                    }
+                }
+                if mask != snap.held {
+                    self.qualified = false;
+                    self.last = None;
+                    return false;
+                }
+                self.reconcile(base.held);
+                for &id in history[..count].iter().rev() {
+                    self.toggle(id, false, true);
+                }
+                self.frame.seq = snap.seq;
+                self.synced = true;
+                return true;
+            }
+        }
+        if !self.synced || n > HISTORY {
             if self.ble {
                 // Briefly prefer the ordered radio FIFO over a lossy chord
                 // reconstruction. Never defer held-state repair indefinitely.

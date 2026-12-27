@@ -22,9 +22,12 @@ use crate::panda_colors::{PALETTE_BYTES, PALETTE_PART_BYTES, PALETTE_PARTS};
 
 pub(super) struct PandaSync {
     pub(super) link: bool,
+    extended_link: bool,
     config: Option<([u8; 12], u8)>,
     config_due: Instant,
     history_due: Instant,
+    last_graph: Option<([u8; 30], u16, u8)>,
+    graph_refresh: Instant,
     history: [Option<SplitMessage>; 2],
     poll_at: Instant,
     refresh_at: Instant,
@@ -68,9 +71,12 @@ impl PandaSync {
     pub(super) fn new() -> Self {
         Self {
             link: false,
+            extended_link: false,
             config: None,
             config_due: Instant::now(),
             history_due: Instant::now(),
+            last_graph: None,
+            graph_refresh: Instant::now(),
             history: [None; 2],
             poll_at: Instant::now(),
             refresh_at: Instant::now(),
@@ -113,6 +119,7 @@ impl PandaSync {
 
     pub(super) fn hello(&mut self, capabilities: u8, version: u16) {
         self.link = version >= 0x0914;
+        self.extended_link = version >= 0x091a;
         self.extended = version >= 0x0909;
         self.newest = version >= 0x090d;
         self.tx
@@ -145,45 +152,74 @@ impl PandaSync {
                 Instant::now().as_millis() as u32,
                 crate::panda_system::LAST_ACTIVITY.load(Relaxed),
                 ui::BRIGHT.load(Relaxed),
-                crate::panda_system::POWER.load(Relaxed),
+                crate::panda_link::power(
+                    ui::usb_powered(),
+                    crate::panda_system::POWER.load(Relaxed),
+                ),
                 crate::panda_system::RGB_TIMEOUT.load(Relaxed),
                 ui::usb_powered(),
                 ui::PAGE.load(Relaxed) != 0,
             );
-            let visible = visible && crate::panda_link::right_visible();
+            // The other side can use a different supply or a different brightness.
+            let visible = if self.link && crate::panda_link::peer_fresh() {
+                crate::panda_link::right_visible()
+            } else {
+                visible
+            };
             if self.link {
                 let t = Instant::now();
                 #[cfg(feature = "_ble")]
                 let route = super::hybrid::last_route();
                 #[cfg(not(feature = "_ble"))]
                 let route = 0;
-                let data = crate::panda_link::config_frame();
-                if t >= self.config_due || self.config.is_none_or(|(old, _)| old != data) {
+                let mut data = crate::panda_link::config_frame();
+                if !self.extended_link {
+                    data[10] = 1;
+                    data[1] = data[1].min(2);
+                }
+                if t >= self.config_due || self.config != Some((data, route)) {
                     self.config_due = t + Duration::from_secs(1);
                     self.config = Some((data, route));
                     return SplitMessage::LinkConfig { data, route };
                 }
                 if t >= self.history_due {
                     self.history_due = t + Duration::from_secs(1);
-                    if crate::panda_stats::snapshot(t.as_millis() as u32).page == 0 {
-                        for part in 0..2 {
-                            let (epoch, samples, average, period) =
-                                crate::panda_history::part(part);
-                            self.history[part as usize] =
-                                (epoch != 0).then_some(SplitMessage::LinkHistory {
-                                    part,
+                    if crate::panda_stats::snapshot(t.as_millis() as u32).page == 0
+                        && crate::panda_system::DISPLAY.load(Relaxed)
+                        && (!self.extended_link || crate::panda_link::right_oled())
+                    {
+                        let (epoch, first, average, period) = crate::panda_history::part(0);
+                        let (_, second, _, _) = crate::panda_history::part(1);
+                        let mut graph = [0; 30];
+                        graph[..15].copy_from_slice(&first);
+                        graph[15..].copy_from_slice(&second);
+                        let image = (graph, average, period);
+                        if epoch != 0 && (self.last_graph != Some(image) || t >= self.graph_refresh)
+                        {
+                            self.last_graph = Some(image);
+                            self.graph_refresh = t + Duration::from_secs(2);
+                            for (i, samples) in [first, second].into_iter().enumerate() {
+                                self.history[i] = Some(SplitMessage::LinkHistory {
+                                    part: i as u8,
                                     epoch,
                                     samples,
                                     average,
                                     period,
                                 });
+                            }
                         }
+                    } else {
+                        self.last_graph = None;
+                        self.history = [None; 2];
                     }
                 }
             }
             self.tx
                 .set_retry_floor(super::panda_sync::palette_retry_floor(
-                    crate::panda_system::POWER.load(Relaxed),
+                    crate::panda_link::power(
+                        ui::usb_powered(),
+                        crate::panda_system::POWER.load(Relaxed),
+                    ),
                     visible,
                 ));
             if self.modern {
@@ -406,7 +442,7 @@ impl PandaSync {
             if self.modern {
                 if self.newest {
                     let flags = crate::panda_prefs::right_flags();
-                    if self.right_preferences != Some(flags) {
+                    if refresh || self.right_preferences != Some(flags) {
                         self.right_preferences = Some(flags);
                         self.pending_right = Some(SplitMessage::PandaRightPreferences { flags });
                     }
@@ -678,8 +714,10 @@ pub(crate) fn set_peripheral_connected(id: usize, connected: bool) {
             crate::panda_stats::right_disconnected();
         }
         crate::panda_colors::set_sync(false, None);
-        crate::panda_system::RIGHT_VERSION.store(0, Relaxed);
-        crate::panda_system::RIGHT_BATTERY.store(255, Relaxed);
+        if !wire {
+            crate::panda_system::RIGHT_VERSION.store(0, Relaxed);
+            crate::panda_system::RIGHT_BATTERY.store(255, Relaxed);
+        }
     }
     if update_slot(id, |s| s.connected = connected) {
         publish_event(PeripheralConnectedEvent { id, connected });
@@ -881,7 +919,15 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                             }
                             SplitMessage::ClearPeer
                         },
-                        msg = panda_sync.next().fuse() => msg,
+                        msg = async {
+                            // A negotiated BLE peer must first provide its input baseline.
+                            // Until then the standalone task still owns control traffic.
+                            #[cfg(feature = "_ble")]
+                            if panda_sync.link && !hybrid {
+                                core::future::pending::<()>().await;
+                            }
+                            panda_sync.next().await
+                        }.fuse() => msg,
                         e = sleep_sub.next_event().fuse() => SplitMessage::SleepState(e.0),
                         with_feature("display"): e = wpm_sub.next_event().fuse() => SplitMessage::Wpm(e.0),
                         with_feature("display"): e = modifier_sub.next_event().fuse() => SplitMessage::Modifier(e.modifier.into_bits()),
@@ -924,6 +970,7 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                         #[cfg(feature = "_ble")]
                         if self.id == 0 && version < 0x0914 {
                             super::hybrid::set_legacy(true);
+                            set_peripheral_connected(self.id, true);
                         }
                         allow_wake = capabilities & super::panda_sync::WAKE_CAPABILITY != 0;
                         panda_sync.hello(capabilities, version);
@@ -942,11 +989,25 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                     {
                         hybrid = true;
                         super::hybrid::set_legacy(false);
-                        wake_seen |= super::hybrid::left_begin(cookie, frame);
+                        set_peripheral_connected(self.id, true);
+                        wake_seen |=
+                            super::hybrid::left_begin(cookie, frame, panda_sync.extended_link);
                     }
                     #[cfg(feature = "_ble")]
                     Ok(SplitMessage::LinkFrame { frame, history }) => {
                         if !hybrid {
+                            return;
+                        }
+                        wake_seen = true;
+                        // Older peers have only three edges. Their gap recovery
+                        // falls back to the full snapshot for a wider gap.
+                        let mut hist = [255; 8];
+                        hist[..3].copy_from_slice(&history);
+                        super::hybrid::left_frame(frame, Some(hist));
+                    }
+                    #[cfg(feature = "_ble")]
+                    Ok(SplitMessage::LinkFrame8 { frame, history }) => {
+                        if !hybrid || !panda_sync.extended_link {
                             return;
                         }
                         wake_seen = true;
@@ -965,7 +1026,7 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                             && self.matrix_config.col_offset == 0 =>
                     {
                         hybrid = true;
-                        wake_seen |= super::hybrid::left_begin(cookie, frame);
+                        wake_seen |= super::hybrid::left_begin(cookie, frame, false);
                     }
                     #[cfg(feature = "_ble")]
                     Ok(SplitMessage::PandaHybridFrame(frame)) => {
