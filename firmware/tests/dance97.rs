@@ -456,14 +456,54 @@ fn tt_roundtrip_and_hold_and_user34() {
             code
         );
     }
-    let mut tt = ownership::TapToggle::default();
-    for i in 0..5 {
-        assert!(!tt.update(2, true, i * 80, 200));
-        assert_eq!(tt.update(2, false, i * 80 + 20, 200), i == 4);
+    for layer in [1, 2] {
+        let mut tt = ownership::TapToggle::default();
+        let mut levels = ownership::Layers::default();
+        let mut active = false;
+        let mut edge = |down, at| {
+            let e = event::KeyboardEvent::key(if layer == 1 {4} else {9}, 3, down);
+            if tt.update(layer, e, at, 1, 250) {
+                assert!(levels.toggle_held(layer));
+            }
+            if let Some(on) = levels.hold(layer, down, active) { active = on; }
+            active
+        };
+        assert!(edge(true, 0));
+        assert!(!edge(false, 5000));
+        assert!(edge(true, 5050));
+        assert!(!edge(false, 5100));
+        assert!(edge(true, 5200));
+        assert!(edge(false, 5250));
+        assert!(edge(true, 6000));
+        assert!(edge(false, 8000));
+        assert!(edge(true, 9000));
+        assert!(edge(false, 9040));
+        assert!(edge(true, 9090));
+        assert!(!edge(false, 9130));
     }
-    for i in 0..6 {
-        assert!(!tt.update(2, true, 500 + i * 300, 200));
-        assert!(!tt.update(2, false, 700 + i * 300, 200));
+}
+
+#[test]
+fn tt_double_requires_same_owner_session_and_two_short_taps() {
+    for dt in [249, 250, 251] {
+        for (row, generation) in [(4,1),(3,1),(4,2)] {
+            let mut tt = ownership::TapToggle::default();
+            let e = |r,d| event::KeyboardEvent::key(r,3,d);
+            assert!(!tt.update(1,e(4,true),u64::MAX-49,1,250));
+            assert!(!tt.update(1,e(4,false),0,1,250));
+            assert!(!tt.update(1,e(row,true),dt,generation,250));
+            assert_eq!(tt.update(1,e(row,false),dt+30,generation,250),
+                       row==4 && generation==1 && dt<250);
+        }
+        let mut tt = ownership::TapToggle::default();
+        for n in 0..6 {
+            let mut down = event::KeyboardEvent::key(9,3,true);
+            down.set_duration(51);
+            let mut up = event::KeyboardEvent::key(9,3,false);
+            up.set_duration(dt as u16 + 1);
+            assert!(!tt.update(2,down,n*600,1,250));
+            assert_eq!(tt.update(2,up,n*600+1,1,250),dt<250 && n%2==1);
+        }
     }
 }
 

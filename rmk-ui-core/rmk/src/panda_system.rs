@@ -1,6 +1,6 @@
 //! Shared local display preferences and the public menu schema.
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering::Relaxed};
-pub const VERSION: u16 = 0x0939;
+pub const VERSION: u16 = 0x093a;
 // The boot label and protocol version must always refer to the same build.
 pub const BOOT_LABEL: &str = {
     let major = (VERSION >> 8) as u8;

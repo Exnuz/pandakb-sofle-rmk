@@ -636,5 +636,5 @@ fn main() {
     assert!(!l::receive_ripple(packet,2000));
     assert_eq!(pixels(2000),[[0u8;3];36]);
     check_wire_counters();
-    println!("PASS RC9.57 PEAK, diagnostics, ripple recovery and wrap");
+    println!("PASS RC9.58 PEAK, diagnostics, ripple recovery and wrap");
 }

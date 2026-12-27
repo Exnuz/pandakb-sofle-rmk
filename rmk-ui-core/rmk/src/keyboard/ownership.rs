@@ -57,33 +57,45 @@ impl Layers {
     }
 }
 
+/// TT is momentary on every down. Two short taps from the same
+/// position toggle the latch just before releasing the second hold.
 #[derive(Default)]
 pub(crate) struct TapToggle {
+    owner: Option<crate::event::KeyboardEventPos>,
     layer: u8,
-    taps: u8,
-    at: u32,
-    pressed: bool,
+    down: bool,
+    first: bool,
+    generation: u32,
+    at: u64,
 }
 impl TapToggle {
-    /// Five consecutive taps latch the layer. Holding uses ordinary MO semantics.
-    pub fn update(&mut self, layer: u8, down: bool, now: u32, term: u32) -> bool {
-        if self.layer != layer || self.pressed == down || now.wrapping_sub(self.at) >= term {
-            self.taps = 0;
-        } else if !down {
-            self.taps += 1;
+    pub fn update(&mut self, layer: u8, event: crate::event::KeyboardEvent, now: u64,
+                  generation: u32, term: u64) -> bool {
+        let same = self.owner == Some(event.pos) && self.layer == layer
+            && self.generation == generation;
+        let elapsed = now.wrapping_sub(self.at);
+        if event.pressed {
+            let gap = event.gap().map(u64::from).unwrap_or(elapsed);
+            self.first = same && !self.down && self.first && gap < term;
+            self.down = true;
+            self.owner = Some(event.pos);
+            self.layer = layer;
+            self.generation = generation;
+            self.at = now;
+            return false;
         }
-        self.pressed = down;
-        self.layer = layer;
+        if !same || !self.down {
+            *self = Self::default();
+            return false;
+        }
+        let short = event.duration().map(u64::from).unwrap_or(elapsed) < term;
+        let toggle = short && self.first;
+        self.first = short && !toggle;
+        self.down = false;
         self.at = now;
-        if self.taps == 5 {
-            self.taps = 0;
-            true
-        } else {
-            false
-        }
+        toggle
     }
 }
-
 /// Synthetic macro owners use independent slots for simultaneous holds.
 /// A single physical macro trigger can emit multiple independent key-downs.
 #[derive(Default)]

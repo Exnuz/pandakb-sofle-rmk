@@ -1916,18 +1916,12 @@ impl<'a> Keyboard<'a> {
             if layer as usize >= self.keymap.num_layer() {
                 return;
             }
-            let term = self
-                .keymap
-                .morse_default_profile()
-                .hold_timeout_ms()
-                .unwrap_or(200);
-            if self.resync_active {
+            // The hold starts on DOWN, without a tap-dance timeout.
+            // Match the existing 250 ms thumb gesture on each edge.
+            if self.resync_active || self.macro_step {
                 self.tap_toggle = ownership::TapToggle::default();
             } else if self.tap_toggle.update(
-                layer,
-                event.pressed,
-                Instant::now().as_millis() as u32,
-                term.into(),
+                layer, event, Instant::now().as_millis(), crate::state::route_generation(), 250,
             ) {
                 self.layers.toggle_held(layer);
             }
