@@ -8,6 +8,33 @@ fn fit(f: &mut Frame, text: &str, y: i16, largest: i16) {
     let scale = largest.min(32 / Frame::text_width(text, 1).max(1)).max(1);
     f.center(text, y, scale);
 }
+// Fill the 30 inner columns without clipping the outside strokes.
+// Two digits use 14 columns each, three digits use 8 each.
+fn speed_digits(f: &mut Frame, wpm: u16) {
+    let v = wpm.min(999);
+    let digits = [v / 100, v / 10 % 10, v % 10];
+    let (start, pitch, edges) = if v < 100 {
+        (1, 16, [0, 5, 9, 14])
+    } else {
+        (0, 11, [0, 3, 5, 8])
+    };
+    for (i, digit) in digits[start..].iter().enumerate() {
+        let (_, rows) = super::glyph((b'0' + *digit as u8) as char);
+        for (row, bits) in rows.iter().enumerate() {
+            for col in 0..3 {
+                if bits & (4 >> col) != 0 {
+                    f.rect(
+                        1 + i as i16 * pitch + edges[col],
+                        15 + row as i16 * 4,
+                        edges[col + 1] - edges[col],
+                        4,
+                        true,
+                    );
+                }
+            }
+        }
+    }
+}
 fn count(value: u32) -> heapless::String<16> {
     let mut text = heapless::String::new();
     if value <= 9_999_999 {
@@ -435,10 +462,9 @@ pub(super) fn draw(f: &mut Frame, m: &Model, s: &SystemModel) {
             }
         }
         _ => {
-            f.center("WPM", 11, 1);
+            f.center("WPM", 9, 1);
+            speed_digits(f, m.wpm);
             let mut text = heapless::String::<16>::new();
-            write!(text, "{:02}", m.wpm.min(999)).ok();
-            fit(f, &text, 20, 4);
             f.text(
                 match s.stats.graph_period {
                     1 => "30S",
@@ -446,14 +472,14 @@ pub(super) fn draw(f: &mut Frame, m: &Model, s: &SystemModel) {
                     _ => "60S",
                 },
                 1,
-                45,
+                36,
                 1,
                 true,
             );
-            f.text("NOW", 31 - Frame::text_width("NOW", 1), 45, 1, true);
+            f.text("NOW", 31 - Frame::text_width("NOW", 1), 36, 1, true);
             if s.stats.graph_period != 2 {
-                f.rect(13, 47, 5, 1, true);
-                f.rect(17, 46, 1, 3, true);
+                f.rect(13, 38, 5, 1, true);
+                f.rect(17, 37, 1, 3, true);
             }
             let values = bars(m.history);
             let maximum = values.iter().copied().max().unwrap_or(0);
@@ -463,18 +489,18 @@ pub(super) fn draw(f: &mut Frame, m: &Model, s: &SystemModel) {
                 180
             };
             if s.stats.marker && s.stats.best != 0 {
-                let y = 98 - (s.stats.best.min(scale) * 46 / scale) as i16;
+                let y = 98 - (s.stats.best.min(scale) * 54 / scale) as i16;
                 for x in (2..31).step_by(4) {
                     f.rect(x, y, 1, 1, true);
                 }
             }
             for (i, value) in values.iter().enumerate() {
-                let height = ((*value as u16).min(scale) * 46 + scale / 2) / scale;
+                let height = ((*value as u16).min(scale) * 54 + scale / 2) / scale;
                 if height > 0 {
                     f.rect(1 + i as i16 * 2, 98 - height as i16, 1, height as i16, true);
                 }
                 if *value as u16 > scale {
-                    f.rect(1 + i as i16 * 2, 50, 2, 1, true);
+                    f.rect(1 + i as i16 * 2, 42, 2, 1, true);
                 }
             }
             f.rect(1, 99, 30, 1, true);

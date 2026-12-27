@@ -1,4 +1,4 @@
-//! Standalone tests/preview of the actual RC9.41 renderer, without USB/BLE devices.
+//! Standalone tests/preview of the actual RC9.42 renderer, without USB/BLE devices.
 #![allow(dead_code, unexpected_cfgs)]
 extern crate self as embassy_time;
 pub struct Instant;
@@ -336,16 +336,44 @@ fn mirrored_headers_keep_power_separate_from_host() {
     }
 }
 #[test]
+fn speed_digits_have_clear_edges_and_do_not_touch_labels() {
+    let mut m = model(&[0; 30]);
+    let mut s = settings();
+    s.route_progress = 16;
+    for v in [0, 1, 9, 10, 54, 99, 100, 101, 888, 999, 1000, u16::MAX] {
+        m.wpm = v;
+        let f = Frame::draw_with_system(false, &m, &s, 0);
+        for x in [0, 31] {
+            assert!(!region(&f, x, 0, 1, 128).contains(&true));
+        }
+        for y in [8, 14, 35, 41, 43] {
+            assert!(!region(&f, 0, y, 32, 1).contains(&true));
+        }
+        if v == 54 || v == 888 {
+            for x in [1, 30] {
+                assert!(region(&f, x, 15, 1, 20).contains(&true));
+            }
+        }
+        if v < 100 {
+            assert!(!region(&f, 15, 15, 2, 20).contains(&true));
+        } else {
+            for x in [9, 20] {
+                assert!(!region(&f, x, 15, 3, 20).contains(&true));
+            }
+        }
+    }
+}
+#[test]
 fn fixed_graph_has_overflow_marker_and_an_independent_mean() {
     let mut h = [180; 30];
     let m = model(&h);
     let s = settings();
     let base = Frame::draw_with_system(false, &m, &s, 0);
-    assert!(region(&base, 29, 52, 1, 46).iter().all(|v| *v));
+    assert!(region(&base, 29, 44, 1, 54).iter().all(|v| *v));
     h[29] = 220;
     let high = Frame::draw_with_system(false, &model(&h), &s, 0);
-    assert_ne!(region(&base, 28, 50, 4, 1), region(&high, 28, 50, 4, 1));
-    assert_eq!(region(&base, 29, 52, 1, 46), region(&high, 29, 52, 1, 46));
+    assert_ne!(region(&base, 28, 42, 4, 1), region(&high, 28, 42, 4, 1));
+    assert_eq!(region(&base, 29, 44, 1, 54), region(&high, 29, 44, 1, 54));
     let different = Frame::draw_with_system(
         false,
         &model(&h),
@@ -360,8 +388,8 @@ fn fixed_graph_has_overflow_marker_and_an_independent_mean() {
         region(&different, 0, 103, 32, 5)
     );
     assert_eq!(
-        region(&high, 0, 50, 32, 50),
-        region(&different, 0, 50, 32, 50)
+        region(&high, 0, 42, 32, 58),
+        region(&different, 0, 42, 32, 58)
     );
     assert_eq!(render::graph_scale(&h, 999), 180);
 }
@@ -792,7 +820,7 @@ fn export_actual_framebuffer_preview() {
         examples.push((label, s, 0, 0, page, 100));
     }
     let mut html = String::from(
-        "<!doctype html><meta charset='utf-8'><title>RC9.41 actual framebuffer preview</title><style>body{background:#121720;color:#e8f1fa;font:14px system-ui;margin:28px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}.card{background:#1d2633;border-radius:12px;padding:12px}.pair{display:flex;gap:22px;justify-content:center}svg{width:96px;height:384px;border:6px solid #060a10;image-rendering:pixelated}h2{font-size:14px}</style><h1>RC9.41 · actual Rust framebuffer</h1><p>Top left shows the key path between halves (TRRS, BLE, or --). Bottom shows the host. HOST? means RIGHT awaits fresh status. Q is wire quality. MS is round-trip time in milliseconds. TR and BT count presses delivered by each path, ER counts errors. Default graph shows 15 × 4-second bars. Logical 32×128 view; hardware rotation is tested separately. No hardware connected.</p><div class='grid'>",
+        "<!doctype html><meta charset='utf-8'><title>RC9.42 actual framebuffer preview</title><style>body{background:#121720;color:#e8f1fa;font:14px system-ui;margin:28px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}.card{background:#1d2633;border-radius:12px;padding:12px}.pair{display:flex;gap:22px;justify-content:center}svg{width:96px;height:384px;border:6px solid #060a10;image-rendering:pixelated}h2{font-size:14px}</style><h1>RC9.42 · actual Rust framebuffer</h1><p>Top left shows the key path between halves (TRRS, BLE, or --). Bottom shows the host. HOST? means RIGHT awaits fresh status. Q is wire quality. MS is round-trip time in milliseconds. TR and BT count presses delivered by each path, ER counts errors. Default graph shows 15 × 4-second bars. Logical 32×128 view; hardware rotation is tested separately. No hardware connected.</p><div class='grid'>",
     );
     for (label, screen, event, page) in [
         ("Panda · cable connected", 0, 7, 0),
@@ -1343,10 +1371,21 @@ fn left_grid_has_single_pixel_gutters_and_clear_modifier_insets() {
         for mods in [0, 0x55, 0xaa, 255] {
             m.mods = mods;
             let f = Frame::draw_with_system(true, &m, &s, 0);
-            for y in [73, 87, 97, 107, 117, 127] {
+            for y in [77, 87, 97, 107, 117, 127] {
                 assert!(!region(&f, 0, y, 32, 1).contains(&true));
             }
-            for y in [74, 86] {
+            for (x, w) in [(1, 9), (11, 10), (22, 9)] {
+                let fill = pixel(&f, x + 1, 79);
+                for y in [79, 85] {
+                    assert!(region(&f, x + 1, y, w - 2, 1).iter().all(|v| *v == fill));
+                }
+                if layer < 3 {
+                    for y in [80, 84] {
+                        assert!(region(&f, x + 1, y, w - 2, 1).contains(&!fill));
+                    }
+                }
+            }
+            for y in [78, 86] {
                 for x in 0..32 {
                     assert_eq!(pixel(&f, x, y), !matches!(x, 0 | 10 | 21 | 31));
                 }
@@ -1401,7 +1440,7 @@ fn compact_is_independent_of_wpm_and_tracks_actual_light_and_usb() {
         region(&original, 16, 31, 15, 5),
         region(&expected, 16, 31, 15, 5)
     );
-    for y in [73, 87, 97, 107, 117, 127] {
+    for y in [77, 87, 97, 107, 117, 127] {
         assert!(!region(&original, 0, y, 32, 1).contains(&true));
     }
     for x in [0, 31] {

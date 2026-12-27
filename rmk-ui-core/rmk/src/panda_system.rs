@@ -1,6 +1,6 @@
 //! Shared local display preferences and the public menu schema.
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering::Relaxed};
-pub const VERSION: u16 = 0x0929;
+pub const VERSION: u16 = 0x092a;
 pub static DEBOUNCE: AtomicU8 = AtomicU8::new(0);
 pub fn debounce_ms(default: u16) -> u16 {
     match DEBOUNCE.load(Relaxed) {

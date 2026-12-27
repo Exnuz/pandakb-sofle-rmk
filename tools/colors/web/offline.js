@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-const version='sofle-colors-0.11-941'.replace(/[^a-z0-9.-]/g,'');
+const version='sofle-colors-0.11-942'.replace(/[^a-z0-9.-]/g,'');
 const assets=['index.html','app.mjs','link.mjs','protocol.mjs','board-map.json','editor.mjs','extended.mjs','i18n.mjs','previews.mjs','oled.mjs','legacy.mjs','drafts.mjs','style.css','pwa.js','manifest.webmanifest','icon-192.png','icon-512.png'];
 self.addEventListener('install',event=>event.waitUntil(caches.open(version).then(cache=>cache.addAll(assets))));
 self.addEventListener('activate',event=>event.waitUntil((async()=>{

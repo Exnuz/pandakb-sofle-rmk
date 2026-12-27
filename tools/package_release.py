@@ -62,7 +62,7 @@ def binary_snapshot(root, manifest, approved):
     validate_artifacts(manifest, files)
     for name in ['LICENSE', 'LICENSE-SCOPE.md', 'BINARY-LICENSE.txt', 'THIRD_PARTY_NOTICES.md',
                  'ACKNOWLEDGEMENTS.md', 'docs/COMPONENT-PROVENANCE.md', 'docs/MIGRATION.md',
-                 'docs/RC9_41.md','docs/RC9_41_RU.md','docs/RC9_40.md','docs/RC9_40_RU.md','docs/RC9_39.md','docs/RC9_39_RU.md','docs/RC9_38.md','docs/RC9_38_RU.md','docs/RC9_37.md','docs/RC9_37_RU.md','docs/RC9_31.md','docs/RC9_31_RU.md','docs/RC9_26.md','docs/RC9_26_RU.md','docs/RC9_20.md','docs/RC9_20_RU.md','docs/RC9_14.md','docs/RC9_14_RU.md','docs/RC9_13.md','docs/RC9_13_RU.md','docs/RC9_9.md','docs/RC9_9_RU.md','docs/RC9_7.md', 'docs/RC9_7_RU.md', 'docs/LOCAL_RC8_8_RU.md', 'docs/RC9_5.md', 'docs/RC9_5_RU.md', 'docs/RC9_5_AUDIT.md',
+                 'docs/RC9_42.md','docs/RC9_42_RU.md','docs/RC9_41.md','docs/RC9_41_RU.md','docs/RC9_40.md','docs/RC9_40_RU.md','docs/RC9_39.md','docs/RC9_39_RU.md','docs/RC9_38.md','docs/RC9_38_RU.md','docs/RC9_37.md','docs/RC9_37_RU.md','docs/RC9_31.md','docs/RC9_31_RU.md','docs/RC9_26.md','docs/RC9_26_RU.md','docs/RC9_20.md','docs/RC9_20_RU.md','docs/RC9_14.md','docs/RC9_14_RU.md','docs/RC9_13.md','docs/RC9_13_RU.md','docs/RC9_9.md','docs/RC9_9_RU.md','docs/RC9_7.md', 'docs/RC9_7_RU.md', 'docs/LOCAL_RC8_8_RU.md', 'docs/RC9_5.md', 'docs/RC9_5_RU.md', 'docs/RC9_5_AUDIT.md',
                  'docs/SOFTWARE_AUDIT_RC8_4.md', 'docs/RECOVERY_EN.md', 'docs/RECOVERY_RU.md',
                  'docs/HARDWARE.md', 'docs/LICENSING.md', 'docs/rc95-preview.png']:
         files[name] = approved[name]

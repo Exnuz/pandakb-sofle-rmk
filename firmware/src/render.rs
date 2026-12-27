@@ -571,7 +571,7 @@ impl Frame {
     }
     fn compact(&mut self, m: &Model, s: &SystemModel) {
         let d = s.diagnostics;
-        for y in [39, 72] {
+        for y in [39, 76] {
             self.rect(1, y, 30, 1, true);
         }
         for i in 0..2 {
@@ -707,7 +707,7 @@ impl Frame {
                         m.layer - 6
                     }
             };
-            self.tile(label, x, 74, [9, 10, 9][index], 13, on);
+            self.tile(label, x, 78, [9, 10, 9][index], 9, on);
         }
         // 30 usable columns = 15 + 1 gap + 14. Compact glyphs leave
         // a clear pixel on either side of the lettering inside each frame.
