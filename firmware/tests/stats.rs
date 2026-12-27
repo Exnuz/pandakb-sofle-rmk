@@ -821,3 +821,49 @@ fn live_owners_and_reset() {
         assert_eq!(s.live_matrix(), (0, 1));
     }
 }
+
+
+#[test]
+fn day_correction_requires_fresh_dated_text_for_active_time() {
+    let mut s = State::new();
+    s.set_clock(101, 10000);
+    s.record(4, true, 0);
+    s.advance(1000);
+    s.set_clock(102, 11000);
+    s.set_clock(101, 12000);
+    s.advance(2000);
+    assert_eq!((s.active_secs, s.progress.days[0].seconds), (2, 1));
+    s.set_clock(102, 13000);
+    s.record(4, true, 2000);
+    s.set_clock(101, 14000);
+    s.key(0, 1, true, 2000);
+    s.advance(3000);
+    assert_eq!((s.active_secs, s.progress.days[0].seconds), (3, 1));
+    s.record(4, true, 3000);
+    s.set_clock(101, 86_399_000);
+    for t in [3999, 4000, 4001, 5000] {
+        s.advance(t);
+        assert_eq!(s.progress.days[0].seconds, if t < 4000 {1} else {2});
+    }
+}
+
+#[test]
+fn expired_pet_gestures_never_replay_on_tick_wrap_or_release_a_hold() {
+    let mut s = State::new();
+    s.key(0, 1, true, 0);
+    s.key(0, 1, false, 1);
+    s.key(5, 1, true, 1);
+    s.record(44, true, 1);
+    for t in [179, 180, 181, 525, 526, 527] {
+        let v = s.snapshot(t);
+        assert_eq!(v.paws, if t < 180 {3} else {2});
+        assert_eq!(v.action, u8::from(t < 526));
+    }
+    for t in [1<<30, 2<<30, 3<<30, u32::MAX, 0, 1, 2] {
+        let v = s.snapshot(t);
+        assert_eq!((v.paws, v.action), (2, 0));
+    }
+    s.key(5, 1, false, 3);
+    let v = s.snapshot(3);
+    assert_eq!((v.paws, v.idle_ms), (0, u32::MAX));
+}

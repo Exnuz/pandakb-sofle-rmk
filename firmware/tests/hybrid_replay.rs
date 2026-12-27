@@ -542,3 +542,120 @@ fn saturated_edge_queue_converges_on_the_last_absolute_state() {
     assert!(!r.pop().unwrap().down);
     assert!(r.pop().is_none());
 }
+
+#[test]
+fn timed_second_edge_overflow_recovery_and_route_expiry() {
+    let mut s = Source::new();
+    let mut r = Router::new();
+    r.hello(TAG, s.frame, 0);
+    r.watch(true);
+    s.update_at(2, true, 0);
+    r.timed_radio(1, s.frame, model::timed_history(s.history, s.spans));
+    assert!(r.pop().unwrap().down);
+    s.update_at(2, false, 201);
+    s.update_at(3, true, 205);
+    r.timed_radio(205, s.frame, model::timed_history(s.history, s.spans));
+    assert_eq!(r.pop_timed().unwrap().1, 202);
+    assert_eq!(r.pop_timed().unwrap().1, 0);
+    for n in 0..65 {
+        s.update_at(3, n % 2 != 0, 206+n);
+        r.timed_radio(206+n, s.frame, model::timed_history(s.history, s.spans));
+    }
+    let (release, span) = r.pop_timed().unwrap();
+    assert!(release.resync && !release.down && span == 0);
+    assert!(r.pop().is_none());
+    for elapsed in [1999, 2000, 2001] {
+        assert_eq!(model::route_fresh(u64::MAX-1000, elapsed-1001), elapsed < 2000);
+    }
+}
+
+#[test]
+fn late_heartbeat_uses_elapsed_source_time_and_does_not_cancel_long_holds() {
+    for wire in [false, true] {
+        let mut s = Source::new();
+        let mut r = Router::new();
+        r.hello(TAG, s.frame, 0);
+        r.watch(true);
+        assert!(!r.wire(1, TAG, s.frame, s.history));
+        assert!(r.wire(2, TAG, s.frame, s.history));
+        s.update_at(7, true, 44_000);
+        r.timed_radio(5, s.frame, model::timed_history(s.history, s.timing(44_000)));
+        assert!(r.pop().unwrap().down);
+        for age in 0..=5000 {
+            let at = age + 50;
+            let packed = model::timed_history(s.history, s.timing(44_000 + age));
+            if wire {
+                assert!(r.timed_wire(at, TAG, s.frame, packed).accepted());
+            } else {
+                r.timed_radio(at, s.frame, packed);
+            }
+            assert_eq!(r.hold_ready(6,1,205,200), age >= 200);
+            assert!(r.pop().is_none());
+        }
+        r.disconnect(5300);
+        let (up, duration) = r.pop_timed().unwrap();
+        assert!(up.resync && !up.down && duration == 0);
+    }
+}
+
+#[test]
+fn delayed_queue_cannot_borrow_a_newer_release_span() {
+    let mut s = Source::new();
+    let mut r = Router::new();
+    r.hello(TAG, s.frame, 0);
+    for n in 0..12 {
+        s.update_at(7, n % 2 == 0, n*n);
+        r.timed_radio(n*n, s.frame, model::timed_history(s.history, s.timing(n*n)));
+    }
+    for n in 0..12 {
+        let (_, span) = r.pop_timed().unwrap();
+        assert_eq!(span, if n < 4 || n % 2 == 0 { 0 } else { n*2 });
+    }
+}
+
+#[test]
+fn route_cutover_preserves_release_owner_and_wraps_only_with_live_input() {
+    let mut s = Source::new();
+    let mut r = Router::new();
+    r.hello(TAG, s.frame, 0);
+    for n in 1..=8194 {
+        let id = (n % 32) as u8;
+        r.radio(s.update_id(id, true));
+        let (_, ticket) = r.publish_next().unwrap();
+        assert_eq!(ticket, n & 4095);
+        let blocked = matches!(n, 4095 | 4096 | 4097);
+        if blocked { r.host_changed(); }
+        assert_eq!(r.accept_press(id, ticket), !blocked);
+        if n == 8192 { r.host_changed(); }
+        r.radio(s.update_id(id, false));
+        assert!(!r.publish_next().unwrap().0.down);
+        assert_eq!(r.accept_release(id), if blocked { None } else { Some(n == 8192) });
+    }
+}
+
+#[test]
+fn full_right_fifo_cannot_recreate_old_down_on_new_host() {
+    let mut s = Source::new();
+    let mut r = Router::new();
+    r.hello(TAG, s.frame, 0);
+    r.radio(s.update_id(4, true));
+    for n in 0..63 {
+        r.radio(s.update_id(7, n % 2 == 0));
+    }
+    r.host_changed();
+    r.radio(s.update_id(1, true));
+    for id in [4, 7, 1] {
+        let (snapshot, ticket) = r.publish_next().unwrap();
+        assert_eq!(snapshot.id, id);
+        assert!(snapshot.down && snapshot.resync);
+        assert_eq!(r.accept_press(id, ticket), id == 1);
+    }
+    for id in [4, 7, 1] {
+        r.radio(s.update_id(id, false));
+        assert!(!r.publish_next().unwrap().0.down);
+        assert_eq!(r.accept_release(id), if id == 1 { Some(false) } else { None });
+    }
+    r.radio(s.update_id(4, true));
+    let (_, ticket) = r.publish_next().unwrap();
+    assert!(r.accept_press(4, ticket));
+}

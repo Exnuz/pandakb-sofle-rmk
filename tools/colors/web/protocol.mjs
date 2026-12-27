@@ -172,7 +172,14 @@ export class Colors {
     const started = clock();
     this.lastOperation = { name, status: 'running', verification, elapsedMs: 0, changedBlocks: 0 };
     try {
-      const value = await action();
+      // LEFT can be reached directly or through the receiver. Both share
+      // the same lock, including reads (HID replies are broadcast).
+      const locks=globalThis.navigator?.locks;
+      if(globalThis.navigator?.hid&&!locks)throw new SettingsConflict('Web Locks unavailable. Open Colors on localhost in Chrome or Edge.');
+      const value=locks?await locks.request('pandakb-colors-hid',{ifAvailable:true},lock=>{
+        if(!lock)throw new SettingsConflict('Another Colors tab is using USB. Wait for it to finish.');
+        return action();
+      }):await action();
       this.lastOperation.status = 'success';
       return value;
     } catch (error) {
@@ -246,6 +253,42 @@ export class Colors {
   requireBaseline() {
     if (!this.verified || !this.snapshot) throw new Error('Identify and read the device first');
   }
+  async prepareBlocks(project) {
+    this.requireBaseline();
+    const blocks=changedBlocks(project,this.snapshot,this.platform);
+    const conflict=()=>new SettingsConflict('Palette changed on the keyboard. Export local edits and reconnect before applying.');
+    if(this.capability?.extended){
+      // A status refresh can adopt settings, never the palette. Compare all
+      // layers at one live revision even after a reset reuses the same number.
+      await this.checkSettings();
+      const revision=this.statusSnapshot.revision;
+      for(let layer=0;layer<8;layer++){
+        const reply=await this.transport.exchange([2,0xae,layer],r=>r[0]===2&&r[1]===0xae&&r[2]===layer);
+        if(u32(reply,7)!==revision||u32(reply,3)!==layerDigest(this.snapshot.layers[layer]))throw conflict();
+      }
+    }else{
+      // Legacy devices have no revision. Check every affected byte before
+      // writing anything, including adjacent LEDs in a shared block.
+      // A9 can read 27 flags even though QMK A8 writes one at a time.
+      const checked=new Set();
+      for(const block of blocks){
+        const {readCommand,layer}=block;
+        let {offset,count}=block;
+        if(readCommand===0xa9&&this.platform==='qmk'){
+          offset-=offset%27;
+          const address=layer*72+offset;
+          if(checked.has(address))continue;
+          checked.add(address);
+          count=Math.min(27,72-offset);
+        }
+        const reply=await this.chunk(readCommand,layer,offset,count);
+        const key=readCommand===0xa7?'rgb':readCommand===0xab?'blink':'flags';
+        const expected=this.snapshot.layers[layer].slice(offset,offset+count).flatMap(led=>led[key]);
+        if(expected.some((v,i)=>v!==reply[5+i]))throw conflict();
+      }
+    }
+    return blocks;
+  }
   async writeBlock(block) {
     if (this.platform === 'qmk' && block.command === 0xa8) {
       const bytes = [2, 0xa8, block.layer, block.offset, block.values[0]];
@@ -294,9 +337,7 @@ export class Colors {
   async apply(value, progress = () => {}) {
     const project = validateProject(value, this.platform);
     return this.operation('apply', 'full-palette', async () => {
-      this.requireBaseline();
-      if(this.capability?.advanced)await this.checkSettings();
-      const blocks = changedBlocks(project, this.snapshot, this.platform);
+      const blocks = await this.prepareBlocks(project);
       this.lastOperation.changedBlocks = blocks.length;
       this.appliedSnapshot = undefined;
       for (let layer = 0; layer < 8; layer++) {
@@ -311,11 +352,9 @@ export class Colors {
     });
   }
   async preview(value, progress = () => {}) {
+    const project = validateProject(value, this.platform);
     return this.operation('preview', 'changed-blocks', async () => {
-      const project = validateProject(value, this.platform);
-      this.requireBaseline();
-      if(this.capability?.advanced)await this.checkSettings();
-      const blocks = changedBlocks(project, this.snapshot, this.platform);
+      const blocks = await this.prepareBlocks(project);
       this.lastOperation.changedBlocks = blocks.length;
       this.appliedSnapshot = undefined;
       for (let layer = 0; layer < 8; layer++) {
@@ -362,6 +401,10 @@ export class Colors {
       const p=await this.transport.exchange([2,0xba,253],r=>r[0]===2&&r[1]===0xba&&r[2]===253&&r[3]===49);
       const n=i=>p[i]|p[i+1]<<8;
       this.linkStats.live={depth:p[4],repairs:u32(p,5),switches:u32(p,9),maxWire:n(13),maxBle:n(15),ble:n(17),gaps:u32(p,19)};
+      if(p[23]===53){
+        const ms=i=>n(i)===65535?null:n(i);
+        this.linkStats.display={fps:p[24]===255?null:p[24],ageMs:ms(25),initialSyncMs:ms(27),overflows:n(29)};
+      }
     }
     if(faults[26]===1){
       const p=await this.transport.exchange([2,0xba,254],r=>r[0]===2&&r[1]===0xba&&r[2]===254);
@@ -546,26 +589,21 @@ export class Colors {
       // Both Preview and Apply must reverify all fields immediately before A6.
       // No automatic write retry, repair, activation or other command intervenes.
       if (this.capability?.extended) {
-        let revision, unsupported=false;
+        let revision;
         if(capturedPreferences!==undefined){const status=await this.statusRequest();if(!sameProject(status.preferences,capturedPreferences))throw new SettingsConflict('Live RGB preferences changed since Preview. Refresh status or preview the intended preferences before saving.');revision=status.revision;}
         if(this.capability.advanced&&capturedSlots){await this.extensionsRequest();revision ??= this.slotsRevision;if(!sameProject(this.slotsSnapshot,capturedSlots)||this.slotsRevision!==revision)throw new SettingsConflict('RGB slots changed since Preview. Preview intended slots again.');}
         for(let layer=0;layer<8;layer++) {
-          let reply;
-          try {reply=await this.transport.exchange([2,0xae,layer],r=>r[0]===2&&r[1]===0xae&&r[2]===layer);}
-          catch(error){if(/Firmware rejected request/.test(error.message)){unsupported=true;break;}throw error;}
+          const reply=await this.transport.exchange([2,0xae,layer],r=>r[0]===2&&r[1]===0xae&&r[2]===layer);
           if(u32(reply,3)!==layerDigest(project.layers[layer]))throw new Error('Live palette digest changed since Apply or Preview. Reconnect and read the keyboard before saving.');
           const current=u32(reply,7);if(revision!==undefined&&revision!==current)throw new Error('Palette revision changed during verification. Reconnect before saving.');revision=current;
         }
-        if(!unsupported){
-          const bytes=[2,0xb0,...Array.from({length:4},(_,i)=>(revision>>>(i*8))&255)];
-          await this.transport.exchange(bytes,r=>bytes.every((value,i)=>r[i]===value),15000);
-          this.lastOperation.verification='all-layer-digests-and-revision';
-          this.snapshot=structuredClone(project);return;
-        }
+        const bytes=[2,0xb0,...Array.from({length:4},(_,i)=>(revision>>>(i*8))&255)];
+        await this.transport.exchange(bytes,r=>bytes.every((value,i)=>r[i]===value),15000);
+        this.lastOperation.verification='all-layer-digests-and-revision';
+        this.snapshot=structuredClone(project);return;
       }
       const actual = await this.readPalette();
       if (!sameProject(actual, project)) throw new Error('Live palette changed since Apply or Preview. Reconnect and read the keyboard before saving.');
-      if(capturedPreferences!==undefined&&this.capability?.extended){const status=await this.statusRequest();if(!sameProject(status.preferences,capturedPreferences))throw new Error('Live RGB preferences changed during full verification. Reconnect before saving.');}
       await this.transport.exchange([2, 0xa6], r => r[0] === 2 && r[1] === 0xa6, 15000);
       this.snapshot = structuredClone(actual);
     });

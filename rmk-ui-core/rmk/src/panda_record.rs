@@ -15,6 +15,12 @@ pub fn newer(a: u32, b: u32) -> bool {
     a != b && a.wrapping_sub(b) < 0x8000_0000
 }
 
+// Only call after a verified commit. BC can encode modes 10..16 as 8
+// without changing RAM. A subsequent B0 must still save the live modes.
+pub fn committed_rgb_revision(written: u32, live: u32, legacy: bool) -> Option<u32> {
+    (!legacy && written == live).then_some(written)
+}
+
 // PC04 header and the 4038-byte core stay backward readable. The old writer
 // left these 38 bytes erased; new records use a separately CRC-protected tail.
 pub const LIGHTING_TAIL_START: usize = 16 + PAYLOAD;

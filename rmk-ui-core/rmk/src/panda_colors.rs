@@ -217,7 +217,7 @@ pub fn packet(req: &[u8; 32], reply: &mut [u8; 32]) -> bool {
                 reply[6..8].copy_from_slice(&sys::RECEIVER_VERSION.load(Relaxed).to_le_bytes());
                 reply[8] = if right == 0 {
                     0
-                } else if !matches!(prefs[0], 8 | 9) {
+                } else if !matches!(prefs[0], 8 | 9) || (prefs[0]==9 && right>=0x0935) {
                     3
                 } else if palette_ready(revision, layer, prefs[0]) {
                     2

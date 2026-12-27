@@ -772,3 +772,39 @@ fn palette_trigger_is_atomic_across_loss_retry_and_delta() {
         assert!(parts(&mut tx, 350).iter().all(|(_, p, _)| p & 64 == 0));
     }
 }
+
+#[test]
+fn ui53_retry_echo_session_and_deadlines() {
+    let mut tx = sync::UiSync::default();
+    let t = u64::MAX - 100;
+    assert!(tx.request(t));
+    tx.sent(t, 7);
+    for age in [199, 200, 201] {
+        assert_eq!(tx.due(t.wrapping_add(age)), age >= 200);
+    }
+    tx.sent(t.wrapping_add(200), 8);
+    assert_eq!(tx.accept(110, 7), None);
+    assert_eq!(tx.accept(110, 8), Some((Some(211), 11)));
+    assert_eq!(tx.accept(111, 8), None);
+    assert!(!tx.request(10000));
+    tx.sent(200, 9);
+    assert_eq!(tx.accept(2201, 9), None);
+    assert_eq!(tx.accept((1u64<<32)+201, 9),None);
+    for age in [1999,2000,2001] {
+        tx.sent(3000,10);
+        assert_eq!(tx.accept(3000+age,10).is_some(),age<=2000);
+    }
+    let mut other = sync::UiSync::default();
+    assert_eq!(other.accept(111, 8), None);
+    for ms in [34, 50, 67, 100] {
+        let mut t = 0;
+        while t < ms {
+            t += sync::live_delay(20, (ms - t) as u32);
+        }
+        assert_eq!(t, ms);
+    }
+    assert_eq!(sync::live_delay(20, 0), 20);
+    assert_eq!(sync::stats_period(0, true, true), 250);
+    assert_eq!(sync::stats_period(0, true, false), 500);
+    assert_eq!(sync::stats_period(1, true, true), 100);
+}

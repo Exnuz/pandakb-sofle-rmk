@@ -145,9 +145,9 @@ pub struct State {
     pub active_secs: u32,
     pub revision: u32,
     last_tick: u32,
-    last_input: u32,
+    idle_ms: u32,
     last_text: u32,
-    has_input: bool,
+    text_day: Option<u16>,
     has_text: bool,
     active_remainder: u32,
     held: u64,
@@ -198,9 +198,9 @@ impl State {
             active_secs: 0,
             revision: 0,
             last_tick: 0,
-            last_input: 0,
+            idle_ms: 0,
             last_text: 0,
-            has_input: false,
+            text_day: None,
             has_text: false,
             active_remainder: 0,
             held: 0,
@@ -337,6 +337,7 @@ impl State {
                     self.minute_remainder != 0 || self.minute[self.minute_slot as usize] != 0,
                 );
             self.daily_active_ms = 0;
+            self.text_day = None;
         }
         self.day_clock = Some((day, ms));
     }
@@ -360,6 +361,16 @@ impl State {
     pub fn advance(&mut self, now: u32) {
         let now = self.ordered(now);
         let elapsed = now.wrapping_sub(self.last_tick);
+        self.idle_ms = self.idle_ms.saturating_add(elapsed);
+        // Retire one-shot gestures permanently, independently of physical holds.
+        for side in 0..2 {
+            if now.wrapping_sub(self.paw_time[side]) >= PAW_MS {
+                self.paw_known &= !(1 << side);
+            }
+        }
+        if now.wrapping_sub(self.action_at) >= action_duration(self.action) {
+            self.action = 0;
+        }
         if self.has_text {
             let age = self.last_tick.wrapping_sub(self.last_text);
             let active = elapsed.min(ACTIVE_MS.saturating_sub(age));
@@ -374,7 +385,7 @@ impl State {
             if let Some((day, ms)) = self.day_clock
                 && self.progress.days[0].day == day
                 && self.progress.days[0].chars != 0
-                && age <= ms
+                && self.text_day == Some(day)
             {
                 self.daily_active_ms += active.min(86400000 - ms);
                 let d = &mut self.progress.days[0];
@@ -512,8 +523,7 @@ impl State {
                 *count = count.saturating_add(1);
                 self.paw_time[side] = now;
                 self.paw_known |= 1 << side;
-                self.has_input = true;
-                self.last_input = now;
+                self.idle_ms = 0;
             }
         } else {
             self.held &= !bit;
@@ -526,8 +536,7 @@ impl State {
             return;
         }
         self.revision = self.revision.wrapping_add(1);
-        self.has_input = true;
-        self.last_input = now;
+        self.idle_ms = 0;
         self.action = if clockwise { 3 } else { 4 };
         self.action_at = now;
         let side = usize::from(id != 0);
@@ -562,8 +571,8 @@ impl State {
         self.combo_best = self.combo_best.max(self.combo);
         self.has_text = true;
         self.last_text = now;
-        self.has_input = true;
-        self.last_input = now;
+        self.text_day = self.day_clock.map(|v| v.0);
+        self.idle_ms = 0;
         if unlocked(self.progress.total) > previous_unlock {
             self.notify(2, unlocked(self.progress.total) as u32, now);
         } else if level(self.progress.total) > previous_level {
@@ -631,11 +640,7 @@ impl State {
             best: self.progress.best,
             paws,
             action,
-            idle_ms: if self.has_input {
-                now.wrapping_sub(self.last_input)
-            } else {
-                now
-            },
+            idle_ms: self.idle_ms,
             award,
             award_value: if award != 0 { self.award.value } else { 0 },
             page: self.progress.page,

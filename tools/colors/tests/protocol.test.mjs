@@ -89,7 +89,7 @@ for (const platform of ['qmk', 'rmk']) {
     const project = newProject(platform); project.layers[0][0].rgb = [9, 8, 7];
     device.requests.length = 0;
     await colors.apply(project);
-    assert.equal(device.requests.length, 154); // One RGB write, complete 152-request readback, activation.
+    assert.equal(device.requests.length, 155); // One preflight read, one RGB write, complete 152-request readback, activation.
     assert.equal(device.requests.filter(r => r[1] === 0xa5).length, 1);
     assert.equal(device.requests.filter(r => r[1] === 0xa8 || r[1] === 0xaa).length, 0);
     const changed = structuredClone(project); changed.layers[0][0].rgb[0] = 100;
@@ -111,7 +111,7 @@ for (const platform of ['qmk', 'rmk']) {
     device.requests.length = 0;
     await colors.apply(project);
     assert.deepEqual(device.project, project);
-    assert.equal(device.requests.length, platform === 'rmk' ? 305 : 857);
+    assert.equal(device.requests.length, platform === 'rmk' ? 457 : 1009);
     const flags = device.requests.filter(r => r[1] === 0xa8);
     assert.equal(flags.length, platform === 'rmk' ? 24 : 576);
     if (platform === 'rmk') {
@@ -208,12 +208,12 @@ for (const platform of ['qmk', 'rmk']) {
     device.requests.length = 0;
     project.layers[0][0].rgb = [9, 8, 7];
     await colors.preview(project);
-    assert.deepEqual(device.requests.map(r => r.slice(0, 5)), [[2, 0xa5, 0, 0, 9], [2, 0xa7, 0, 0, 9], [2, 0xa4, 0, 0, 0]]);
+    assert.deepEqual(device.requests.map(r => r.slice(0, 5)), [[2, 0xa7, 0, 0, 9], [2, 0xa5, 0, 0, 9], [2, 0xa7, 0, 0, 9], [2, 0xa4, 0, 0, 0]]);
     assert.deepEqual(device.project, project);
     assert.equal(colors.getDiagnostics().canSave, true);
     assert.equal(colors.getDiagnostics().lastOperation.verification, 'changed-blocks');
     assert.equal(colors.getDiagnostics().lastOperation.changedBlocks, 1);
-    // Save re-reads every palette field, even after a three-exchange preview.
+    // Save re-reads every palette field, even after a four-exchange preview.
     device.requests.length = 0;
     await colors.save(project);
     assert.equal(device.requests.length, 153);
@@ -231,12 +231,12 @@ for (const platform of ['qmk', 'rmk']) {
     project.layers[7][71].flags = 15;
     device.requests.length = 0;
     await colors.preview(project);
-    assert.equal(device.requests.length, 7);
+    assert.equal(device.requests.length, 10);
     assert.deepEqual(device.project, project);
     const flags = device.requests.filter(r => r[1] === 0xa8 || r[1] === 0xa9);
     assert.deepEqual(flags.map(r => r.slice(0, 5)), platform === 'qmk'
-      ? [[2, 0xa8, 7, 71, 15], [2, 0xa9, 7, 71, 1]]
-      : [[2, 0xa8, 7, 54, 18], [2, 0xa9, 7, 54, 18]]);
+      ? [[2, 0xa9, 7, 54, 18], [2, 0xa8, 7, 71, 15], [2, 0xa9, 7, 71, 1]]
+      : [[2, 0xa9, 7, 54, 18], [2, 0xa8, 7, 54, 18], [2, 0xa9, 7, 54, 18]]);
     assert.equal(colors.getDiagnostics().lastOperation.changedBlocks, 3);
   });
 
@@ -256,7 +256,7 @@ for (const platform of ['qmk', 'rmk']) {
       device.requests.length = 0;
       await assert.rejects(colors.preview(project), /Preview readback mismatch/);
       assert.equal(device.requests.filter(r => r[1] === command).length, 1);
-      assert.equal(device.requests.length, 2);
+      assert.equal(device.requests.length, 3);
       assert.equal(colors.verified, false);
       assert.equal(colors.snapshot, undefined);
       assert.equal(colors.appliedSnapshot, undefined);
@@ -315,7 +315,7 @@ for (const platform of ['qmk', 'rmk']) {
     assert.equal(colors.getDiagnostics().lastOperation.status, 'running');
     release(); await pending;
     assert.deepEqual(device.project, expected);
-    assert.equal(device.requests.length, 3);
+    assert.equal(device.requests.length, 4);
     assert.equal(colors.getDiagnostics().canSave, true);
     await colors.save(expected);
   });
@@ -479,17 +479,17 @@ for (const platform of ['qmk', 'rmk']) {
     const project = newProject(platform); project.layers[0][0].rgb = [1, 2, 3];
     const send = device.sendReport.bind(device);
     device.sendReport = async (id, request) => {
-      if (request[1] !== 0xa7) return send(id, request);
+      if (request[1] !== 0xa7 || !device.writes) return send(id, request);
       device.requests.push(Array.from(request));
     };
     colors.transport.timeout = 5;
     device.requests.length = 0;
     await assert.rejects(colors.preview(project), /timeout/);
-    assert.deepEqual(device.requests.map(r => r[1]), [0xa5, 0xa7]);
+    assert.deepEqual(device.requests.map(r => r[1]), [0xa7, 0xa5, 0xa7]);
     assert.equal(colors.getDiagnostics().canSave, false);
     assert.equal(colors.getDiagnostics().transport.timeouts, 1);
     await assert.rejects(colors.save(project), /Apply and verify/);
-    assert.equal(device.requests.length, 2);
+    assert.equal(device.requests.length, 3);
     colors.transport.timeout = 2500; device.sendReport = send;
     await colors.identify();
     await colors.preview(project);
@@ -529,11 +529,15 @@ test('extended Save digest mismatch, mid-read revision change and rejected B0 ne
   device.requests.length=0;await assert.rejects(colors.save(project));assert.equal(device.persisted,0);assert.equal(colors.verified,false);assert.equal(device.requests.filter(r=>r[1]===0xb0).length,failure==='commit'?1:0);assert.ok(device.requests.every(r=>r[1]!==0xa6));
  }
 });
-test('unsupported extended digest falls back to full readback before ordinary A6',async()=>{
- const device=new ExtendedDevice(),colors=new Colors(new Transport(device),'rmk');await colors.identify();const p=newProject('rmk');await colors.preview(p);device.rejectDigest=true;device.requests.length=0;await colors.save(p);
- assert.equal(device.requests.length,154);assert.equal(device.requests[0][1],0xae);assert.equal(device.requests.at(-1)[1],0xa6);assert.ok(device.requests.slice(1,-1).every(r=>[0xa7,0xa9,0xab].includes(r[1])));
+test('advertised digest rejection blocks both commits even with a matching palette',async()=>{
+ for(const device of [new ExtendedDevice(),new AdvancedDevice()]){
+  const colors=new Colors(new Transport(device),'rmk'),p=await colors.identify();
+  await colors.preview(p);device.rejectDigest=true;device.requests.length=0;
+  await assert.rejects(colors.save(p),/rejected/);
+  assert.deepEqual(device.requests.map(r=>r[1]),[0xae]);
+  assert.equal(colors.verified,false);
+ }
 });
-
 
 test('Save with expected preferences rejects menu changes before saving and guards status-to-digest revision',async()=>{
  for(const failure of ['preferences','after-status','none']){
@@ -774,4 +778,68 @@ test('RC9.49 link options round trip and reject unsupported bits',async()=>{
  }
  assert.throws(()=>decodeDisplay(4096));
  assert.throws(()=>encodeDisplay([...link,2,3,3,1,1,1,4,0]));
+});
+
+test('stale tab cannot overwrite an adjacent LED even after status refresh or a reused revision',async()=>{
+ for(const method of ['preview','apply']){
+  for(const d of [new Device('qmk'),new Device('rmk'),new ExtendedDevice(),new AdvancedDevice()]){
+   const open=()=>new Colors(new Transport(d),d.platform);
+   const one=open(),two=open(),p=await one.identify(),q=await two.identify();
+   p.layers[7][71].rgb=[11,12,13];q.layers[7][70].rgb=[4,5,6];q.layers[0][0].blink=[8,9,10];
+   await one[method](p);
+   if(two.capability.extended){d.revision++;await two.refreshStatus();}
+   const writes=d.writes;d.requests=[];
+   await assert.rejects(two[method](q),/Palette changed/);
+   assert.equal(d.writes,writes);assert.deepEqual(d.project,p);
+   assert.ok(d.requests.every(r=>![0xa4,0xbf,0xb0,0xa6].includes(r[1])));
+   assert.equal(two.verified,true);
+   if(two.capability.extended)d.revision--;
+   await assert.rejects(two[method](q),/Palette changed/);
+   const merged=await two.identify();merged.layers[7][70].rgb=[4,5,6];await two[method](merged);
+   assert.deepEqual(d.project,merged);
+  }
+ }
+});
+
+test('USB lock spans read, write and activation with no deferred second-tab write',async t=>{
+ const previous=Object.getOwnPropertyDescriptor(globalThis,'navigator');
+ let held=false;
+ const locks={async request(name,options,fn){
+  assert.equal(name,'pandakb-colors-hid');assert.equal(options.ifAvailable,true);
+  if(held)return fn(null);
+  held=true;try{return await fn({name});}finally{held=false;}
+ }};
+ Object.defineProperty(globalThis,'navigator',{configurable:true,value:{locks}});
+ t.after(()=>previous?Object.defineProperty(globalThis,'navigator',previous):delete globalThis.navigator);
+ const d=new AdvancedDevice(),a=new Colors(new Transport(d),'rmk'),b=new Colors(new Transport(d),'rmk');
+ const p=await a.identify(),q=await b.identify();p.layers[0][0].rgb=[1,2,3];q.layers[0][1].rgb=[3,4,5];
+ const send=d.sendReport.bind(d);d.sendReport=(id,r)=>{assert.equal(held,true);return send(id,r);};
+ const pending=a.preview(p);
+ await assert.rejects(b.apply(q),/Another Colors tab/);await pending;
+ assert.equal(held,false);assert.equal(d.writes,1);assert.deepEqual(d.project,p);
+ await assert.rejects(b.apply(q),/Palette changed/);
+ await a.previewPreferences({...a.statusSnapshot.preferences,brightness:22});
+ await a.apply(p);assert.equal(d.writes,1);
+});
+
+test('BA 253 marker gates diagnostics, including zero and unavailable readings',async()=>{
+ const device=new AdvancedDevice(),c=new Colors(new Transport(device),'rmk');
+ await c.identify();c.linkSettings=Array(19).fill(0);
+ let extra=[];
+ const send=device.sendReport.bind(device);
+ device.sendReport=async(id,r)=>{
+  if(r[1]<184||r[1]>186)return send(id,r);
+  const reply=r.slice();
+  if(r[1]===186){assert.equal(r[2],253);reply[3]=49;reply.set(extra,23);}
+  else reply[2]=1;
+  device.emit(reply);
+ };
+ for(const [bytes,expected] of [
+  [[53,0,0,0,0,0,0,0],{fps:0,ageMs:0,initialSyncMs:0,overflows:0}],
+  [[53,30,254,255,1,2,0,1],{fps:30,ageMs:65534,initialSyncMs:513,overflows:256}],
+  [[53,255,255,255,255,255,255,255],{fps:null,ageMs:null,initialSyncMs:null,overflows:65535}],
+  [[],undefined]
+ ]){
+  extra=bytes;await c.metricsRequest();assert.deepEqual(c.getDiagnostics().link.display,expected);
+ }
 });

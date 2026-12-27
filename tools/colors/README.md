@@ -85,16 +85,17 @@ operations are ignored. Invalid local imports preserve the connection and
 the previously verified project. Failed USB Apply invalidates that session
 and requires reconnecting and reading the actual keyboard.
 
+Colors uses a Web Lock for USB operations across tabs of this origin. If another tab changed the palette, export your edits, reconnect and review before reapplying. Keep Vial and other Colors origins closed. Extended nRF Preview and Apply compare all eight layer digests at a single live RGB revision before any block write.
+
 The protocol caches an independent snapshot read from the device and sends
 only changed 9-LED RGB/blink blocks. nRF flag writes use blocks of up to 27
-LEDs, while QMK's existing A8 command writes one flag. A one-primary-block
-edit uses 154 requests including full readback and activation. A complete
-replacement uses 305 requests on nRF or 857 on QMK. Fast preview of one RGB
-block uses 3 requests (write, matching read, activation); an unchanged preview
+LEDs, while QMK's existing A8 command writes one flag. Legacy Preview and Apply first read each affected block, including neighbouring LEDs. An edit to one RGB block on legacy firmware uses 155 requests for Apply including full readback and activation. A complete
+replacement uses 457 requests on legacy nRF or 1009 on QMK. Fast preview of one RGB
+block uses 4 requests (baseline read, write, matching read, activation); an unchanged preview
 always uses one activation exchange so WHITE or another externally selected effect returns to Per-key. On legacy firmware Save uses 152 reads
 followed by A6 only if every field matches. Extended nRF firmware uses one
 status read, 8 layer CRC32 checks and a revision-guarded commit (10 requests
-from the UI). Unsupported digest reads fall back to complete readback. A
+from the UI). An advertised digest read failure cancels Save. A
 digest, preference or revision mismatch aborts without a flash-write request. These are protocol-test
 counts, not measured hardware latency. Vial must stay closed because the
 shared legacy HID interface has no transaction identifiers.

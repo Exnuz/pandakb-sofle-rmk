@@ -240,6 +240,7 @@ def release_environment(environ):
     # Empty overrides also disable wrappers configured in CARGO_HOME/config.toml.
     env['RUSTC_WRAPPER'] = env['RUSTC_WORKSPACE_WRAPPER'] = ''
     env['DEFMT_LOG'] = 'off'
+    env['DEFMT_RTT_BUFFER_SIZE'] = '128'
     return env
 
 

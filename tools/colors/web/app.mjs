@@ -155,7 +155,12 @@ const presentLink=attachLink($('link-host'),()=>client,operation,message,async a
   if(busy||!client)return;
   const c=client;
   try{monitorTask=action();await monitorTask;if(c===client){presentLink?.(client,busy);renderFirmwareStatus();renderDiagnostics();}}
-  catch(e){if(c===client){lastDiagnostics=c.getDiagnostics();client=undefined;appliedRevision=null;await c.transport.device.close().catch(()=>{});message(e.message);render();}}
+  catch(e){
+    if(c!==client)return;
+    if(e instanceof SettingsConflict){message(e.message);return;}
+    lastDiagnostics=c.getDiagnostics();client=undefined;appliedRevision=null;
+    await c.transport.device.close().catch(()=>{});message(e.message);render();
+  }
   finally{monitorTask=undefined;}
 },board,rememberEdit);
 function renderFirmwareStatus(){
@@ -292,16 +297,19 @@ async function operation(action, disconnectOnError = true) {
     busy = false; render();
   }
 }
-$('platform').onchange = () => {
-  const platform = $('platform').value;
-  if (busy || client || !confirmReplacement('Switch firmware profile? Current changes have no confirmed downloaded backup or keyboard Save. A local draft may be recoverable in this browser, but is not a portable backup.')) { $('platform').value = project.platform; return; }
+function resetPlatform(platform){
   extensions=undefined;protectedExtensions=undefined;extensionsPending=false;backupExtensions=undefined;backupLink=undefined;
   preferences={mode:8,brightness:20,hue:0,saturation:255,speed:128,zone:0,flags:0,timeout:0};preferencesPending=false;preferencesEdited=false;protectedPreferences=JSON.stringify(preferences);showPreferences();
   projectName='';presentLink?.select(projectName);
   project = newProject(platform); projectRevision++; paletteChosen=false; history = []; future=[]; selected.clear(); modified = false; appliedRevision = null; backup = undefined;backupPreferences=undefined;
   pendingExport = null;
   lastDiagnostics = undefined;
-  protectedSnapshot = JSON.stringify(project); $('layer').value = '0'; refreshDraft(); refreshLibrary(); render(); message('New offline project for the selected firmware. Use Restore local draft to recover edits for this profile.');
+  protectedSnapshot = JSON.stringify(project); $('layer').value = '0'; refreshDraft(); refreshLibrary();
+}
+$('platform').onchange = () => {
+  const platform = $('platform').value;
+  if (busy || client || !confirmReplacement('Switch firmware profile? Current changes have no confirmed downloaded backup or keyboard Save. A local draft may be recoverable in this browser, but is not a portable backup.')) { $('platform').value = project.platform; return; }
+  resetPlatform(platform); render(); message('New offline project for the selected firmware. Use Restore local draft to recover edits for this profile.');
 };
 $('layer').onchange = render;
 $('all').onclick = () => { for (let i = 0; i < 72; i++) selected.add(i); render(); };
@@ -410,7 +418,10 @@ $('connect').onclick = () => operation(async () => {
   const devices = await navigator.hid.requestDevice({filters});
   if (!devices.length) return;
   const device = devices[0];
-  if(useAuto){const detected=Object.keys(profiles).find(key=>profiles[key].vid===device.vendorId&&profiles[key].pids.includes(device.productId));if(!detected)throw new Error('Unsupported USB identity.');if(detected!==project.platform){if(!confirmReplacement('Detected another firmware platform. Switch to it and read the keyboard? Local changes can be exported first.'))return;projectName='';presentLink?.select(projectName);project=newProject(detected);$('platform').value=detected;preferences={mode:8,brightness:20,hue:0,saturation:255,speed:128,zone:0,flags:0,timeout:0};preferencesEdited=false;preferencesPending=false;protectedPreferences=JSON.stringify(preferences);showPreferences();extensions=undefined;protectedExtensions=undefined;extensionsPending=false;paletteChosen=false;history=[];future=[];projectRevision++;appliedRevision=null;protectedSnapshot=JSON.stringify(project);refreshDraft();refreshLibrary();}}
+  const detected=useAuto?Object.keys(profiles).find(key=>profiles[key].vid===device.vendorId&&profiles[key].pids.includes(device.productId)):project.platform;
+  if(!detected)throw new Error('Unsupported USB identity.');
+  const switching=detected!==project.platform;
+  if(switching&&!confirmReplacement('Detected another firmware platform. Switch to it and read the keyboard? Local changes can be exported first.'))return;
   const generation = ++connectionGeneration;
   openingDevice = device;
   let candidate;
@@ -419,9 +430,10 @@ $('connect').onclick = () => operation(async () => {
   };
   try {
     await device.open(); requireCurrentConnection();
-    candidate = new Colors(new Transport(device), project.platform);
+    candidate = new Colors(new Transport(device), detected);
     message('Checking keyboard identity and reading all layers…');
     const snapshot = await candidate.identify(); requireCurrentConnection();
+    if(switching){$('platform').value=detected;resetPlatform(detected);}
     backupLink=candidate.linkSettings?.slice();
     backupExtensions=candidate.capability?.advanced?{slots:structuredClone(candidate.slotsSnapshot),system:[...candidate.systemSnapshot]}:undefined;
     if(backup){history=[];future=[];}

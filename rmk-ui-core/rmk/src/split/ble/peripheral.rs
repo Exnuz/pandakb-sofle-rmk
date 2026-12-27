@@ -388,7 +388,7 @@ pub async fn track_physical_keys() {
                     }
                     _ => continue,
                 };
-                let (frame, history) = crate::split::hybrid::record(id, e.pressed);
+                let (frame, history, spans) = crate::split::hybrid::record(id, e.pressed);
                 let at = Instant::now();
                 crate::panda_lighting::wake();
                 crate::panda_system::LAST_ACTIVITY
@@ -411,7 +411,7 @@ pub async fn track_physical_keys() {
                     }
                     // Never let radio congestion stall the independent wire matrix.
                     // RC9.20 frames contain the current state and recent edge history.
-                    let entry = (e, frame, history, at);
+                    let entry = (e, frame, history, spans, at);
                     if RECONNECT_EVENTS.try_send(entry).is_err() {
                         RECONNECT_EVENTS.clear();
                         let _ = RECONNECT_EVENTS.try_send(entry);
@@ -428,7 +428,7 @@ pub async fn track_physical_keys() {
 }
 static RECONNECT_EVENTS: embassy_sync::channel::Channel<
     crate::RawMutex,
-    (KeyboardEvent, [u8; 6], [u8; 8], Instant),
+    (KeyboardEvent, [u8; 6], [u8; 8], [u16; 2], Instant),
     32,
 > = embassy_sync::channel::Channel::new();
 fn complete_reconnect(online: bool) {
@@ -453,14 +453,14 @@ pub async fn reconnect_next_key(
     link: bool,
     extended: bool,
     repair_due: Instant,
-) -> Option<(KeyboardEvent, [u8; 6], [u8; 8])> {
+) -> Option<(KeyboardEvent, [u8; 6], [u8; 8], [u16; 2])> {
     use crate::split::{hybrid, hybrid_model::Frame};
     loop {
         RECONNECT_EVENTS.ready_to_receive().await;
         if OVERFLOW.swap(false, core::sync::atomic::Ordering::Relaxed) && !link {
             return None;
         }
-        let Ok((key, frame, history, at)) = RECONNECT_EVENTS.try_peek() else {
+        let Ok((key, frame, history, spans, at)) = RECONNECT_EVENTS.try_peek() else {
             continue;
         };
         if link && crate::panda_link::mode() == 2 && hybrid::wired_active() {
@@ -476,7 +476,7 @@ pub async fn reconnect_next_key(
                         Frame::unpack(frame),
                     ) < repair_due.as_millis()
                 {
-                    return Some((key, frame, history));
+                    return Some((key, frame, history, spans));
                 }
                 continue;
             }
@@ -488,7 +488,7 @@ pub async fn reconnect_next_key(
             }
         }
         let _ = RECONNECT_EVENTS.try_receive();
-        return Some((key, frame, history));
+        return Some((key, frame, history, spans));
     }
 }
 

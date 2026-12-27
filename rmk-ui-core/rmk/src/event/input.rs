@@ -31,20 +31,20 @@ use crate::input_device::rotary_encoder::Direction;
 pub struct KeyboardEvent {
     /// Local-only marker. The split wire format for normal Key events stays unchanged.
     #[serde(skip)]
-    pub(crate) wake_tap: bool,
-    #[serde(skip)]
-    pub(crate) resync: bool,
+    pub(crate) local: [u8; 2],
     pub pressed: bool,
     pub pos: KeyboardEventPos,
 }
+
+#[path = "local_marker.rs"]
+mod local_marker;
 
 impl KeyboardEvent {
     pub fn key(row: u8, col: u8, pressed: bool) -> Self {
         Self {
             pressed,
             pos: KeyboardEventPos::Key(KeyPos { row, col }),
-            wake_tap: false,
-            resync: false,
+            local: [0; 2],
         }
     }
 
@@ -52,8 +52,7 @@ impl KeyboardEvent {
         Self {
             pressed,
             pos: KeyboardEventPos::RotaryEncoder(RotaryEncoderPos { id, direction }),
-            wake_tap: false,
-            resync: false,
+            local: [0; 2],
         }
     }
 }

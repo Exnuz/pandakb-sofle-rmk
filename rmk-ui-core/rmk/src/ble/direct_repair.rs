@@ -7,7 +7,7 @@ pub(crate) async fn retry(
     writer: &mut impl HidWriterTrait<ReportType = Report>,
     mut report: Report,
     generation: u32,
-) {
+) -> Option<Report> {
     match &mut report {
         Report::KeyboardReport(_) => {}
         Report::MouseReport(m) => {
@@ -18,12 +18,66 @@ pub(crate) async fn retry(
         }
         Report::MediaKeyboardReport(r) if r.usage_id == 0 => {}
         Report::SystemControlReport(r) if r.usage_id == 0 => {}
-        _ => return,
+        _ => return None,
     }
     for delay in [4, 12] {
         Timer::after_millis(delay).await;
-        if generation != crate::state::route_generation() || writer.write_report(&report).await.is_ok() {
-            break;
+        if generation != crate::state::route_generation()
+            || writer.write_report(&report).await.is_ok()
+        {
+            return None;
+        }
+    }
+    Some(report)
+}
+
+// One coalescing slot per HID characteristic. A newer report invalidates
+// the older retry even when it contains a non-replayable relative action.
+#[derive(Default)]
+pub(crate) struct Pending {
+    generation: u32,
+    slots: [Option<Report>; 4],
+    cursor: usize,
+}
+impl Pending {
+    pub fn supersede(&mut self, r: &Report, generation: u32) -> usize {
+        if self.generation != generation {
+            self.slots.fill(None);
+            self.generation = generation;
+        }
+        let i = match r {
+            Report::KeyboardReport(_) => 0,
+            Report::MouseReport(_) => 1,
+            Report::MediaKeyboardReport(_) => 2,
+            Report::SystemControlReport(_) => 3,
+            #[allow(unreachable_patterns)]
+            _ => return 4,
+        };
+        self.slots[i] = None;
+        i
+    }
+    pub fn retain(&mut self, slot: usize, level: Option<Report>) {
+        if let Some(s) = self.slots.get_mut(slot) {
+            *s = level;
+        }
+    }
+    pub fn pending(&self) -> bool {
+        self.slots.iter().any(Option::is_some)
+    }
+    pub async fn repair(&mut self, writer: &mut impl HidWriterTrait<ReportType = Report>) {
+        if self.generation != crate::state::route_generation() {
+            self.slots.fill(None);
+            return;
+        }
+        for _ in 0..4 {
+            let i = self.cursor;
+            self.cursor = (i + 1) % 4;
+            if let Some(r) = &self.slots[i] {
+                if writer.write_report(r).await.is_ok() {
+                    self.slots[i] = None;
+                }
+                break;
+            }
         }
     }
 }

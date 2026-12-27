@@ -810,6 +810,7 @@ async fn serve_keyboard_connection<
     #[cfg(feature = "host")] host_service: Option<&'r crate::host::HostService<'r>>,
 ) {
     let mut ble_hid_server = BleHidServer::new(server, conn);
+    LED_SIGNAL.reset();
     let mut ble_led_reader = BleLedReader;
     let mut ble_battery_server = config.enabled.then(|| BleBatteryServer::new(server, conn));
     #[cfg(feature = "split")]
@@ -862,9 +863,18 @@ async fn serve_keyboard_connection<
     let writer_task = async {
         #[cfg(all(feature = "dongle", feature = "host"))]
         let mut held = crate::hid::recovery::Held::default();
+        let mut repairs = direct_repair::Pending::default();
+        let mut retry_at = embassy_time::Instant::now();
         #[cfg(all(feature = "dongle", feature = "host"))]
         let mut due = embassy_time::Instant::now() + Duration::from_millis(120);
         loop {
+            if repairs.pending() {
+                if let Either::First(()) = select(Timer::at(retry_at), BLE_REPORT_CHANNEL.ready_to_receive()).await {
+                    repairs.repair(&mut ble_hid_server).await;
+                    retry_at = embassy_time::Instant::now() + Duration::from_millis(80);
+                    continue;
+                }
+            }
             #[cfg(all(feature = "dongle", feature = "host"))]
             let report = if dongle_link {
                 // Serialize repair and HID on one writer. Never reorder a newer
@@ -892,11 +902,16 @@ async fn serve_keyboard_connection<
             #[cfg(not(all(feature = "dongle", feature = "host")))]
             let report = BLE_REPORT_CHANNEL.receive().await;
             let generation = crate::state::route_generation();
+            let slot = repairs.supersede(&report, generation);
             if let Err(e) = ble_hid_server.write_report(&report).await {
                 error!("Failed to send report: {:?}", e);
                 #[cfg(all(feature = "dongle", feature = "host"))]
                 if dongle_link { continue; }
-                direct_repair::retry(&mut ble_hid_server, report, generation).await;
+                let level = direct_repair::retry(&mut ble_hid_server, report, generation).await;
+                if !repairs.pending() {
+                    retry_at = embassy_time::Instant::now() + Duration::from_millis(80);
+                }
+                repairs.retain(slot, level);
             }
         }
     };

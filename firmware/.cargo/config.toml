@@ -4,4 +4,5 @@ linker = "rust-lld"
 target = "thumbv7em-none-eabihf"
 [env]
 DEFMT_LOG = "off"
+DEFMT_RTT_BUFFER_SIZE = "128"
 KEYBOARD_TOML_PATH = { value = "keyboard.toml", relative = true }

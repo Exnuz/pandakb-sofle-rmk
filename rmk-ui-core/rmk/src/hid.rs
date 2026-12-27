@@ -2,7 +2,6 @@
 #[path = "hid_recovery.rs"]
 pub(crate) mod recovery;
 use core::future::Future;
-use core::sync::atomic::Ordering;
 
 use embassy_usb::class::hid::ReadError;
 use embassy_usb::driver::EndpointError;
@@ -14,8 +13,7 @@ use serde::Serialize;
 use usbd_hid::descriptor::generator_prelude::*;
 use usbd_hid::descriptor::{AsInputReport, MediaKeyboardReport, MouseReport, SystemControlReport};
 
-use crate::event::{LedIndicatorEvent, publish_event};
-use crate::keyboard::LOCK_LED_STATES;
+
 
 /// KeyboardReport describes a report and its companion descriptor that can be
 /// used to send keyboard button presses to a host and receive the status of the
@@ -414,10 +412,7 @@ pub(crate) async fn run_led_reader<R: HidReaderTrait<ReportType = LedIndicator>>
         match reader.read_report().await {
             Ok(led_indicator) => {
                 info!("Got led indicator");
-                if crate::state::active_transport() == Some(kind) {
-                    LOCK_LED_STATES.store(led_indicator.into_bits(), Ordering::Relaxed);
-                    publish_event(LedIndicatorEvent::new(led_indicator));
-                }
+                crate::state::host_leds(kind, led_indicator.into_bits());
             }
             Err(e) => {
                 debug!("Read HID LED indicator error: {:?}", e);

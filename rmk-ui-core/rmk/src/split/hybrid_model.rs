@@ -56,7 +56,30 @@ impl Frame {
         }
     }
 }
+/// Version 0x0935. Three spare bits per switch ID encode two independent
+/// edge ages or release durations (ms + 1, zero for absent). A dropped notification can
+/// therefore be repaired without comparing clocks on different MCUs.
+pub fn timed_history(mut history: [u8; HISTORY], spans: [u16; 2]) -> [u8; HISTORY] {
+    for (i, id) in history.iter_mut().enumerate() {
+        *id = (*id & 31) | ((spans[i / 4] >> (3 * (i % 4))) as u8) << 5;
+    }
+    history
+}
+pub fn decode_history(mut history: [u8; HISTORY]) -> ([u8; HISTORY], [u16; 2]) {
+    let mut spans = [0; 2];
+    for (i, id) in history.iter_mut().enumerate() {
+        spans[i / 4] |= u16::from(*id >> 5) << (3 * (i % 4));
+        *id &= 31;
+    }
+    (history, spans)
+}
+pub fn route_fresh(at: u64, now: u64) -> bool {
+    now.wrapping_sub(at) < 2000
+}
+
 pub struct Source {
+    pressed_at: [u64; 32],
+    pub spans: [u16; 2],
     pub frame: Frame,
     pub history: [u8; HISTORY],
 }
@@ -65,6 +88,8 @@ impl Source {
         Self {
             frame: Frame { seq: 0, held: 0 },
             history: [255; HISTORY],
+            pressed_at: [0; 32],
+            spans: [0; 2],
         }
     }
     pub fn update(&mut self, row: u8, col: u8, pressed: bool) -> Frame {
@@ -74,9 +99,32 @@ impl Source {
         self.frame
     }
     pub fn update_id(&mut self, id: u8, pressed: bool) -> Frame {
+        self.update_at(id, pressed, 0)
+    }
+    // A held level also needs source-time evidence. A delayed pre-threshold
+    // heartbeat must not fire a hold on arrival after the threshold.
+    pub fn timing(&self, now: u64) -> [u16; 2] {
+        let mut spans = self.spans;
+        for (i, span) in spans.iter_mut().enumerate() {
+            let id = self.history[i];
+            if id < 30 && *span == 0 && self.frame.held & (1 << id) != 0 {
+                *span = now.wrapping_sub(self.pressed_at[id as usize]).min(4094) as u16 + 1;
+            }
+        }
+        spans
+    }
+    pub fn update_at(&mut self, id: u8, pressed: bool, at: u64) -> Frame {
         if id < 32 {
             let bit = 1 << id;
             if (self.frame.held & bit != 0) != pressed {
+                self.spans[1] = self.spans[0];
+                let start = &mut self.pressed_at[id as usize];
+                self.spans[0] = if pressed {
+                    *start = at;
+                    0
+                } else {
+                    at.wrapping_sub(*start).min(4094) as u16 + 1
+                };
                 self.frame.held ^= bit;
                 self.frame.seq = self.frame.seq.wrapping_add(1);
                 self.history.rotate_right(1);
@@ -136,6 +184,19 @@ pub struct Router {
     watchdog: bool,
     synced: bool,
     queue: Deque<u8, 64>,
+    // A switch fences the current FIFO prefix, including a publisher
+    // blocked on the keyboard channel. No truncated session counter.
+    old_prefix: u8,
+    old_held: u32,
+    published: u16,
+    fresh: u16,
+    ignored: u32,
+    current: u32,
+    // Same horizon as the transport journal. Older queued edges still
+    // unwind in order, but cannot borrow a newer release's timestamp.
+    durations: [u16; HISTORY],
+    ages: [(u8, u16); 2],
+    spans: [u16; 2],
     delivered: u32,
 }
 impl Router {
@@ -162,11 +223,20 @@ impl Router {
             watchdog: false,
             synced: false,
             queue: Deque::new(),
+            old_prefix: 0,
+            old_held: 0,
+            published: 0,
+            fresh: 0,
+            ignored: 0,
+            current: 0,
+            durations: [0; HISTORY],
+            ages: [(255, 0); 2],
+            spans: [0; 2],
             delivered: 0,
         }
     }
     pub fn recent_route(&self, now: u64) -> u8 {
-        if now.saturating_sub(self.route_at) < 2000
+        if route_fresh(self.route_at, now)
             && ((self.route == 1 && self.ble) || (self.route == 2 && self.active(now)))
         {
             self.route
@@ -200,6 +270,20 @@ impl Router {
         let bit = 1u32 << ((row - 5) * 6 + col);
         self.synced && self.frame.held & bit != 0 && self.confirmed_at.is_some_and(|t| t >= since)
     }
+    pub fn hold_ready(&self, row: u8, col: u8, since: u64, threshold: u64) -> bool {
+        if !self.right_confirmed(row, col, since) {
+            return false;
+        }
+        if !(5..10).contains(&row) || col >= 6 || threshold > 4094 {
+            return true;
+        }
+        let id = (row - 5) * 6 + col;
+        self.ages
+            .iter()
+            .find(|(k, _)| *k == id)
+            .is_none_or(|&(_, span)| u64::from(span) > threshold)
+    }
+
     pub fn watch(&mut self, enabled: bool) {
         self.watchdog = enabled;
     }
@@ -256,6 +340,7 @@ impl Router {
         }
         self.tick(now);
         self.gap_since = None;
+        self.ages = [(255, 0); 2];
         self.replacement = None;
         self.last_radio = Some(now);
         self.candidate = None;
@@ -265,7 +350,10 @@ impl Router {
             self.cookie = cookie;
             self.route = 0;
         } else if self.fence_cookie == cookie
-            && (self.active(now) || self.confirmed_at.is_some_and(|t| now.saturating_sub(t) < 5000))
+            && (self.active(now)
+                || self
+                    .confirmed_at
+                    .is_some_and(|t| now.saturating_sub(t) < 5000))
             && snap.seq.wrapping_sub(self.frame.seq) >= 0x8000
         {
             // A queued Hello may arrive after the 100 ms wire lease.
@@ -299,6 +387,31 @@ impl Router {
     }
     /// A fresh duplicate is useful only if it matches the full image.
     /// Stale or inconsistent reports must not keep an old modifier alive.
+    pub fn timed_radio(&mut self, now: u64, snap: Frame, packed: [u8; HISTORY]) {
+        let (history, spans) = decode_history(packed);
+        self.spans = spans;
+        self.observe_radio(now, snap, history);
+        if self.ble && self.synced && self.frame == snap {
+            self.ages = [(history[0], spans[0]), (history[1], spans[1])];
+        }
+        self.spans = [0; 2];
+    }
+    pub fn timed_wire(
+        &mut self,
+        now: u64,
+        cookie: u16,
+        snap: Frame,
+        packed: [u8; HISTORY],
+    ) -> WireOutcome {
+        let (history, spans) = decode_history(packed);
+        self.spans = spans;
+        let result = self.receive_wire(now, cookie, snap, history);
+        if result.accepted() {
+            self.ages = [(history[0], spans[0]), (history[1], spans[1])];
+        }
+        self.spans = [0; 2];
+        result
+    }
     pub fn observe_radio(&mut self, now: u64, snap: Frame, history: [u8; HISTORY]) {
         if !self.ble || !valid(snap.held) || snap.seq.wrapping_sub(self.frame.seq) >= 0x8000 {
             return;
@@ -342,9 +455,11 @@ impl Router {
                 return;
             }
             #[cfg(target_arch = "arm")]
-            if n > 1 { crate::panda_link::repaired((n - 1) as u16); }
-            for &id in history[..n].iter().rev() {
-                self.toggle(id, false, false);
+            if n > 1 {
+                crate::panda_link::repaired((n - 1) as u16);
+            }
+            for (i, &id) in history[..n].iter().enumerate().rev() {
+                self.edge(id, false, false, i);
             }
             self.frame.seq = snap.seq;
         } else {
@@ -366,7 +481,9 @@ impl Router {
         // supervision fires. Never retire it on a single discovery response.
         if self.ble && self.watchdog && cookie != 0 && cookie != self.cookie && valid(snap.held) {
             if self.active(now)
-                || self.last_radio.is_none_or(|t| now.saturating_sub(t) < HOLD_TIMEOUT)
+                || self
+                    .last_radio
+                    .is_none_or(|t| now.saturating_sub(t) < HOLD_TIMEOUT)
                 || now < self.handoff_until
             {
                 return WireOutcome::Rejected;
@@ -454,9 +571,11 @@ impl Router {
                 }
                 self.reconcile(base.held);
                 #[cfg(target_arch = "arm")]
-                if count > 1 { crate::panda_link::repaired((count - 1) as u16); }
-                for &id in history[..count].iter().rev() {
-                    self.toggle(id, false, true);
+                if count > 1 {
+                    crate::panda_link::repaired((count - 1) as u16);
+                }
+                for (i, &id) in history[..count].iter().enumerate().rev() {
+                    self.edge(id, false, true, i);
                 }
                 self.frame.seq = snap.seq;
                 self.synced = true;
@@ -479,9 +598,11 @@ impl Router {
             self.synced = true;
         } else {
             #[cfg(target_arch = "arm")]
-            if n > 1 { crate::panda_link::repaired((n - 1) as u16); }
-            for &id in history[..n].iter().rev() {
-                self.toggle(id, false, true);
+            if n > 1 {
+                crate::panda_link::repaired((n - 1) as u16);
+            }
+            for (i, &id) in history[..n].iter().enumerate().rev() {
+                self.edge(id, false, true, i);
             }
         }
         self.gap_since = None;
@@ -498,8 +619,15 @@ impl Router {
         }
     }
     fn toggle(&mut self, id: u8, recovery: bool, wire: bool) {
+        self.edge(id, recovery, wire, HISTORY);
+    }
+    fn edge(&mut self, id: u8, recovery: bool, wire: bool, index: usize) {
+        self.ages = [(255, 0); 2];
         self.frame.held ^= 1 << id;
         let down = self.frame.held & (1 << id) != 0;
+        if !down {
+            self.old_held &= !(1 << id);
+        }
         if !recovery && down {
             self.route_at = self.observed_at;
             self.route = if wire { 2 } else { 1 };
@@ -515,22 +643,92 @@ impl Router {
         let packed = id | ((down as u8) << 5) | ((recovery as u8) << 6);
         #[cfg(target_arch = "arm")]
         {
-            if recovery { crate::panda_link::repaired(1); }
+            if recovery {
+                crate::panda_link::repaired(1);
+            }
             crate::panda_link::queue_depth((self.queue.len() + 1).min(64));
         }
-        if self.queue.push_back(packed).is_err() {
+        let duration = if !down && id < 30 {
+            self.spans.get(index).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        if self.queue.push_back(packed).is_ok() {
+            self.durations.rotate_right(1);
+            self.durations[0] = duration;
+        } else {
+            #[cfg(target_arch = "arm")]
+            crate::panda_link::queue_overflow();
             // Bounded overload recovery: reconcile against the last dispatched state.
             let goal = self.frame.held;
             self.queue.clear();
             self.frame.held = self.delivered;
+            // Rebuild the old prefix first. A key released and pressed
+            // again on the new host must not inherit the previous fence.
+            self.reconcile(goal & (self.delivered | self.old_held));
+            self.old_prefix = self.queue.len() as u8;
             self.reconcile(goal); // At most 32 edges into a fresh 64-entry queue.
         }
     }
+    pub fn host_changed(&mut self) {
+        self.old_held = self.frame.held;
+        self.old_prefix = self.queue.len() as u8;
+        self.fresh = 0;
+        self.current = 0;
+    }
+    // Only the single publisher calls this. Old queued presses precede
+    // every new press, including when a second switch races publication.
+    pub fn publish_next(&mut self) -> Option<(Edge, u16)> {
+        let old = self.old_prefix != 0;
+        let (edge, span) = self.pop_timed()?;
+        if !edge.down {
+            return Some((edge, span));
+        }
+        // A down has no duration. Reuse those 12 bits for its FIFO ticket.
+        // Count only fresh tickets, so host switches alone can never wrap.
+        self.published = self.published.wrapping_add(1) & 4095;
+        if !old {
+            self.fresh = (self.fresh + 1).min(2048);
+        }
+        Some((edge, self.published))
+    }
+    pub fn accept_press(&mut self, id: u8, ticket: u16) -> bool {
+        let bit = 1u32 << id;
+        if self.published.wrapping_sub(ticket) & 4095 >= self.fresh {
+            self.ignored |= bit;
+            return false;
+        }
+        self.ignored &= !bit;
+        self.current |= bit;
+        true
+    }
+    // None drops the partner of a refused down. Some(true) unwinds
+    // a real owner from the previous host without triggering a tap.
+    pub fn accept_release(&mut self, id: u8) -> Option<bool> {
+        let bit = 1u32 << id;
+        let old = self.current & bit == 0;
+        self.current &= !bit;
+        if self.ignored & bit != 0 {
+            self.ignored &= !bit;
+            return None;
+        }
+        Some(old)
+    }
+
     pub fn pop(&mut self) -> Option<Edge> {
+        self.pop_timed().map(|(edge, _)| edge)
+    }
+    pub fn pop_timed(&mut self) -> Option<(Edge, u16)> {
         let packed = self.queue.pop_front()?;
-        let edge = Edge { id: packed & 31, down: packed & 32 != 0, resync: packed & 64 != 0 };
+        self.old_prefix = self.old_prefix.saturating_sub(1);
+        let duration = self.durations.get(self.queue.len()).copied().unwrap_or(0);
+        let edge = Edge {
+            id: packed & 31,
+            down: packed & 32 != 0,
+            resync: packed & 64 != 0,
+        };
         self.delivered ^= 1 << edge.id;
-        Some(edge)
+        Some((edge, duration))
     }
     pub fn pending(&self) -> bool {
         !self.queue.is_empty()
@@ -547,7 +745,10 @@ pub(super) struct WakeGate {
 }
 impl WakeGate {
     pub const fn new() -> Self {
-        Self { previous: None, pending: None }
+        Self {
+            previous: None,
+            pending: None,
+        }
     }
     pub fn observe(&mut self, peer: u16, generation: u32) -> bool {
         let session = (peer, generation);

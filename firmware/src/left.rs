@@ -21,7 +21,7 @@ fn start_link(
     rmk::panda_link::set_role(true);
     spawner.spawn(control_link().unwrap());
     spawner.spawn(stack_watch::monitor().unwrap());
-    spawner.spawn(wire::run(uart, data, true, mpsl).unwrap());
+    spawner.spawn(wire::run(uart, data, mpsl).unwrap());
 }
 
 #[path = "ui.rs"]

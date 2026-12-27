@@ -28,6 +28,9 @@ pub(super) struct PandaSync {
     history_due: Instant,
     matrix: crate::panda_history::MatrixTx,
     matrix_poll: bool,
+    initial: super::panda_sync::UiSync,
+    ripple: Option<(u32, u32)>,
+    ripple_seq: u32,
     repeat_live: bool,
     live_options: Option<(u16, u32)>,
     last_graph: Option<([u8; 30], u16, u8)>,
@@ -51,7 +54,7 @@ pub(super) struct PandaSync {
     lighting_peer: bool,
     lighting_settings: Option<[u8; 2]>,
     pending_lighting: Option<SplitMessage>,
-    stats_key: Option<[u32; 18]>,
+    stats_key: Option<[u32; 13]>,
     stats_epoch: u16,
     stats_due: Instant,
     stats_refresh: Instant,
@@ -82,6 +85,9 @@ impl PandaSync {
             history_due: Instant::now(),
             matrix: Default::default(),
             matrix_poll: true,
+            initial: Default::default(),
+            ripple: None,
+            ripple_seq: 0,
             repeat_live: false,
             live_options: None,
             last_graph: None,
@@ -155,6 +161,14 @@ impl PandaSync {
     pub(super) fn acknowledge(&mut self, generation: u16, checksum: u32) {
         self.tx.acknowledge(generation, checksum);
     }
+    pub(super) fn ui_ack(&mut self, token: u32, fps: u8, age: u16, radio: bool) {
+        if let Some((first, rtt)) = self
+            .initial
+            .accept(Instant::now().as_millis(), token)
+        {
+            crate::panda_link::ui_metrics(fps, age, first, rtt, radio);
+        }
+    }
     pub(super) async fn next(&mut self) -> SplitMessage {
         use crate::{panda_lighting as lighting, panda_ui as ui};
         loop {
@@ -178,6 +192,7 @@ impl PandaSync {
             };
             let mut wants_live = false;
             let mut live = false;
+            let v53 = self.link && crate::panda_system::RIGHT_VERSION.load(Relaxed) >= 0x0935;
             let modern_live = crate::panda_system::RIGHT_VERSION.load(Relaxed) >= 0x0931;
             if self.link {
                 let t = Instant::now();
@@ -224,7 +239,8 @@ impl PandaSync {
                         self.live_options = Some(opts);
                         return SplitMessage::LivePrefs(opts.0, opts.1);
                     }
-                    if crate::DIAGNOSTIC_SPLIT.load(Relaxed)
+                    if !v53
+                        && crate::DIAGNOSTIC_SPLIT.load(Relaxed)
                         && let Some(stamp) = crate::panda_link::probe()
                     {
                         return SplitMessage::LivePing(stamp);
@@ -311,6 +327,7 @@ impl PandaSync {
                 && !self.palette_active
                 // The first complete generation is safe to show even if a newer
                 // animation frame was coalesced while its ACK was in flight.
+                && !(v53 && matches!(self.pending_settings,Some(SplitMessage::PandaUiSettings {mode:9,..})))
                 && !self.tx.ready_to_display()
                 && matches!(
                     self.pending_settings,
@@ -320,6 +337,35 @@ impl PandaSync {
                 if let Some(settings) = self.pending_settings.take() {
                     self.palette_active =
                         matches!(settings, SplitMessage::PandaUiSettings { mode: 8 | 9, .. });
+                    if v53
+                        && let SplitMessage::PandaUiSettings {
+                            mode,
+                            brightness,
+                            layer,
+                            mods,
+                            leds,
+                            wpm,
+                            hue,
+                            sat,
+                            speed,
+                        } = settings
+                    {
+                        let stamp = Instant::now().as_millis();
+                        let token =
+                            if crate::panda_link::needs_metrics() || self.initial.request(stamp) {
+                                let token = crate::panda_link::next_ui_token();
+                                self.initial.sent(stamp, token);
+                                token
+                            } else {
+                                0
+                            };
+                        let [lo, hi] = wpm.to_le_bytes();
+                        return SplitMessage::Ui53(
+                            [mode, brightness, layer, mods, leds, lo, hi, hue, sat, speed],
+                            token,
+                            0,
+                        );
+                    }
                     return settings;
                 }
             }
@@ -353,6 +399,22 @@ impl PandaSync {
                     return message;
                 }
             }
+            // The new peer renders waves locally. Retransmit a complete
+            // age-corrected snapshot only on input or during active repair.
+            if v53 && ui::RGB.load(Relaxed) == 9 && visible {
+                let t = Instant::now().as_millis() as u32;
+                let rev = lighting::REACTIVE_REVISION.load(Relaxed);
+                if self.ripple.is_none_or(|(old, at)| {
+                    let dt = t.wrapping_sub(at);
+                    (old != rev && dt >= 30) || (dt >= 180 && lighting::reactive_active(t.into()))
+                }) {
+                    self.ripple = Some((rev, t));
+                    self.ripple_seq = self.ripple_seq.wrapping_add(1).max(1);
+                    return SplitMessage::Ripple53(lighting::ripple_packet(t, self.ripple_seq));
+                }
+            } else {
+                self.ripple = None;
+            }
             // One fresh image per poll, after pending settings, palette and stats.
             if self.matrix_poll {
                 self.matrix_poll = false;
@@ -362,7 +424,7 @@ impl PandaSync {
                         crate::panda_system::POWER.load(Relaxed),
                     ) == 1;
                     if let Some(data) = self.matrix.snapshot(
-                        Instant::now().as_millis() as u32,
+                        Instant::now().as_millis(),
                         crate::panda_stats::live_matrix(),
                         crate::panda_history::live_frame_ms(eco),
                     ) {
@@ -395,6 +457,29 @@ impl PandaSync {
                 activity,
                 !self.modern || !self.tx.confirmed() || self.blink || ui::PAGE.load(Relaxed) != 0,
             );
+            // The Live deadline may fall between regular 20 ms housekeeping polls.
+            // Wake only the matrix on that boundary, without advancing housekeeping.
+            if live && modern_live && delay <= 20 {
+                let t = Instant::now();
+                let eco = crate::panda_link::power(
+                    ui::usb_powered(),
+                    crate::panda_system::POWER.load(Relaxed),
+                ) == 1;
+                let remain = self.matrix.until_due(
+                    t.as_millis() as u32,
+                    crate::panda_history::live_frame_ms(eco),
+                );
+                let deadline =
+                    t + Duration::from_millis(super::panda_sync::live_delay(delay, remain));
+                if remain > 0
+                    && deadline < self.poll_at
+                    && deadline < t + Duration::from_millis(delay)
+                {
+                    Timer::at(deadline).await;
+                    self.matrix_poll = true;
+                    continue;
+                }
+            }
             if delay > 20 {
                 select(Timer::at(self.poll_at), lighting::SPLIT_WAKE.wait()).await;
             } else {
@@ -436,7 +521,12 @@ impl PandaSync {
                 ui::WPM.load(Relaxed),
             );
             let ([mode, brightness, layer, mods, leds, hue, sat, speed], wpm) = settings;
-            if refresh || self.settings != Some(settings) {
+            if refresh
+                || self.settings != Some(settings)
+                || (v53
+                    && (self.initial.due(now.as_millis())
+                        || crate::panda_link::metrics_requested()))
+            {
                 if self.settings.is_none_or(|old| old.0[0] != mode) {
                     self.palette_active = false;
                 }
@@ -460,7 +550,7 @@ impl PandaSync {
                     speed,
                 });
             }
-            if mode == 8 || mode == 9 {
+            if mode == 8 || (mode == 9 && !v53) {
                 let revision = crate::panda_colors::REVISION.load(Relaxed);
                 if self
                     .palette_key
@@ -628,8 +718,19 @@ impl PandaSync {
                         });
                     }
                 }
-                if self.stats_peer && now >= self.stats_due {
-                    self.stats_due = now + Duration::from_millis(100);
+                if self.stats_peer
+                    && (now >= self.stats_due
+                        || self
+                            .stats_key
+                            .as_ref()
+                            .is_some_and(|k| k[0] != u32::from(crate::panda_stats::current_page())))
+                {
+                    self.stats_due = now
+                        + Duration::from_millis(super::panda_sync::stats_period(
+                            crate::panda_stats::current_page(),
+                            live,
+                            (now.as_millis() as u32).wrapping_sub(activity) < 5000,
+                        ));
                     let snapshot = crate::panda_stats::snapshot(now.as_millis() as u32);
                     let key = super::panda_sync::stats_visible_key(
                         snapshot.page,
@@ -815,6 +916,7 @@ fn update_slot(id: usize, f: impl FnOnce(&mut PeripheralSlot)) -> bool {
 pub(crate) fn set_peripheral_connected(id: usize, connected: bool) {
     crate::DIAGNOSTIC_SPLIT.store(connected, core::sync::atomic::Ordering::Relaxed);
     if id == 0 && connected {
+        crate::panda_link::reset_ui_metrics();
         crate::panda_colors::set_sync(false, None);
     }
     if id == 0 && !connected {
@@ -960,6 +1062,9 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                         SplitMessage::Live49(_)
                             | SplitMessage::LivePing(_)
                             | SplitMessage::LiveAck(_)
+                            | SplitMessage::UiAck53(..)
+                            | SplitMessage::Ripple53(_)
+                            | SplitMessage::LivePrefs(..)
                             | SplitMessage::LinkHistory { .. }
                     ) {
                         return Ok(());
@@ -1082,6 +1187,9 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
             match select(self.transceiver.read(), event_or_signal).await {
                 Either::First(read_result) => match read_result {
                     #[cfg(feature = "_ble")]
+                    Ok(SplitMessage::UiAck53(token, fps, age)) if self.id == 0 && hybrid => {
+                        panda_sync.ui_ack(token, fps, age, true);
+                    }
                     Ok(SplitMessage::LiveAck(stamp)) if self.id == 0 && hybrid => {
                         crate::panda_link::ble_echo(stamp);
                     }
@@ -1132,7 +1240,7 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                         // falls back to the full snapshot for a wider gap.
                         let mut hist = [255; 8];
                         hist[..3].copy_from_slice(&history);
-                        super::hybrid::left_frame(frame, Some(hist));
+                        super::hybrid::left_frame(frame, Some(hist), false);
                     }
                     #[cfg(feature = "_ble")]
                     Ok(SplitMessage::LinkFrame8 { frame, history }) => {
@@ -1140,7 +1248,18 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                             return;
                         }
                         wake_seen = true;
-                        super::hybrid::left_frame(frame, Some(history));
+                        super::hybrid::left_frame(frame, Some(history), false);
+                    }
+                    #[cfg(feature = "_ble")]
+                    Ok(SplitMessage::LinkTimed53 { frame, history }) => {
+                        if !hybrid
+                            || !panda_sync.extended_link
+                            || crate::panda_system::RIGHT_VERSION.load(Relaxed) < 0x0935
+                        {
+                            return;
+                        }
+                        wake_seen = true;
+                        super::hybrid::left_frame(frame, Some(history), true);
                     }
                     #[cfg(feature = "_ble")]
                     Ok(SplitMessage::LinkReport(data)) => crate::panda_link::receive_report(data),
@@ -1167,7 +1286,7 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                             return;
                         }
                         wake_seen = true;
-                        super::hybrid::left_frame(frame, None);
+                        super::hybrid::left_frame(frame, None, false);
                     }
                     Ok(SplitMessage::PandaResyncHold { id }) if panda_sync.newest => {
                         if id < 30 {
@@ -1182,7 +1301,7 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                                 col + self.matrix_config.col_offset,
                                 true,
                             );
-                            event.resync = true;
+                            event.set_resync(true);
                             publish_event_async(event).await;
                             #[cfg(all(feature = "_ble", feature = "host_lock"))]
                             pressed.update(&KeyboardEvent::key(row, col, true));
@@ -1217,7 +1336,7 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                                 if !super::hybrid::reserve_wake() {
                                     continue;
                                 }
-                                event.wake_tap = true;
+                                event.set_wake_tap(true);
                                 publish_event_async(event).await;
                             }
                         }

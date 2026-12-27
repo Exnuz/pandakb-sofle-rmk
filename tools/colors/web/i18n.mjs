@@ -212,6 +212,9 @@ Invalid RGB triplet|Некорректное значение RGB
 Invalid LED flags|Некорректные флаги светодиода
 Incompatible project format, platform or LED map|Несовместимый формат проекта, платформа или карта светодиодов
 Another palette operation is in progress. Wait for it to finish.|Другая операция с палитрой ещё выполняется. Дождитесь завершения.
+Another Colors tab is using USB. Wait for it to finish.|USB занят другой вкладкой Colors. Дождитесь завершения операции.
+Web Locks unavailable. Open Colors on localhost in Chrome or Edge.|Web Locks недоступны. Откройте Colors на localhost в Chrome или Edge.
+Palette changed on the keyboard. Export local edits and reconnect before applying.|Палитра на клавиатуре изменилась. Экспортируйте правки и подключитесь заново перед применением.
 USB identity does not match selected platform|USB-устройство не соответствует выбранной платформе
 Color HID interface missing|HID-интерфейс цветов отсутствует
 Unsupported Vial keyboard UID|Неподдерживаемый UID клавиатуры Vial

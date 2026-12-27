@@ -202,7 +202,8 @@ mod panda_stats {
     pub fn set_gesture_rate(value: u8) {
         super::panda_system::GESTURE_RATE.store(value.min(3), Relaxed);
     }
-    pub fn reset_peak() {}
+    pub static PEAK_RESETS:super::AtomicU32=super::AtomicU32::new(0);
+    pub fn reset_peak() {PEAK_RESETS.fetch_add(1,Relaxed);}
     pub fn reset() {
         LEVEL_GEAR.store(0, Relaxed);
     }
@@ -484,6 +485,60 @@ fn main() {
     panda_link::packet(&req,&mut reply);
     assert_eq!(reply[0],255);
     panda_link::restore_display(0);
-    println!("PASS RC9.49 B6/B7 settings, stale revision, reserved value, WPM options");
+    println!("PASS RC9.53 B6/B7 settings, stale revision, reserved value, WPM options");
     display::verify();
+    let mut req=[0;32];
+    req[..2].copy_from_slice(&[2,0xb6]);
+    assert!(panda_link::packet(&req,&mut reply));
+    req=reply;
+    req[1]=0xb7;
+    req[19]=1;
+    let before=panda_link::display_options();
+    assert!(panda_link::packet(&req,&mut reply));
+    assert_eq!(reply,req);
+    assert_eq!(panda_stats::PEAK_RESETS.load(Relaxed),1);
+    req[13]^=1;
+    assert!(panda_link::packet(&req,&mut reply));
+    assert_eq!(reply[0],255);
+    assert_eq!(panda_stats::PEAK_RESETS.load(Relaxed),1);
+    assert_eq!(before,panda_link::display_options());
+    req=[0;32];
+    req[..3].copy_from_slice(&[2,0xba,253]);
+    system::RIGHT_VERSION.store(0x0935,Relaxed);
+    DIAGNOSTIC_SPLIT.store(true,Relaxed);
+    for delta in [4999,5000,5001,1u64<<32] {
+        assert_eq!(panda_link::metrics_fresh(20,20+delta),delta<5000);
+    }
+    panda_link::reset_ui_metrics();
+    panda_link::ui_metrics(29,55,Some(217),12,true);
+    panda_link::queue_overflow();
+    assert!(panda_link::packet(&req,&mut reply));
+    assert_eq!(&reply[23..31],&[53,29,55,0,217,0,1,0]);
+    CLOCK.fetch_add(5000,Relaxed);
+    assert!(panda_link::packet(&req,&mut reply));
+    assert_eq!(&reply[24..27],&[255;3]);
+    panda_link::forget_peer();
+    assert!(panda_link::packet(&req,&mut reply));
+    assert_eq!(&reply[24..29],&[255;5]);
+    use panda_lighting as l;
+    l::reset_ripple();
+    CLOCK.store(u32::MAX-50,Relaxed);
+    l::key_pressed(5,3);
+    let packet=l::ripple_packet(49,u32::MAX);
+    let pixels=|t|core::array::from_fn::<_,36,_>(|i|l::raw_color(9,0,t,i+36));
+    let first=pixels(49);
+    assert!(first.iter().flatten().any(|&v|v>0));
+    l::reset_ripple();
+    assert!(l::receive_ripple(packet,1000));
+    assert_eq!(first,pixels(1000));
+    assert!(!l::receive_ripple(packet,1100));
+    assert!(l::reactive_active(1799));
+    assert!(!l::reactive_active(1800));
+    l::expire_ripples(1800);
+    assert!(!l::reactive_active((1u64<<32)+1000));
+    let next=l::ripple_packet(1800,1);
+    assert!(l::receive_ripple(next,1900));
+    assert!(!l::receive_ripple(packet,2000));
+    assert_eq!(pixels(2000),[[0u8;3];36]);
+    println!("PASS RC9.53 PEAK, diagnostics, ripple recovery and wrap");
 }

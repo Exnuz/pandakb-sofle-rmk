@@ -597,3 +597,21 @@ test('RC9.37 a palette download cannot confirm an earlier all-settings export',a
  e.get('export-device').onclick();e.get('confirm-export').onclick();
  assert.match(e.get('export-status').textContent,/No changes/);
 });
+
+test('failed cross-platform detection leaves the connection backup, project and undo stack intact',async t=>{
+ const initial=newProject('qmk');
+ const {elements:e,device,blobs}=await createApp(t,initial);
+ await e.get('connect').onclick();await e.get('disconnect').onclick();
+ e.get('leds').children[0].children[0].onclick();e.get('color').value='#123456';e.get('paint').onclick();
+ device.vendorId=0x4c4b;device.productId=0x5351;
+ Colors.prototype.identify=async function(){assert.equal(this.platform,'rmk');throw new Error('Rejected UID');};
+ await e.get('detect').onclick();
+ assert.match(e.get('status').textContent,/Rejected UID/);
+ assert.equal(e.get('platform').value,'qmk');
+ assert.equal(e.get('backup').disabled,false);
+ e.get('backup').onclick();assert.deepEqual(JSON.parse(await blobs.at(-1).text()),initial);
+ const color=()=>e.get('leds').children[0].children[0].style.backgroundColor;
+ assert.equal(color(),'rgb(18,52,86)');
+ e.get('undo').onclick();assert.equal(color(),'rgb(32,32,32)');
+ e.get('redo').onclick();assert.equal(color(),'rgb(18,52,86)');
+});

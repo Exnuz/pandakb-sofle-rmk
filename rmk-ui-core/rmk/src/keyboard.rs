@@ -470,15 +470,19 @@ impl<'a> Keyboard<'a> {
     /// Process key changes at (row, col)
     pub async fn process_inner(&mut self, mut event: KeyboardEvent) {
         self.sync_macro_route().await;
+        #[cfg(all(feature = "split", feature = "_ble"))]
+        if !crate::split::hybrid::accept_input(&mut event) {
+            return;
+        }
         #[cfg(feature = "split")]
         if !event.pressed {
             if let Some(i) = self.resync_sources.iter().position(|pos| *pos == event.pos) {
-                event.resync = true;
+                event.set_resync(true);
                 self.resync_sources.swap_remove(i);
             }
         }
         #[cfg(feature = "split")]
-        if event.resync {
+        if event.resync() {
             if event.pressed && !self.resync_sources.contains(&event.pos) {
                 let _ = self.resync_sources.push(event.pos);
             }
@@ -488,7 +492,7 @@ impl<'a> Keyboard<'a> {
             return;
         }
         #[cfg(feature = "split")]
-        if event.wake_tap {
+        if event.wake_tap() {
             #[cfg(feature = "_ble")]
             if !crate::split::hybrid::consume_wake() {
                 return;
@@ -509,7 +513,7 @@ impl<'a> Keyboard<'a> {
             {
                 return;
             }
-            event.wake_tap = false;
+            event.set_wake_tap(false);
             self.dispatch_input(event).await;
             event.pressed = false;
         }
@@ -643,7 +647,7 @@ impl<'a> Keyboard<'a> {
             }
         }
         // ComboOff prevents new chords, but existing owners must unwind.
-        if self.combo_on || event.resync || self.cancelled_chord.contains(&event.pos)
+        if self.combo_on || event.resync() || self.cancelled_chord.contains(&event.pos)
             || !event.pressed
                 && self.keymap.with_combos(|cs| {
                     cs.iter()
@@ -674,7 +678,8 @@ impl<'a> Keyboard<'a> {
             let since = Instant::now().as_millis().saturating_sub(120)
                 .max(key.press_time.as_millis().saturating_add(1))
                 .max(threshold.as_millis());
-            return crate::split::hybrid::right_confirmed(pos.row, pos.col, since);
+            let required = threshold.saturating_duration_since(key.press_time).as_millis();
+            return crate::split::hybrid::right_confirmed(pos.row, pos.col, since, required);
         }
         true
     }
@@ -1358,7 +1363,7 @@ impl<'a> Keyboard<'a> {
         }
         #[cfg(feature = "split")]
         {
-            self.resync_active |= event.resync;
+            self.resync_active |= event.resync();
         }
         if self.resync_active
             && matches!(

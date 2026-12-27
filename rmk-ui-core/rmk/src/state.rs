@@ -9,6 +9,32 @@ use rmk_types::connection::{ConnectionStatus, ConnectionType, UsbState};
 use crate::RawMutex;
 use crate::event::{ConnectionStatusChangeEvent, publish_event};
 
+#[path = "host_leds.rs"]
+mod host_leds;
+static LEDS: Mutex<RawMutex, Cell<host_leds::HostLeds>> =
+    Mutex::new(Cell::new(host_leds::HostLeds([0; 2])));
+
+fn publish_leds(bits: u8) {
+    crate::keyboard::LOCK_LED_STATES.store(bits, core::sync::atomic::Ordering::Relaxed);
+    publish_event(crate::event::LedIndicatorEvent::new(
+        rmk_types::led_indicator::LedIndicator::from_bits(bits),
+    ));
+}
+
+pub(crate) fn host_leds(kind: ConnectionType, bits: u8) {
+    let selected = CONNECTION_STATUS.lock(|c| {
+        LEDS.lock(|l| {
+            let mut leds = l.get();
+            let active = leds.update(c.get(), kind, bits);
+            l.set(leds);
+            active
+        })
+    });
+    if let Some(active) = selected {
+        publish_leds(active);
+    }
+}
+
 /// Single source of truth for transport state and routing. All writes go
 /// through the mutator helpers below so the active-output cascade runs and
 /// change events fire on every transition.
@@ -56,18 +82,27 @@ pub(crate) fn current_ble_status() -> BleStatus {
 
 /// Read-modify-write the connection status atomically.
 pub(crate) fn update_status(f: impl FnOnce(&mut ConnectionStatus)) {
-    let Some((prev, new)) = CONNECTION_STATUS.lock(|c| {
+    let Some((prev, new, led_bits, route_changed)) = CONNECTION_STATUS.lock(|c| {
         let prev = c.get();
         let mut new = prev;
         f(&mut new);
         if prev == new {
             return None;
         }
-        if prev.decide_active() != new.decide_active() {
+        let route_changed = prev.decide_active() != new.decide_active()
+            || (new.decide_active() == Some(ConnectionType::Ble)
+                && prev.ble.profile != new.ble.profile);
+        if route_changed {
             ROUTE_GENERATION.fetch_add(1, core::sync::atomic::Ordering::Release);
         }
         c.set(new);
-        Some((prev, new))
+        let led_bits = LEDS.lock(|l| {
+            let mut leds = l.get();
+            let bits = leds.transition(prev, new);
+            l.set(leds);
+            bits
+        });
+        Some((prev, new, led_bits, route_changed))
     }) else {
         return;
     };
@@ -75,21 +110,17 @@ pub(crate) fn update_status(f: impl FnOnce(&mut ConnectionStatus)) {
     let prev_active = prev.decide_active();
     let new_active = new.decide_active();
 
-    if prev_active != new_active
-        && let Some(prev_active) = prev_active
-    {
+    if route_changed && let Some(prev_active) = prev_active {
         // Drain after the commit so any producer racing past the mutex reads
         // the new state and routes to the new channel rather than the one
         // about to be cleared.
         crate::channel::clear_and_release_report_channel(prev_active);
     }
 
-    if prev_active != new_active {
-        #[cfg(target_arch = "arm")]
-        {
-            crate::keyboard::LOCK_LED_STATES.store(0, core::sync::atomic::Ordering::Relaxed);
-            crate::panda_ui::LEDS.store(0, core::sync::atomic::Ordering::Relaxed);
-        }
+    if route_changed {
+        publish_leds(led_bits);
+        #[cfg(all(feature = "split", feature = "_ble"))]
+        crate::split::hybrid::host_changed();
         ROUTE_CHANGED.signal(());
     }
     #[cfg(not(feature = "_no_usb"))]

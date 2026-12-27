@@ -161,8 +161,9 @@ class ProvenanceTests(unittest.TestCase):
         for name in ('CARGO_PROFILE_RELEASE_OPT_LEVEL', 'CARGO_BUILD_RUSTFLAGS', 'CARGO_TARGET_THUMBV7EM_NONE_EABIHF_LINKER', 'RUSTC_WRAPPER', 'KEYBOARD_TOML_PATH'):
             with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, name):
                 release_environment({name: 'override'})
-        env = release_environment({'PATH': 'path', 'CARGO_TARGET_DIR': 'build', 'DEFMT_LOG': 'trace'})
+        env = release_environment({'PATH': 'path', 'CARGO_TARGET_DIR': 'build', 'DEFMT_LOG': 'trace', 'DEFMT_RTT_BUFFER_SIZE': '4096'})
         self.assertEqual(env['DEFMT_LOG'], 'off')
+        self.assertEqual(env['DEFMT_RTT_BUFFER_SIZE'], '128')
         self.assertEqual(env['RUSTC_WRAPPER'], '')
         self.assertEqual(env['RUSTC_WORKSPACE_WRAPPER'], '')
         self.assertEqual(env['CARGO_TARGET_DIR'], 'build')

@@ -83,11 +83,17 @@ The UI passes its expected preferences to Save. It reads AD and compares all
 8 preferences, verifies every AE digest against the captured project, requires
 the same revision in AD and every AE, then sends B0 with that revision. This
 uses 10 exchanges; palette-only API calls without expected preferences use 9.
-A mismatch, timeout or rejected B0 aborts with no retry. If an advertised AE
-is explicitly rejected, fallback performs full palette readback and rechecks
-expected preferences before ordinary A6. Legacy/unadvertised interfaces use
-152 full-readback requests then A6; this fallback cannot provide B0 atomicity
-against independent clients or local menu writes.
+Any failed AE or B0 aborts without fallback or retry. Only devices without
+the extension use 152 full-readback requests then A6. This legacy path lacks
+B0 atomicity against independent clients and local menu writes.
+
+Colors takes a same-origin Web Lock for each entire HID operation, shared
+between LEFT and RECEIVER. A competing operation fails without queuing.
+Before Preview or Apply, extended devices must return eight AE digests
+matching the session palette and the same live revision as AD. Legacy
+devices must match all affected read blocks before the first write.
+An intervening status refresh does not replace the palette snapshot.
+Independent clients and other origins can still race unguarded block writes.
 
 Diagnostic exports include reported versions, sync state, roles, active slot,
 layer, revision and timing counters. They omit RGB preferences, palette data,
@@ -198,3 +204,37 @@ are zero. Success echoes the request. Rejection changes byte 0 to FF.
 
 These guards do not combine palette chunks into an atomic operation.
 Older clients retain B2/B4/AF and their original concurrency limitations.
+
+## RC9.49 display settings and live counters
+
+B6[16] = 49 enables display options at bytes 17-18 (LE16). B7 sends the
+same marker and options with the expected system revision at 13-14 and
+byte 19 zero. A legacy request with byte 16 zero preserves display options.
+Read B6 back before Save all. Reject reserved upper bits and page value 3.
+
+| Bits | Meaning in increasing value order |
+|---|---|
+| 0-1 | RIGHT page 0 selection, Auto / Live / Speed |
+| 2-3 | tap visibility, 80 ms / off / 50 ms / 120 ms |
+| 4-5 | Live FPS limit, 30 / 20 / 15 / 10 |
+| 6, 7 | hide HELD, hide PEAK |
+| 8 | RIGHT feedback via LEFT instead of local |
+| 9-10 | WPM window, 2 / 1 / 3 / 5 seconds |
+| 11 | count numeric keypad for WPM only with Num Lock |
+
+For a volatile PEAK reset send B7 with current base settings, expected
+system revision, marker 49, zero option bytes and byte 19 set to 1.
+The ready device echoes success and resets PEAK to current holds without
+applying settings or committing flash. Never repeat an uncertain reset.
+
+BA page 253 echoes the page with byte 3 = 49. Byte 4 is maximum queue
+depth. LE32 counters at 5 and 9 count repairs and path switches. LE16 at
+13, 15, 17 give maximum TRRS RTT in microseconds, maximum BLE RTT and
+recent BLE RTT in milliseconds. Offset 19 holds estimated gaps (LE32).
+
+## RC9.53 diagnostics
+
+Only when BA page 253 byte 23 equals 53, byte 24 gives measured RIGHT
+OLED FPS (255 unavailable). LE16 at 25 and 27 give sample age and initial
+sync latency in milliseconds (65535 unavailable). LE16 at 29 counts
+queue overflows. Zero is valid for each field. No typed content is included.

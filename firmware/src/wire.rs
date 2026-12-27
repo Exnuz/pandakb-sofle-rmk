@@ -187,6 +187,7 @@ impl Link {
         cookie: u16,
         ack: bool,
         long: bool,
+        timed: bool,
     ) -> Result<(codec::Snapshot, [u8; CONTROL]), u8> {
         if self.pin.is_low() {
             return Err(4);
@@ -209,23 +210,23 @@ impl Link {
         Timer::after_micros(TURN_US).await;
         let deadline = Some(rise + Duration::from_micros(2_000));
         let (snap, payload) = if long {
-            let frame = codec::long_query(id, cookie, ack, hybrid::left_payload());
+            let frame = codec::request_timing(codec::long_query(id, cookie, ack, hybrid::left_payload()), timed);
             if !self.transmit(&frame, deadline).await.map_err(|_| 3u8)? {
                 return Err(7);
             }
             let reply = self.receive::<LONG_REPLY>().await?;
-            let snap = codec::read_reply(&reply, id, cookie).ok_or(2u8)?;
+            let snap = codec::read_image(&reply, id, cookie, timed).ok_or(2u8)?;
             (snap, reply[19..19 + CONTROL].try_into().unwrap())
         } else {
             if !self
-                .transmit(&codec::query(id, cookie, ack), deadline)
+                .transmit(&codec::request_timing(codec::query(id, cookie, ack), timed), deadline)
                 .await
                 .map_err(|_| 3u8)?
             {
                 return Err(7);
             }
             let reply = self.receive::<REPLY>().await?;
-            (codec::read_reply(&reply, id, cookie).ok_or(2u8)?, EMPTY)
+            (codec::read_image(&reply, id, cookie, timed).ok_or(2u8)?, EMPTY)
         };
         // A stall while awaiting DMA must not refresh an obsolete sample.
         let bytes = if long {
@@ -275,7 +276,8 @@ impl Link {
                 last_control = start;
             }
             previous_long = long;
-            let result = self.poll(id, cookie, cadence.ack(cookie), long).await;
+            let timed = cookie != 0 && rmk::panda_system::RIGHT_VERSION.load(Ordering::Relaxed) >= 0x0935;
+            let result = self.poll(id, cookie, cadence.ack(cookie), long, timed).await;
             let elapsed = start.elapsed().as_micros().min(u32::MAX as u64) as u32;
             let mut accepted = 0;
             let mut pending = false;
@@ -283,7 +285,7 @@ impl Link {
                 Ok(((seq, keys, remote, history), payload))
                     if policy::mode() != 1 && (cookie == 0 || cookie == hybrid::left_cookie()) =>
                 {
-                    let outcome = hybrid::left_receive(seq, keys, remote, history);
+                    let outcome = hybrid::left_receive(seq, keys, remote, history, timed);
                     pending = outcome == hybrid::WireOutcome::Qualifying;
                     policy::wire_reply(
                         outcome.accepted(),
@@ -378,14 +380,14 @@ impl Link {
             let received = if long {
                 self.receive::<LONG_QUERY>().await.map(|frame| {
                     codec::read_query(&frame, cookie)
-                        .map(|(id, ack)| (id, ack, frame[6..6 + CONTROL].try_into().unwrap()))
+                        .map(|(id, ack)| (id, ack, frame[1] & 4 != 0, frame[6..6 + CONTROL].try_into().unwrap()))
                 })
             } else {
                 self.receive::<QUERY>().await.map(|frame| {
-                    codec::read_query(&frame, cookie).map(|(id, ack)| (id, ack, EMPTY))
+                    codec::read_query(&frame, cookie).map(|(id, ack)| (id, ack, frame[1] & 4 != 0, EMPTY))
                 })
             };
-            let (id, ack, payload) = match received {
+            let (id, ack, timed, payload) = match received {
                 Ok(Some(v)) => v,
                 Err(3) => return Err(()),
                 _ => {
@@ -397,7 +399,7 @@ impl Link {
             Timer::after_micros(TURN_US).await;
             let n = if long { LONG_QUERY } else { QUERY };
             let deadline = rise + Duration::from_micros(codec::duration(n) + codec::TX_WINDOW_US);
-            let snap = hybrid::right_snapshot();
+            let snap = hybrid::right_image(timed);
             if !codec::can_answer(n, rise.elapsed().as_micros())
                 || cookie != snap.2
                 || !hybrid::allow_wire()
@@ -410,10 +412,10 @@ impl Link {
             }
             sent_at = Instant::now();
             let sent = if long {
-                let response = codec::long_reply(id, snap, hybrid::right_payload());
+                let response = codec::mark_timing(codec::long_reply(id, snap, hybrid::right_payload()), timed);
                 self.transmit(&response, Some(deadline)).await?
             } else {
-                self.transmit(&codec::reply(id, snap), Some(deadline))
+                self.transmit(&codec::mark_timing(codec::reply(id, snap), timed), Some(deadline))
                     .await?
             };
             last_sent = sent.then_some((id, cookie));
@@ -429,7 +431,6 @@ impl Link {
 pub async fn run(
     uart: Peri<'static, UARTE1>,
     data: Peri<'static, P0_08>,
-    left: bool,
     mpsl: &'static MultiprotocolServiceLayer<'static>,
 ) {
     let mut link = Link {
@@ -439,7 +440,7 @@ pub async fn run(
         mem: DMA.init([0; LONG_REPLY]),
     };
     link.release();
-    let result = if left {
+    let result = if env!("CARGO_BIN_NAME").as_bytes()[0] == b'l' {
         link.left().await
     } else {
         link.right().await

@@ -1,4 +1,4 @@
-//! Standalone tests/preview of the actual RC9.49 renderer, without USB/BLE devices.
+//! Standalone tests/preview of the actual RC9.53 renderer, without USB/BLE devices.
 #![allow(dead_code, unexpected_cfgs)]
 extern crate self as embassy_time;
 pub struct Instant;
@@ -820,7 +820,7 @@ fn export_actual_framebuffer_preview() {
         examples.push((label, s, 0, 0, page, 100));
     }
     let mut html = String::from(
-        "<!doctype html><meta charset='utf-8'><title>RC9.49 actual framebuffer preview</title><style>body{background:#121720;color:#e8f1fa;font:14px system-ui;margin:28px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}.card{background:#1d2633;border-radius:12px;padding:12px}.pair{display:flex;gap:22px;justify-content:center}svg{width:96px;height:384px;border:6px solid #060a10;image-rendering:pixelated}h2{font-size:14px}</style><h1>RC9.49 · actual Rust framebuffer</h1><p>Top left shows the key path between halves (TRRS, BLE, or --). Bottom shows the host. HOST? means RIGHT awaits fresh status. Q is wire quality. MS is round-trip time in milliseconds. TR and BT count presses delivered by each path, ER counts errors. Default graph shows 15 × 4-second bars. Logical 32×128 view; hardware rotation is tested separately. No hardware connected.</p><div class='grid'>",
+        "<!doctype html><meta charset='utf-8'><title>RC9.53 actual framebuffer preview</title><style>body{background:#121720;color:#e8f1fa;font:14px system-ui;margin:28px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}.card{background:#1d2633;border-radius:12px;padding:12px}.pair{display:flex;gap:22px;justify-content:center}svg{width:96px;height:384px;border:6px solid #060a10;image-rendering:pixelated}h2{font-size:14px}</style><h1>RC9.53 · actual Rust framebuffer</h1><p>Top left shows the key path between halves (TRRS, BLE, or --). Bottom shows the host. HOST? means RIGHT awaits fresh status. Q is wire quality. MS is round-trip time in milliseconds. TR and BT count presses delivered by each path, ER counts errors. Default graph shows 15 × 4-second bars. Logical 32×128 view; hardware rotation is tested separately. No hardware connected.</p><div class='grid'>",
     );
     for (label, screen, event, page) in [
         ("Panda · cable connected", 0, 7, 0),
@@ -1261,11 +1261,18 @@ fn link_notice_respects_timeout_off_and_wrap() {
 fn history_pair_reordering_wrapped_epoch_stale_and_reset() {
     use panda_history::*;
     reset();
+    reset_sender();
     publish([43; 30], 45, 1);
     let a = part(0);
     publish([98; 30], 99, 1);
     let b = part(1);
     assert_eq!(a, b, "LEFT freezes both parts together");
+    for _ in 0..40_000 {
+        publish([1; 30], 2, 1);
+    }
+    assert_eq!(part(0).0, a.0 + 1, "inactive graph cannot skip half the sequence space");
+    reset_sender();
+    assert_eq!(part(0).0, 0);
     reset();
     receive(1, 65535, [21; 15], 23, 1);
     assert!(read(150, 1).is_none());
@@ -1281,7 +1288,27 @@ fn history_pair_reordering_wrapped_epoch_stale_and_reset() {
     let (arr, mean) = read(150, 1).unwrap();
     assert_eq!((arr[0], arr[29], mean), (31, 45, 42));
     assert!(read(3101, 1).is_none());
+    reset_matrix();
+    receive(0, 1, [1; 15], 2, 1);
+    receive(1, 1, [2; 15], 2, 1);
+    assert_eq!(read(100, 1).unwrap().1, 2);
+    let mut baseline = [0; 15];
+    baseline[0] = 1;
+    baseline[8] = 1;
+    baseline[9] = 0x43;
+    receive(2, 19, baseline, 0, 0);
+    assert_eq!(live_matrix(100), Some((1, 1)));
+    clear_matrix();
+    receive(2, 19, baseline, 0, 0);
+    assert_eq!(live_matrix(101), None, "cached pre-sleep state cannot wake Live");
+    baseline[0] = 0;
+    receive(2, 20, baseline, 0, 0);
+    assert_eq!(live_matrix(101), Some((0, 1)));
+    assert_eq!(metrics(), (0, 0));
+    presented();
+    assert_eq!(metrics(), (1, 0));
     reset();
+    assert_eq!(metrics(), (0, u16::MAX));
     assert!(read(150, 1).is_none());
 }
 #[test]
@@ -1710,7 +1737,8 @@ fn shared_route_prefers_valid_wire_and_expires_auto_without_changing_host() {
     for (time, ble, wire, mode, fresh, label, event) in [
         (0, true, false, 0, 1, "BLE", 0),
         (100, true, true, 0, 1, "BLE", 0),
-        (200, true, true, 2, 1, "TRRS", 7),
+        (200, true, true, 2, 1, "BLE", 0),
+        (250, true, true, 2, 0, "TRRS", 7),
         (300, true, true, 0, 1, "BLE", 8),
         (400, true, true, 0, 0, "TRRS", 7),
         (500, true, false, 2, 2, "BLE", 8),

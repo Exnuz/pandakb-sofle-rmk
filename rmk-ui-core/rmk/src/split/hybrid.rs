@@ -3,7 +3,7 @@
 use super::SplitMessage;
 use crate::input_device::rotary_encoder::Direction;
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU16, Ordering::Relaxed};
 use embassy_sync::channel::Channel;
 
 pub use super::hybrid_model::WireOutcome;
@@ -16,18 +16,13 @@ use embassy_sync::{blocking_mutex::Mutex, signal::Signal};
 use embassy_time::{Instant, Timer};
 
 static SOURCE: Mutex<RawMutex, RefCell<Source>> = Mutex::new(RefCell::new(Source::new()));
-static LOCAL_SINCE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-static LOCAL_HITS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static LOCAL_HITS: Mutex<RawMutex, RefCell<crate::panda_history::PendingHits>> =
+    Mutex::new(RefCell::new(crate::panda_history::PendingHits::new()));
 pub fn local_keys() -> u32 {
     SOURCE.lock(|s| s.borrow().frame.held & 0x1fff_ffff)
 }
 pub fn take_local_hits() -> u32 {
-    let hits = LOCAL_HITS.swap(0, Relaxed);
-    if hits != 0 && (now() as u32).wrapping_sub(LOCAL_SINCE.load(Relaxed)) <= 1200 {
-        hits
-    } else {
-        0
-    }
+    LOCAL_HITS.lock(|v| v.borrow_mut().take(now()) as u32)
 }
 
 static RIGHT_COOKIE: AtomicU16 = AtomicU16::new(0);
@@ -46,12 +41,42 @@ pub(crate) fn consume_wake() -> bool {
     })
 }
 static ROUTER: Mutex<RawMutex, RefCell<Router>> = Mutex::new(RefCell::new(Router::new()));
+pub(crate) fn host_changed() {
+    ROUTER.lock(|s| s.borrow_mut().host_changed());
+}
+pub(crate) fn accept_input(event: &mut KeyboardEvent) -> bool {
+    use crate::event::KeyboardEventPos;
+    // Include the in-flight publisher and current subscriber read.
+    const _: () = core::assert!(crate::KEYBOARD_EVENT_CHANNEL_SIZE + 2 < 2048);
+    let Some(ticket) = event.take_hybrid() else {
+        return true;
+    };
+    let id = match event.pos {
+        KeyboardEventPos::Key(pos) => (pos.row - 5) * 6 + pos.col,
+        KeyboardEventPos::RotaryEncoder(pos) => if pos.direction == Direction::Clockwise { 30 } else { 31 },
+    };
+    ROUTER.lock(|s| {
+        let mut router = s.borrow_mut();
+        if event.pressed {
+            return router.accept_press(id, ticket);
+        }
+        match router.accept_release(id) {
+            None => false,
+            Some(cleanup) => {
+                if cleanup {
+                    event.set_resync(true);
+                }
+                true
+            }
+        }
+    })
+}
 pub(crate) static RETIRE_RADIO: Signal<RawMutex, ()> = Signal::new();
 static WORK: Signal<RawMutex, ()> = Signal::new();
 
 static LEGACY: AtomicBool = AtomicBool::new(false);
 static READY: AtomicBool = AtomicBool::new(false);
-static ROUTE: AtomicU8 = AtomicU8::new(0);
+static ROUTE: Mutex<RawMutex, RefCell<(u8, u64)>> = Mutex::new(RefCell::new((0, 0)));
 pub fn allow_wire() -> bool {
     !LEGACY.load(Relaxed)
 }
@@ -63,14 +88,20 @@ pub(super) fn mark_ready() {
 }
 pub(super) fn reset_control() {
     READY.store(false, Relaxed);
+    receive_route(0);
     crate::panda_history::reset();
 }
 pub(super) fn receive_route(route: u8) {
-    ROUTE.store(route.min(2), Relaxed);
+    ROUTE.lock(|r| *r.borrow_mut() = (route.min(2), now()));
 }
 pub fn last_route() -> u8 {
     if RIGHT_COOKIE.load(Relaxed) != 0 {
-        ROUTE.load(Relaxed)
+        let (route, at) = ROUTE.lock(|r| *r.borrow());
+        if control_ready() && super::hybrid_model::route_fresh(at, now()) {
+            route
+        } else {
+            0
+        }
     } else {
         ROUTER.lock(|s| s.borrow().recent_route(now()))
     }
@@ -83,31 +114,30 @@ pub(super) fn set_legacy(old: bool) {
         WORK.signal(());
     }
 }
-pub(crate) fn record(id: u8, pressed: bool) -> ([u8; 6], [u8; 8]) {
-    let (frame, history, changed) = SOURCE.lock(|s| {
+pub(crate) fn record(id: u8, pressed: bool) -> ([u8; 6], [u8; 8], [u16; 2]) {
+    let (frame, history, spans, changed) = SOURCE.lock(|s| {
         let mut src = s.borrow_mut();
         let before = src.frame.seq;
-        let frame = src.update_id(id, pressed);
-        (frame.pack(), src.history, frame.seq != before)
+        let frame = src.update_at(id, pressed, now());
+        (
+            frame.pack(),
+            src.history,
+            src.timing(now()),
+            frame.seq != before,
+        )
     });
     if changed && id < 29 {
         if pressed {
-            let stamp = now() as u32;
-            if LOCAL_HITS.load(Relaxed) == 0 || stamp.wrapping_sub(LOCAL_SINCE.load(Relaxed)) > 1200
-            {
-                LOCAL_HITS.store(0, Relaxed);
-                LOCAL_SINCE.store(stamp, Relaxed);
-            }
-            LOCAL_HITS.fetch_or(1 << id, Relaxed);
+            LOCAL_HITS.lock(|v| v.borrow_mut().add(now(), 1 << id));
         }
         crate::panda_lighting::OLED_WAKE.signal(());
     }
-    (frame, history)
+    (frame, history, spans)
 }
-pub(super) fn image() -> ([u8; 6], [u8; 8]) {
+pub(super) fn image() -> ([u8; 6], [u8; 8], [u16; 2]) {
     SOURCE.lock(|s| {
         let src = s.borrow();
-        (src.frame.pack(), src.history)
+        (src.frame.pack(), src.history, src.timing(now()))
     })
 }
 
@@ -126,13 +156,20 @@ pub fn begin_right() -> u16 {
     tag
 }
 pub fn right_snapshot() -> (u16, u32, u16, [u8; 8]) {
+    right_image(false)
+}
+pub fn right_image(timed: bool) -> (u16, u32, u16, [u8; 8]) {
     SOURCE.lock(|s| {
         let s = s.borrow();
         (
             s.frame.seq,
             s.frame.held,
             RIGHT_COOKIE.load(Relaxed),
-            s.history,
+            if timed {
+                super::hybrid_model::timed_history(s.history, s.timing(now()))
+            } else {
+                s.history
+            },
         )
     })
 }
@@ -179,11 +216,17 @@ pub fn wired_presses() -> u16 {
     ROUTER.lock(|s| s.borrow().wire_count.min(u16::MAX as u32) as u16)
 }
 
-pub(crate) fn right_confirmed(row: u8, col: u8, since_ms: u64) -> bool {
-    !allow_wire() || ROUTER.lock(|s| s.borrow().right_confirmed(row, col, since_ms))
+pub(crate) fn right_confirmed(row: u8, col: u8, since_ms: u64, threshold: u64) -> bool {
+    !allow_wire() || ROUTER.lock(|s| s.borrow().hold_ready(row, col, since_ms, threshold))
 }
 
-pub fn left_receive(seq: u16, keys: u32, cookie: u16, history: [u8; 8]) -> WireOutcome {
+pub fn left_receive(
+    seq: u16,
+    keys: u32,
+    cookie: u16,
+    history: [u8; 8],
+    timed: bool,
+) -> WireOutcome {
     if !allow_wire()
         || crate::panda_link::mode() == 1
         || cookie == 0
@@ -196,7 +239,12 @@ pub fn left_receive(seq: u16, keys: u32, cookie: u16, history: [u8; 8]) -> WireO
         let need_timer = router.expiry().is_none();
         let radio = router.ble;
         router.discover(cookie, now());
-        let active = router.receive_wire(now(), cookie, Frame { seq, held: keys }, history);
+        let frame = Frame { seq, held: keys };
+        let active = if timed {
+            router.timed_wire(now(), cookie, frame, history)
+        } else {
+            router.receive_wire(now(), cookie, frame, history)
+        };
         (
             active,
             router.pending() || need_timer && router.expiry().is_some(),
@@ -230,13 +278,17 @@ pub(crate) fn left_begin(cookie: u16, snap: [u8; 6], watchdog: bool) -> bool {
     });
     repeated || !known
 }
-pub(crate) fn left_frame(snap: [u8; 6], history: Option<[u8; 8]>) {
+pub(crate) fn left_frame(snap: [u8; 6], history: Option<[u8; 8]>, timed: bool) {
     let (wake, count) = ROUTER.lock(|s| {
         let mut r = s.borrow_mut();
         let prev = r.radio_count;
         let f = Frame::unpack(snap);
         if let Some(hist) = history {
-            r.observe_radio(now(), f, hist);
+            if timed {
+                r.timed_radio(now(), f, hist);
+            } else {
+                r.observe_radio(now(), f, hist);
+            }
         } else {
             r.radio(f);
         }
@@ -268,9 +320,9 @@ pub async fn start_left() {
         let (edge, deadline) = ROUTER.lock(|s| {
             let mut router = s.borrow_mut();
             router.tick(now());
-            (router.pop(), router.expiry())
+            (router.publish_next(), router.expiry())
         });
-        if let Some(edge) = edge {
+        if let Some((edge, marker)) = edge {
             let mut event = if edge.id < 30 {
                 KeyboardEvent::key(5 + edge.id / 6, edge.id % 6, edge.down)
             } else {
@@ -284,7 +336,7 @@ pub async fn start_left() {
                     edge.down,
                 )
             };
-            event.resync = edge.resync;
+            event.set_hybrid(edge.resync, marker);
             if !edge.resync {
                 crate::ble::sleep::report_activity();
             }
@@ -356,6 +408,7 @@ pub async fn control_left() {
         let mut opening = Instant::now();
         let mut version = 0;
         let mut sync = super::driver::PandaSync::new();
+        crate::panda_link::reset_ui_metrics();
         sync.hello(
             super::panda_sync::CAPABILITIES,
             crate::panda_system::VERSION,
@@ -369,6 +422,9 @@ pub async fn control_left() {
                         generation,
                         checksum,
                     } => sync.acknowledge(generation, checksum),
+                    SplitMessage::UiAck53(token, fps, age) if epoch.ready() => {
+                        sync.ui_ack(token, fps, age, false)
+                    }
                     SplitMessage::LinkReport(data) => crate::panda_link::receive_report(data),
                     SplitMessage::BatteryStatus(b) => super::driver::set_peripheral_battery(0, b.0),
                     SplitMessage::PandaHello { version: peer, .. } => {
@@ -414,6 +470,12 @@ pub async fn control_left() {
                 && standalone()
             {
                 let mut msg = msg;
+                if let SplitMessage::Ui53(_, _, ref mut session) = msg {
+                    *session = epoch.token();
+                }
+                if let SplitMessage::Ripple53(ref mut data) = msg {
+                    data[20..24].copy_from_slice(&epoch.token().to_le_bytes());
+                }
                 if let SplitMessage::Live49(ref mut data) = msg {
                     data[22..26].copy_from_slice(&epoch.token().to_le_bytes());
                 }
@@ -442,7 +504,7 @@ pub async fn control_left() {
 pub async fn control_right() {
     loop {
         wait_standalone().await;
-        // Preserve the graph but never carry held positions across sessions.
+        // A new control session starts a new graph and Live sequence.
         crate::panda_history::reset_matrix();
         crate::panda_stats::reset_remote();
         let mut epoch = super::panda_sync::WireEpoch::default();
@@ -486,6 +548,10 @@ pub async fn control_right() {
                 && standalone()
             {
                 match message {
+                    SplitMessage::Ui53(_, _, session)
+                        if session == 0 || session != epoch.token() => {}
+                    SplitMessage::Ripple53(data)
+                        if epoch.token() == 0 || data[20..24] != epoch.token().to_le_bytes() => {}
                     SplitMessage::Live49(data)
                         if epoch.token() == 0 || data[22..26] != epoch.token().to_le_bytes() => {}
                     SplitMessage::LinkHistory {
@@ -499,7 +565,9 @@ pub async fn control_right() {
                             stats = crate::panda_stats_model::RemoteRx::new();
                             stats.extended = true;
                             stats.fingers_supported = true;
-                            crate::panda_history::reset();
+                            crate::panda_lighting::reset_ripple();
+                            reset_control();
+                            crate::panda_link::restore_display(0);
                             crate::panda_stats::reset_remote();
                         }
                         ack = Some(SplitMessage::WireReady(token));

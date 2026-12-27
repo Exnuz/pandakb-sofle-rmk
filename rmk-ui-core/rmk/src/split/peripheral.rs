@@ -125,6 +125,8 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
         #[cfg(feature = "_ble")]
         let mut extended_link = false;
         #[cfg(feature = "_ble")]
+        let mut timed = false;
+        #[cfg(feature = "_ble")]
         let mut report_due = embassy_time::Instant::now();
         #[cfg(feature = "_ble")]
         let mut repair_due = report_due;
@@ -159,10 +161,10 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                                 version: 0,
                                 capabilities: 0,
                             },
-                            Some((_, frame, history)) if link => {
-                                link_frame(extended_link, frame, history)
+                            Some((_, frame, history, spans)) if link => {
+                                link_frame(extended_link, frame, history, timed, spans)
                             }
-                            Some((key, frame, _))
+                            Some((key, frame, _, _))
                                 if hybrid
                                     && matches!(
                                         key.pos,
@@ -173,7 +175,7 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                                 image.held &= (1 << 30) - 1;
                                 SplitMessage::PandaHybridFrame(image.pack())
                             }
-                            Some((key, _, _)) => SplitMessage::Key(key),
+                            Some((key, _, _, _)) => SplitMessage::Key(key),
                         }
                     }
                     #[cfg(not(feature = "_ble"))]
@@ -185,8 +187,8 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                     e = next_key.fuse() => e,
                     with_feature("_ble"): _ = async {if resync_pending {embassy_time::Timer::at(hello_deadline).await;} else {core::future::pending::<()>().await;}}.fuse() => SplitMessage::PandaHello{version:0,capabilities:0},
                     with_feature("_ble"): _ = async {if link {embassy_time::Timer::at(repair_due).await;} else {core::future::pending::<()>().await;}}.fuse() => {
-                        let (frame,history)=super::hybrid::image();
-                        link_frame(extended_link,frame,history)
+                        let (frame,history,spans)=super::hybrid::image();
+                        link_frame(extended_link,frame,history,timed,spans)
                     },
                     with_feature("_ble"): _ = async {if link {let _=embassy_futures::select::select(embassy_time::Timer::at(report_due),crate::panda_link::REPORT_WAKE.wait()).await;} else {core::future::pending::<()>().await;}}.fuse()=>SplitMessage::LinkReport(crate::panda_link::report_frame()),
                     ack = async {
@@ -228,8 +230,10 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                             });
                             hybrid = matches!(split_message,SplitMessage::PandaHello{version,..} if version>=0x090e);
                             link = matches!(split_message,SplitMessage::PandaHello{version,..} if version>=0x0914);
+                            timed = matches!(split_message,SplitMessage::PandaHello{version,..} if version>=0x0935);
                             extended_link = matches!(split_message,SplitMessage::PandaHello{version,..} if version>=0x091a);
                             super::hybrid::set_legacy(!link);
+                            crate::panda_lighting::reset_ripple();
                             crate::panda_history::reset_matrix();
                             crate::panda_stats::reset_remote();
                             crate::panda_link::restore_display(0);
@@ -520,7 +524,8 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                     }
                     #[cfg(feature = "_ble")]
                     if let SplitMessage::LinkFrame { frame, .. }
-                    | SplitMessage::LinkFrame8 { frame, .. } = e
+                    | SplitMessage::LinkFrame8 { frame, .. }
+                    | SplitMessage::LinkTimed53 { frame, .. } = e
                     {
                         let now = embassy_time::Instant::now();
                         let seq = super::hybrid_model::Frame::unpack(frame).seq;
@@ -544,6 +549,7 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                             SplitMessage::PandaHybridFrame(_)
                                 | SplitMessage::LinkFrame { .. }
                                 | SplitMessage::LinkFrame8 { .. }
+                                | SplitMessage::LinkTimed53 { .. }
                         )
                     {
                         pending_wake = None;
@@ -558,7 +564,9 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                     }
                     if matches!(
                         e,
-                        SplitMessage::PandaPaletteAck { .. } | SplitMessage::LiveAck(_)
+                        SplitMessage::PandaPaletteAck { .. }
+                            | SplitMessage::LiveAck(_)
+                            | SplitMessage::UiAck53(..)
                     ) {
                         pending_ack = None;
                         // No retry sleeps on the input path. An absent ACK
@@ -593,7 +601,38 @@ pub(super) fn apply_control(
     stats_rx: &mut crate::panda_stats_model::RemoteRx,
     pending_ack: &mut Option<SplitMessage>,
 ) {
+    let mut challenge = 0;
+    let message = match message {
+        SplitMessage::Ui53(
+            [mode, brightness, layer, mods, leds, lo, hi, hue, sat, speed],
+            token,
+            _,
+        ) => {
+            challenge = token;
+            if mode == 9 {
+                crate::panda_lighting::enable_remote_ripple();
+            }
+            SplitMessage::PandaUiSettings {
+                mode,
+                brightness,
+                layer,
+                mods,
+                leds,
+                wpm: u16::from_le_bytes([lo, hi]),
+                hue,
+                sat,
+                speed,
+            }
+        }
+        m => m,
+    };
     match message {
+        SplitMessage::Ripple53(d) => {
+            crate::panda_lighting::receive_ripple(
+                d,
+                embassy_time::Instant::now().as_millis() as u32,
+            );
+        }
         SplitMessage::LivePrefs(opts, epoch) => {
             use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
             static LAST: AtomicU32 = AtomicU32::new(0);
@@ -814,6 +853,10 @@ pub(super) fn apply_control(
             ui::MODS.store(mods, Relaxed);
             ui::LEDS.store(leds, Relaxed);
             ui::WPM.store(wpm, Relaxed);
+            if challenge != 0 && pending_ack.is_none() {
+                let (fps, age) = crate::panda_history::metrics();
+                *pending_ack = Some(SplitMessage::UiAck53(challenge, fps, age));
+            }
             #[cfg(feature = "_ble")]
             super::hybrid::mark_ready();
             crate::panda_lighting::HUE.store(hue, Relaxed);
@@ -826,8 +869,19 @@ pub(super) fn apply_control(
 }
 
 #[cfg(feature = "_ble")]
-fn link_frame(extended: bool, frame: [u8; 6], history: [u8; 8]) -> SplitMessage {
-    if extended {
+fn link_frame(
+    extended: bool,
+    frame: [u8; 6],
+    history: [u8; 8],
+    timed: bool,
+    spans: [u16; 2],
+) -> SplitMessage {
+    if timed {
+        SplitMessage::LinkTimed53 {
+            frame,
+            history: super::hybrid_model::timed_history(history, spans),
+        }
+    } else if extended {
         SplitMessage::LinkFrame8 { frame, history }
     } else {
         SplitMessage::LinkFrame {

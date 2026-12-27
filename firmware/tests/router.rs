@@ -363,3 +363,81 @@ fn direct_ble_retries_levels_only_within_the_original_host() {
     }
     assert_eq!(f.0.len(), 8);
 }
+
+#[path = "../../rmk-ui-core/rmk/src/host_leds.rs"]
+mod host_leds;
+
+#[test]
+fn locks_follow_live_host_not_transport_history() {
+    use rmk_types::{ble::BleState, connection::{ConnectionStatus, ConnectionType::*}};
+    let mut leds = host_leds::HostLeds::default();
+    let mut s = ConnectionStatus::new();
+    s.usb = UsbState::Configured;
+    s.ble.state = BleState::Connected;
+    assert_eq!(leds.update(s, Usb, 2), Some(2));
+    assert_eq!(leds.update(s, Ble, 5), None);
+    let usb = s;
+    s.preferred = Ble;
+    assert_eq!(leds.transition(usb, s), 5);
+    assert_eq!(leds.update(s, Usb, 1), None);
+    let mut resume = usb;
+    resume.usb = UsbState::Suspended;
+    assert_eq!(leds.transition(s, resume), 1);
+    assert_eq!(leds.transition(resume, usb), 1);
+    let mut next = s;
+    next.ble.profile = 2;
+    assert_eq!(leds.transition(usb, next), 0);
+    assert_eq!(leds.update(next, Ble, 3), Some(3));
+    let mut offline = next;
+    offline.ble.state = BleState::Inactive;
+    offline.usb = UsbState::Disabled;
+    assert_eq!(leds.transition(next, offline), 0);
+    assert_eq!(leds.update(offline, Ble, 7), None);
+    assert_eq!(leds.transition(offline, next), 0);
+    assert_eq!(leds.transition(next, usb), 0);
+}
+
+#[test]
+fn direct_ble_releases_survive_long_fault_but_never_supersession_or_new_session() {
+    use test_support::test_block_on as run;
+    let endpoint = Endpoint::default();
+    let mut writer = &endpoint;
+    let mut pending = direct_repair::Pending::default();
+    state::ROUTE.set(20);
+    endpoint.mode.set(1);
+    for r in [key(0, 0), motion(0), Report::MediaKeyboardReport(MediaKeyboardReport { usage_id: 0 }),
+              Report::SystemControlReport(SystemControlReport { usage_id: 0 })] {
+        let slot = pending.supersede(&r, 20);
+        pending.retain(slot, run(direct_repair::retry(&mut writer, r, 20)));
+    }
+    for _ in 0..40 {
+        run(pending.repair(&mut writer));
+        assert!(pending.pending());
+    }
+    endpoint.mode.set(0);
+    pending.supersede(&key(1, 4), 20);
+    for _ in 0..5 { run(pending.repair(&mut writer)); }
+    assert!(!pending.pending());
+    let writes = endpoint.writes.borrow();
+    assert_eq!(writes.len(), 3);
+    assert!(matches!(&writes[0], Report::MouseReport(r) if (r.x,r.y,r.wheel,r.pan,r.buttons)==(0,0,0,0,0)));
+    drop(writes);
+    for g in [20, 21] {
+        let slot = pending.supersede(&key(0,0), g);
+        pending.retain(slot, Some(key(0,0)));
+        state::ROUTE.set(g + 1);
+        run(pending.repair(&mut writer));
+        assert!(!pending.pending());
+    }
+    assert_eq!(endpoint.writes.borrow().len(), 3);
+    // A held modifier must survive the other key's release. No forced all-up.
+    endpoint.mode.set(1);
+    let release = key(2, 0);
+    let slot = pending.supersede(&release, 22);
+    pending.retain(slot, run(direct_repair::retry(&mut writer, release, 22)));
+    for _ in 0..10 { run(pending.repair(&mut writer)); }
+    endpoint.mode.set(0);
+    run(pending.repair(&mut writer));
+    assert!(!pending.pending());
+    assert!(matches!(&endpoint.writes.borrow()[3], Report::KeyboardReport(r) if r.modifier == 2 && r.keycodes == [0; 6]));
+}

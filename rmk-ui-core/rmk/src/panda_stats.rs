@@ -427,7 +427,7 @@ pub fn reset() {
     {
         crate::panda_ui::WPM.store(0, Relaxed);
         crate::panda_history::clear_hits();
-        crate::panda_history::reset();
+        crate::panda_history::reset_sender();
     }
     RESET_PENDING.store(true, Relaxed);
     SAVE_STATE.store(1, Relaxed);

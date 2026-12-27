@@ -26,6 +26,7 @@ pub static PHASE: AtomicU8 = AtomicU8::new(1);
 // Last applied brightness after per-half adjustment, sleep, mode and safety cap.
 // A lit LED can still be dark in a black palette or during a layer fade.
 use rmk::panda_link::APPLIED_RGB;
+const IS_LEFT: bool = env!("CARGO_BIN_NAME").as_bytes()[0] == b'l';
 fn battery_percent(left: bool) -> Option<u8> {
     match link_config::battery_level(left) {
         v @ 0..=100 => Some(v),
@@ -48,16 +49,12 @@ impl display_update::PanelBus for twim::Twim<'static> {
 }
 fn led_frame(mode: u8, bright: u8, layer: u8, tick: u64, status_tick: u64) -> [[u8; 3]; 36] {
     core::array::from_fn(|i| {
-        if matches!(mode, 8 | 9) && env!("CARGO_BIN_NAME") == "right" {
+        if (mode == 8 || (mode == 9 && !rmk::panda_lighting::remote_ripple())) && !IS_LEFT {
             let raw = core::array::from_fn(|c| rmk::panda_colors::REMOTE[i * 3 + c].load(Relaxed));
             rmk::panda_lighting::overlays(raw, i, status_tick)
                 .map(|v| (v as u32 * bright.min(100) as u32 * 48 / (255 * 100)) as u8)
         } else {
-            let id = if mode >= 10 && env!("CARGO_BIN_NAME") == "right" {
-                i + 36
-            } else {
-                i
-            };
+            let id = if mode >= 9 && !IS_LEFT { i + 36 } else { i };
             rmk::panda_lighting::color_with_overlay_tick(mode, bright, layer, tick, id, status_tick)
         }
     })
@@ -124,7 +121,7 @@ fn system_model(
         v.award
     };
     let age = (v.award_ms as u32 * 3500 / duration.max(1)).min(3500) as u16;
-    let left = env!("CARGO_BIN_NAME") == "left";
+    let left = IS_LEFT;
     let dashboard = if left && page == 0 {
         let requested = link_config::dashboard();
         if cfg!(feature = "no-pet") {
@@ -171,7 +168,7 @@ fn system_model(
         rmk::panda_history::discard_hits();
     }
     let live = if ready && live_requested && v.page == 0 {
-        rmk::panda_history::live_image(now)
+        rmk::panda_history::live_image(Instant::now().as_millis())
     } else {
         None
     };
@@ -294,14 +291,14 @@ pub async fn start(
     let mut cfg = spim::Config::default();
     cfg.frequency = spim::Frequency::M4;
     let spi = spim::Spim::new_txonly_nosck(spi, UiIrqs, mosi, cfg);
-    rmk::panda_stats::set_primary(env!("CARGO_BIN_NAME") == "left");
+    rmk::panda_stats::set_primary(IS_LEFT);
     spawner.spawn(ui_task(i2c, power).unwrap());
     spawner.spawn(rgb_task(spi).unwrap());
     Timer::after_millis(400).await;
 }
 #[embassy_executor::task]
 async fn rgb_task(mut spi: spim::Spim<'static>) {
-    let left = env!("CARGO_BIN_NAME") == "left";
+    let left = IS_LEFT;
     let mut previous = None;
     let mut previous_key = None;
     let mut blend = transition::LayerBlend::new();
@@ -310,6 +307,9 @@ async fn rgb_task(mut spi: spim::Spim<'static>) {
     loop {
         let started = Instant::now();
         let now = started.as_millis() as u32;
+        // Retire effects even when RGB is off. A later timer wrap must
+        // never bring back a tap from an earlier session.
+        rmk::panda_lighting::expire_ripples(Instant::now().as_millis() as u32);
         rmk::panda_lighting::set_battery(battery_percent(left));
         let connected = left || hybrid::control_ready();
         let testing = system::TEST.load(Relaxed) && connected;
@@ -356,7 +356,9 @@ async fn rgb_task(mut spi: spim::Spim<'static>) {
         let status_tick = phase_tick(now, left) as u64;
         let tick = if mode == 6 && rgb_anim == 2 {
             255 * 4 * (80 - rmk::panda_lighting::SPEED.load(Relaxed) as u64 * 75 / 255)
-        } else if matches!(mode, 8 | 9) {
+        } else if mode == 9 {
+            now as u64
+        } else if mode == 8 {
             phase_tick(now, left) as u64
         } else {
             display_update::animation_tick(phase_tick(now, left), rgb_anim, plan.eco)
@@ -414,7 +416,7 @@ async fn rgb_task(mut spi: spim::Spim<'static>) {
             )
         };
         let ripple = if mode == 9 && plan.brightness > 0 {
-            if left {
+            if left || rmk::panda_lighting::remote_ripple() {
                 (
                     rmk::panda_lighting::REACTIVE_REVISION.load(Relaxed),
                     rmk::panda_lighting::reactive_active(tick).then_some(now / 25),
@@ -500,7 +502,7 @@ enum UiKey {
 }
 #[embassy_executor::task]
 async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
-    let left = env!("CARGO_BIN_NAME") == "left";
+    let left = IS_LEFT;
     let mut panel = display_update::Panel::default();
     let mut previous = [0xFFu8; 512];
     let mut history = display_update::History::new();
@@ -576,7 +578,7 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
             (wpm, graph, mean, true)
         } else if control_available
             && !live_requested
-            && let Some((mut graph, mean)) = rmk::panda_history::read(now, period)
+            && let Some((mut graph, mean)) = rmk::panda_history::read(uptime, period)
         {
             if speed_epoch.replace(epoch) != Some(epoch) {
                 smooth.snap(wpm, uptime);
@@ -608,7 +610,8 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
             history: &live_history,
         };
         if !left && !plan.awake && !was_asleep {
-            rmk::panda_history::discard_hits();
+            // A cached pre-sleep matrix must never consume the wake tap.
+            rmk::panda_history::clear_matrix();
         }
         if left {
             system::LEFT_BATTERY.store(battery.unwrap_or(255), Relaxed);
@@ -665,7 +668,7 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
             }
         );
         if charging {
-            power_at.get_or_insert(now);
+            power_at.get_or_insert(uptime);
         } else {
             power_at = None;
         }
@@ -717,7 +720,9 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
                 }
             }
             system.stats.charging = charging;
-            system.stats.charge_ms = power_at.map_or(u32::MAX, |at| now.wrapping_sub(at));
+            system.stats.charge_ms = power_at.map_or(u32::MAX, |at| {
+                uptime.saturating_sub(at).min(u64::from(u32::MAX)) as u32
+            });
             system.stats.lost_ms = lost_at.map_or(u32::MAX, |at| now.wrapping_sub(at));
             if system.stats.lost_ms > 3000 {
                 lost_at = None;
@@ -732,15 +737,20 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
                     render::Frame::draw_keyed(&model, &system, tick, cached).hardware()
                 } else {
                     let mut f = render::Frame::new();
-                    f.center("RC9.49", 36, 1);
+                    f.center("RC9.53", 36, 1);
                     f.center(if left { "LEFT" } else { "RIGHT" }, 52, 1);
                     f.hardware()
                 };
+                let wrote_pixels =
+                    !matches!(panel, display_update::Panel::On(_)) || frame != previous;
                 let ok = panel
                     .present(&mut i2c, plan.contrast, &frame, &previous)
                     .await;
                 retry.finish(now, ok);
                 if ok {
+                    if !IS_LEFT && live_interval.is_some() && wrote_pixels {
+                        rmk::panda_history::presented();
+                    }
                     previous = frame;
                     previous_key = Some(key);
                 }

@@ -212,7 +212,7 @@ impl WireMeter {
 /// Resolve availability and fresh key routing once for the header and notice.
 /// Never display a requested cable before its input path is qualified.
 pub fn route(ble: bool, wire: bool, mode: u8, last: u8) -> u8 {
-    if wire && mode != 1 && (!ble || mode == 2 || last != 1) {
+    if wire && mode != 1 && (!ble || last != 1) {
         2
     } else {
         u8::from(ble)
@@ -321,12 +321,12 @@ impl RgbKey {
                 brightness,
                 if matches!(mode, 1 | 8) { layer } else { 0 },
                 if mode == 8 { leds } else { 0 },
-                if matches!(mode, 5 | 6 | 10..=16) {
+                if matches!(mode, 5 | 6 | 9..=16) {
                     hue
                 } else {
                     0
                 },
-                if matches!(mode, 2 | 5 | 6 | 7 | 10..=16) {
+                if matches!(mode, 2 | 5 | 6 | 7 | 9..=16) {
                     saturation
                 } else {
                     0

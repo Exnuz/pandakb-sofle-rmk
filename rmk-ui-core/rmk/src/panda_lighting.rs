@@ -643,7 +643,7 @@ fn scenery(mode: u8, id: usize, phase: u32) -> [u8; 3] {
     let triangle = |n: u32| (n & 255).abs_diff(128);
     let noise = |n: u32| n.wrapping_mul(2654435769) >> 24;
     let mut h = HUE.load(Relaxed);
-    let mut v = 255;
+    let v;
     match mode {
         10 => {
             h = h.wrapping_add((x * 5) as u8);
@@ -822,6 +822,67 @@ pub fn key_pressed(row: u8, col: u8) {
             REACTIVE_IDS[i].store(255, Relaxed);
             REACTIVE_TIMES[i].store(embassy_time::Instant::now().as_millis() as u32, Relaxed);
             REACTIVE_IDS[i].store(led, Relaxed);
+        }
+    }
+}
+// Full 8-slot ripple snapshot. 7-bit global LED, 9-bit relative age
+// in 2 ms units. A missing frame is repaired without replaying key actions.
+static REMOTE_RIPPLE: AtomicBool = AtomicBool::new(false);
+static RIPPLE_SEQ: AtomicU32 = AtomicU32::new(0);
+pub fn remote_ripple() -> bool {
+    REMOTE_RIPPLE.load(Relaxed)
+}
+pub fn enable_remote_ripple() {
+    REMOTE_RIPPLE.store(true, Relaxed);
+}
+pub fn reset_ripple() {
+    REMOTE_RIPPLE.store(false, Relaxed);
+    RIPPLE_SEQ.store(0, Relaxed);
+    for id in &REACTIVE_IDS {
+        id.store(255, Relaxed);
+    }
+    REACTIVE_REVISION.fetch_add(1, Relaxed);
+}
+pub fn ripple_packet(now: u32, sequence: u32) -> [u8; 24] {
+    let mut d = [255; 24];
+    for i in 0..8 {
+        let id = REACTIVE_IDS[i].load(Relaxed);
+        let age = now.wrapping_sub(REACTIVE_TIMES[i].load(Relaxed));
+        if id < 72 && age < 900 {
+            let item = u16::from(id) | (((age / 2) as u16) << 7);
+            d[2 * i..2 * i + 2].copy_from_slice(&item.to_le_bytes());
+        }
+    }
+    d[16..20].copy_from_slice(&sequence.to_le_bytes());
+    d
+}
+pub fn receive_ripple(d: [u8; 24], now: u32) -> bool {
+    let seq = u32::from_le_bytes(d[16..20].try_into().unwrap());
+    let last = RIPPLE_SEQ.load(Relaxed);
+    if seq == 0 || (last != 0 && seq.wrapping_sub(last) as i32 <= 0) {
+        return false;
+    }
+    let slots: [u16; 8] = core::array::from_fn(|i| u16::from_le_bytes([d[2 * i], d[2 * i + 1]]));
+    if slots
+        .iter()
+        .any(|&v| v != 65535 && (v & 127 >= 72 || v >> 7 >= 450))
+    {
+        return false;
+    }
+    for (i, v) in slots.into_iter().enumerate() {
+        REACTIVE_TIMES[i].store(now.wrapping_sub(u32::from(v >> 7) * 2), Relaxed);
+        REACTIVE_IDS[i].store(if v == 65535 { 255 } else { (v & 127) as u8 }, Relaxed);
+    }
+    RIPPLE_SEQ.store(seq, Relaxed);
+    REMOTE_RIPPLE.store(true, Relaxed);
+    REACTIVE_REVISION.fetch_add(1, Relaxed);
+    RGB_WAKE.signal(());
+    true
+}
+pub fn expire_ripples(now:u32) {
+    for i in 0..8 {
+        if now.wrapping_sub(REACTIVE_TIMES[i].load(Relaxed)) >= 900 {
+            REACTIVE_IDS[i].store(255,Relaxed);
         }
     }
 }

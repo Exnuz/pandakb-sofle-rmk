@@ -193,3 +193,21 @@ fn cable_diagnostics_distinguish_absence_fault_loss_and_recovery() {
     assert_eq!(state.status(204, 0, true), 2);
     assert_eq!(state.status(213, 3, false), 6);
 }
+
+#[test]
+fn timed_query_and_reply_never_cross_legacy_or_discovery() {
+    assert!(read_query(&request_timing(query(5, 0, false), true), 123).is_none());
+    let q = request_timing(long_query(5, 123, true, EMPTY), true);
+    assert_eq!(read_query(&q, 123), Some((5, true)));
+    assert_eq!(q[1], 7);
+    let legacy = long_reply(5, SNAP, EMPTY);
+    let timed = mark_timing(legacy, true);
+    assert_eq!(read_image(&timed, 5, 123, true), Some(SNAP));
+    assert!(read_image(&legacy, 5, 123, true).is_none());
+    assert!(read_reply(&timed, 5, 123).is_none());
+    for i in 0..LONG_REPLY * 8 {
+        let mut frame = timed;
+        frame[i / 8] ^= 1 << (i % 8);
+        assert!(read_image(&frame, 5, 123, true).is_none());
+    }
+}

@@ -242,6 +242,10 @@ pub(crate) enum SplitMessage {
     LivePrefs(u16, u32),
     LivePing(u32),
     LiveAck(u32),
+    Ui53([u8; 10], u32, u32),
+    UiAck53(u32, u8, u16),
+    Ripple53([u8; 24]),
+    LinkTimed53 { frame: [u8; 6], history: [u8; 8] },
 }
 
 // -----------------------------------------------------------------------

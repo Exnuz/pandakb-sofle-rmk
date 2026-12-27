@@ -242,6 +242,7 @@ fn fresh() -> bool {
 }
 /// A new HELLO may precede the first telemetry frame after reconnect.
 pub fn forget_peer() {
+    reset_ui_metrics();
     PING_ACTIVE.store(false, Relaxed);
     BLE_MS.store(0, Relaxed);
     SEEN.store(false, Relaxed);
@@ -350,6 +351,49 @@ static PING_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PROBE: AtomicBool = AtomicBool::new(false);
 static BLE_MS: AtomicU16 = AtomicU16::new(0);
 static MAX_BLE: AtomicU16 = AtomicU16::new(0);
+static OVERFLOW: AtomicU16 = AtomicU16::new(0);
+static UI_FPS: AtomicU8 = AtomicU8::new(255);
+static UI_AGE: AtomicU16 = AtomicU16::new(65535);
+static UI_AT: embassy_sync::blocking_mutex::Mutex<crate::RawMutex,core::cell::Cell<u64>> =
+    embassy_sync::blocking_mutex::Mutex::new(core::cell::Cell::new(0));
+pub fn metrics_fresh(at:u64,t:u64)->bool { t.wrapping_sub(at)<5000 }
+static UI_SYNC: AtomicU16 = AtomicU16::new(65535);
+static UI_TOKEN: AtomicU32 = AtomicU32::new(0);
+pub fn queue_overflow() {
+    let _ = OVERFLOW.try_update(Relaxed, Relaxed, |v| Some(v.saturating_add(1)));
+}
+pub fn reset_ui_metrics() {
+    UI_SYNC.store(65535, Relaxed);
+    UI_FPS.store(255, Relaxed);
+    PROBE.store(false, Relaxed);
+    BLE_MS.store(0, Relaxed);
+}
+pub fn next_ui_token() -> u32 {
+    loop {
+        let t = UI_TOKEN.fetch_add(1, Relaxed).wrapping_add(1);
+        if t != 0 {
+            return t;
+        }
+    }
+}
+pub fn metrics_requested() -> bool {
+    PROBE.load(Relaxed)
+}
+pub fn needs_metrics() -> bool {
+    PROBE.swap(false, Relaxed)
+}
+pub fn ui_metrics(fps: u8, age: u16, first: Option<u16>, elapsed: u16, radio: bool) {
+    if let Some(ms) = first {
+        UI_SYNC.store(ms, Relaxed);
+    }
+    UI_FPS.store(fps, Relaxed);
+    UI_AGE.store(age, Relaxed);
+    UI_AT.lock(|v|v.set(embassy_time::Instant::now().as_millis()));
+    if radio {
+        BLE_MS.store(elapsed, Relaxed);
+        MAX_BLE.fetch_max(elapsed, Relaxed);
+    }
+}
 pub fn queue_depth(n: usize) {
     DEPTH.fetch_max(n.min(255) as u8, Relaxed);
 }
@@ -597,9 +641,24 @@ pub fn packet(req: &[u8; 32], out: &mut [u8; 32]) -> bool {
                 out[9..13].copy_from_slice(&SWITCHES.load(Relaxed).to_le_bytes());
                 out[13..15].copy_from_slice(&MAX_WIRE.load(Relaxed).to_le_bytes());
                 out[15..17].copy_from_slice(&MAX_BLE.load(Relaxed).to_le_bytes());
-                if crate::DIAGNOSTIC_SPLIT.load(Relaxed)
-                    && sys::RIGHT_VERSION.load(Relaxed) >= 0x0931
+                out[23] = 53;
+                out[24..29].fill(255);
+                out[29..31].copy_from_slice(&OVERFLOW.load(Relaxed).to_le_bytes());
+                let radio = crate::DIAGNOSTIC_SPLIT.load(Relaxed);
+                if sys::RIGHT_VERSION.load(Relaxed) >= 0x0935
+                    && (radio || crate::split::hybrid::wired_active())
                 {
+                    if metrics_fresh(UI_AT.lock(|v|v.get()),embassy_time::Instant::now().as_millis()) && UI_FPS.load(Relaxed) != 255
+                    {
+                        out[24] = UI_FPS.load(Relaxed);
+                        out[25..27].copy_from_slice(&UI_AGE.load(Relaxed).to_le_bytes());
+                        if radio {
+                            out[17..19].copy_from_slice(&BLE_MS.load(Relaxed).to_le_bytes());
+                        }
+                    }
+                    out[27..29].copy_from_slice(&UI_SYNC.load(Relaxed).to_le_bytes());
+                    PROBE.store(true, Relaxed);
+                } else if radio && sys::RIGHT_VERSION.load(Relaxed) >= 0x0931 {
                     if now().wrapping_sub(PING.load(Relaxed)) < 5000 {
                         out[17..19].copy_from_slice(&BLE_MS.load(Relaxed).to_le_bytes());
                     }

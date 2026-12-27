@@ -339,6 +339,7 @@ pub fn verify() {
     }
     tail_records();
     atomic_settings();
+    rgb_after_downgrade();
     assert!(panda_record::newer(0, u32::MAX));
     println!(
         "PASS persistence: real async dual-page commit, power loss before body/commit, read-back confirmation, duplicate Save without erase, CRC corruption and sequence wrap"
@@ -349,6 +350,50 @@ pub fn verify() {
 fn compatible_lighting_records() {
     let _fixture = crate::UI_FIXTURE.lock().unwrap();
     verify();
+}
+
+fn rgb_after_downgrade() {
+    use panda_record::{LIGHTING, committed_rgb_revision, lighting_tail, seal_lighting_tail};
+    let mut original = [0; 34];
+    panda_lighting::snapshot_profiles(&mut original);
+    let rev = u32::MAX;
+    assert_eq!(committed_rgb_revision(rev, 0, false), None);
+    for mode in 10..=16 {
+        let mut flash = Memory {
+            bytes: vec![255; 8192],
+            writes: 0,
+            erases: 0,
+            fail: None,
+            fail_read_after: None,
+        };
+        let (mut a, mut b) = ([255; 4096], [255; 4096]);
+        panda_lighting::restore_legacy(mode, 50, 24, 255, 170);
+        let mut live = [0; 34];
+        panda_lighting::snapshot_profiles(&mut live);
+        let mut legacy = live;
+        panda_lighting::legacy_profiles(&mut legacy);
+        // BC writes the modern checkpoint, then its downgrade representation.
+        for state in [&live, &legacy] {
+            assert!(block_on(LIGHTING.commit(&mut flash, 0, &mut a, &mut b, |page| {
+                seal_lighting_tail(page, state);
+            })));
+        }
+        let cached = committed_rgb_revision(rev, rev, true);
+        assert_eq!(cached, None);
+        // Explicit RGB-only save at the same live revision.
+        if cached != Some(rev) {
+            assert!(block_on(LIGHTING.commit(&mut flash, 0, &mut a, &mut b, |page| {
+                seal_lighting_tail(page, &live);
+            })));
+        }
+        assert_eq!(committed_rgb_revision(rev, rev, false), Some(rev));
+        block_on(flash.read(0, &mut a)).unwrap();
+        block_on(flash.read(4096, &mut b)).unwrap();
+        let latest = LIGHTING.latest(&a, &b).unwrap();
+        assert!(panda_lighting::restore_profiles(lighting_tail(latest).unwrap()));
+        assert_eq!(panda_lighting::export_slots()[0], mode);
+    }
+    assert!(panda_lighting::restore_profiles(&original));
 }
 
 fn atomic_settings() {

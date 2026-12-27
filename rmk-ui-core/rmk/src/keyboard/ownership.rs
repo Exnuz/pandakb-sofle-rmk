@@ -149,7 +149,7 @@ pub(crate) struct UsageOwners {
 impl UsageOwners {
     pub fn update(&mut self, e: crate::event::KeyboardEvent, usage: u16, recovery: bool) -> Option<u16> {
         if e.pressed {
-            if recovery || e.resync || self.owners.contains(&e.pos) {
+            if recovery || e.resync() || self.owners.contains(&e.pos) {
                 return None;
             }
             let changed = self.usage != usage;

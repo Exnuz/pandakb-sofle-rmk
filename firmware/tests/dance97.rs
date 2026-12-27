@@ -54,6 +54,9 @@ fn run<F: core::future::Future>(f: F) -> F::Output {
     }
     panic!("unexpected host wait")
 }
+#[path = "../../rmk-ui-core/rmk/src/event/local_marker.rs"]
+mod local_marker;
+
 pub mod event {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct KeyboardEventPos(pub u8, pub u8);
@@ -61,14 +64,14 @@ pub mod event {
     pub struct KeyboardEvent {
         pub pos: KeyboardEventPos,
         pub pressed: bool,
-        pub resync: bool,
+        pub local: [u8; 2],
     }
     impl KeyboardEvent {
         pub fn key(row: u8, col: u8, pressed: bool) -> Self {
             Self {
                 pos: KeyboardEventPos(row, col),
                 pressed,
-                resync: false,
+                local: [0; 2],
             }
         }
     }
@@ -772,7 +775,7 @@ fn full_report_queue_never_replays_previous_macro_enter_on_same_transport() {
 fn chord_event(k: &mut keyboard::Keyboard<'_>, code: u16, col: u8, down: bool, snapshot: bool) {
     let a = KeyAction::Single(action(code));
     let mut e = event::KeyboardEvent::key(9, col, down);
-    e.resync = snapshot;
+    e.set_resync(snapshot);
     k.resync_active = snapshot;
     if let Some(to_send) = run(k.process_combo(&a, e, Instant::now())) {
         run(k.process_key_action(&to_send, e, false, Instant::now()));
@@ -1068,7 +1071,7 @@ fn interrupted_chord_cannot_run_a_release_command_on_the_last_local_up() {
         chord_event(&mut k, 5, 1, false, false);
         assert_eq!(k.dispatched.len(), 2);
         let up = k.dispatched.last().unwrap();
-        assert!(!up.pressed && up.resync);
+        assert!(!up.pressed && up.resync());
         assert!(!k.resync_active);
     }
 }
@@ -1140,6 +1143,133 @@ fn media_owners_share_levels_and_never_resurrect_actions() {
             assert_eq!(s.update(b(true),0xe2,false),Some(0xe2));
             assert_eq!(s.update(a(false),0xe9,false),None);
             assert_eq!(s.update(b(false),0xe2,false),Some(0));
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[path = "../../rmk-ui-core/rmk/src/split/hybrid_model.rs"]
+mod timed_split;
+
+#[test]
+fn timed_right_release_recovers_borderline_dance_even_with_lost_press() {
+    use timed_split::{Router, Source, timed_history};
+    for cable in [false, true] {
+        for (span, expected) in [(199, 0x38), (200, 0x7e10), (201, 0x7e10)] {
+            let mut s = Source::new();
+            let mut r = Router::new();
+            r.watch(true);
+            r.hello(17, s.frame, 0);
+            assert!(!r.wire(1, 17, s.frame, s.history));
+            assert!(r.wire(2, 17, s.frame, s.history));
+            let start = u64::MAX - 100;
+            s.update_at(14, true, start);
+            s.update_at(14, true, start + 1);
+            s.update_at(14, false, start.wrapping_add(span));
+            let packed = timed_history(s.history, s.spans);
+            if cable {
+                assert!(r.timed_wire(20, 17, s.frame, packed).accepted());
+            }
+            r.timed_radio(21, s.frame, packed);
+            assert!(r.timed_wire(22, 17, s.frame, packed).accepted());
+            let mapping = map(0x38, 0x7e10);
+            let mut k = keyboard::Keyboard::new(&mapping);
+            FRESH.with(|f| f.set(false));
+            for down in [true, false] {
+                let (edge, duration) = r.pop_timed().unwrap();
+                assert_eq!((edge.id, edge.down, edge.resync), (14, down, false));
+                let mut e = event::KeyboardEvent::key(7, 2, down);
+                e.set_duration(duration);
+                clock(if down || span >= 200 { 0 } else { 350 });
+                run(k.process_key_action_morse(&KeyAction::Morse(0), e, Instant::now()));
+            }
+            FRESH.with(|f| f.set(true));
+            assert!(r.pop().is_none());
+            assert_eq!(k.output, [(action(expected), true), (action(expected), false)]);
+        }
+    }
+}
+
+#[test]
+fn right_edge_timing_cannot_survive_resync_or_a_wake_marker() {
+    let mut e = event::KeyboardEvent::key(9, 2, false);
+    for span in [0,1,200,4095] {
+        e.set_duration(span);
+        assert_eq!(e.duration(), span.checked_sub(1));
+        assert!(!e.wake_tap() && !e.resync());
+        e.set_resync(true);
+        assert_eq!(e.duration(), None);
+        assert!(e.resync() && !e.wake_tap());
+        e.set_wake_tap(true);
+        assert_eq!(e.duration(), None);
+        assert!(e.wake_tap() && !e.resync());
+    }
+}
+
+#[test]
+fn saturated_right_journal_falls_back_to_confirmed_long_timeout() {
+    for timeout in [4093, 4094, 4095, 8191] {
+        let mut m = map(4, 0x7e10);
+        m.dance.profile.set_hold_timeout_ms(timeout);
+        let mut k = keyboard::Keyboard::new(&m);
+        clock(0);
+        let action_key = KeyAction::Morse(0);
+        run(k.process_key_action_morse(&action_key,event::KeyboardEvent::key(9,2,true),Instant::now()));
+        clock(u64::from(timeout));
+        let mut up = event::KeyboardEvent::key(9,2,false);
+        up.set_duration(4095);
+        FRESH.with(|f| f.set(false));
+        run(k.process_key_action_morse(&action_key, up, Instant::now()));
+        FRESH.with(|f| f.set(true));
+        assert_eq!(k.output.len(), if timeout <= 4094 { 2 } else { 0 });
+    }
+}
+
+#[test]
+fn right_fifo_host_cutover_before_publish_and_while_blocked() {
+    use timed_split::{Router, Source};
+    for prior in [0, 1, 2] {
+        for switches in [1, 2, 4096] {
+            let mut s = Source::new();
+            let mut r = Router::new();
+            r.hello(42, s.frame, 0);
+            let mut events = Vec::new();
+            let drain = |r: &mut Router, events: &mut Vec<event::KeyboardEvent>, count| {
+                for _ in 0..count {
+                    let (edge, marker) = r.publish_next().unwrap();
+                    let mut e = event::KeyboardEvent::key(7, 2, edge.down);
+                    e.set_hybrid(edge.resync, marker);
+                    events.push(e);
+                }
+            };
+            for down in [true, false] {
+                s.update_at(14, down, if down { 0 } else { 201 });
+                r.timed_radio(220, s.frame, timed_split::timed_history(s.history, s.timing(220)));
+            }
+            drain(&mut r, &mut events, prior);
+            for _ in 0..switches { r.host_changed(); }
+            for down in [true, false] {
+                s.update_at(14, down, if down { 300 } else { 499 });
+                r.timed_radio(500, s.frame, timed_split::timed_history(s.history, s.timing(500)));
+            }
+            drain(&mut r, &mut events, 4 - prior);
+            let m = map(4, 0x7e10);
+            let mut k = keyboard::Keyboard::new(&m);
+            clock(500);
+            for (i, mut e) in events.into_iter().enumerate() {
+                let ticket = e.take_hybrid().unwrap();
+                assert_eq!(e.take_hybrid(), None);
+                let accepted = if e.pressed {
+                    r.accept_press(14, ticket)
+                } else {
+                    r.accept_release(14) == Some(false)
+                };
+                assert_eq!(accepted, i >= 2);
+                if accepted {
+                    run(k.process_key_action_morse(&KeyAction::Morse(0), e, Instant::now()));
+                }
+            }
+            assert_eq!(k.output, [(action(4), true), (action(4), false)]);
         }
     }
 }

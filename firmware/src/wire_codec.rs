@@ -75,11 +75,28 @@ pub fn long_query(id: u16, cookie: u16, ack: bool, payload: [u8; CONTROL]) -> [u
     seal(&mut frame);
     frame
 }
+// Timing is requested only after a versioned Hello on the same pair.
+// Discovery stays byte-for-byte compatible. Reply tags prevent a late
+// legacy image (0xff padding) from being interpreted as a long hold.
+pub fn request_timing<const N: usize>(mut f: [u8; N], timed: bool) -> [u8; N] {
+    if timed {
+        f[1] |= 4;
+        seal(&mut f);
+    }
+    f
+}
+pub fn mark_timing<const N: usize>(mut f: [u8; N], timed: bool) -> [u8; N] {
+    if timed {
+        f[0] |= 0x80;
+        seal(&mut f);
+    }
+    f
+}
 pub fn read_query<const N: usize>(frame: &[u8; N], cookie: u16) -> Option<(u16, bool)> {
     if !matches!(N, QUERY | LONG_QUERY)
         || cookie == 0
         || frame[0] != QUERY_TAG
-        || frame[1] >> 1 != u8::from(N == LONG_QUERY)
+        || (frame[1] & !4) >> 1 != u8::from(N == LONG_QUERY)
         || !valid(frame)
     {
         return None;
@@ -113,8 +130,12 @@ pub fn long_reply(id: u16, snap: Snapshot, payload: [u8; CONTROL]) -> [u8; LONG_
     f
 }
 pub fn read_reply<const N: usize>(f: &[u8; N], id: u16, cookie: u16) -> Option<Snapshot> {
+    read_image(f, id, cookie, false)
+}
+pub fn read_image<const N: usize>(f: &[u8; N], id: u16, cookie: u16, timed: bool) -> Option<Snapshot> {
     if !matches!(N, REPLY | LONG_REPLY)
-        || f[0] != REPLY_TAG | u8::from(N == LONG_REPLY)
+        || (timed && cookie == 0)
+        || f[0] != REPLY_TAG | u8::from(N == LONG_REPLY) | if timed { 0x80 } else { 0 }
         || f[1..3] != id.to_le_bytes()
         || !valid(f)
     {
@@ -128,7 +149,7 @@ pub fn read_reply<const N: usize>(f: &[u8; N], id: u16, cookie: u16) -> Option<S
     let keys = u32::from_le_bytes(f[5..9].try_into().ok()?);
     let history: [u8; 8] = f[11..19].try_into().ok()?;
     // The encoder cannot be held clockwise and counterclockwise together.
-    if keys >> 30 == 3 || history.iter().any(|&v| v > 31 && v != 255) {
+    if keys >> 30 == 3 || (!timed && history.iter().any(|&v| v > 31 && v != 255)) {
         return None;
     }
     Some((seq, keys, received, history))

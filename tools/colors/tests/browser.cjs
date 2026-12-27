@@ -13,7 +13,7 @@ const path=require('node:path');
    server.stdout.once('data',d=>resolve(d.toString().split(' ')[1]));
   });
   browser=await chromium.launch({channel:process.env.BROWSER_CHANNEL||'chrome',headless:true});
-  const page=await browser.newPage();page.setDefaultTimeout(5000);
+  const context=await browser.newContext();const page=await context.newPage();page.setDefaultTimeout(5000);
   const errors=[];page.on('pageerror',e=>errors.push(e.message));
   await page.addInitScript(()=>{
     class Keyboard extends EventTarget {
@@ -34,7 +34,7 @@ const path=require('node:path');
         else if(op===184||op===185){r.set([1,5,99],2);if(op===185)r[26]=1;}
         else if(op===186){
           if(!r[2])r[27]=1;
-          else if(r[2]===253){r[3]=49;r[4]=12;}
+          else if(r[2]===253){r[3]=49;r[4]=12;r.set([53,24,10,0,45,0,1,1],23);}
           else if(r[2]===254)view.setUint32(3,window.noWire?0:70000,true);
           else{r[30]=1;if(r[2]>=3)view.setUint32(4,10,true);}
         }else if(![169,171].includes(op))throw Error('unexpected write '+op);
@@ -66,6 +66,21 @@ const path=require('node:path');
   await page.click('#tab-link');
   assert(await page.isDisabled('#save'));
   assert.match(await page.textContent('#link-info'),/70000/);
+  assert.match(await page.textContent('#link-info'),/RIGHT OLED FPS 24.*10 ms/);
+  assert.match(await page.textContent('#link-info'),/45 ms.*257/);
+  // Hold the real same-origin Web Lock from a second tab during a status read.
+  const other=await page.context().newPage();
+  await other.goto(url);
+  await other.evaluate(()=>new Promise(ready=>{
+    navigator.locks.request('pandakb-colors-hid',()=>new Promise(release=>{
+      window.releaseUSB=release;ready();
+    }));
+  }));
+  await page.click('#link-refresh');
+  await page.waitForFunction(()=>/другой вкладкой|Another Colors tab/.test(document.querySelector('#status').textContent));
+  assert(!(await page.isDisabled('#disconnect')));
+  await other.evaluate(()=>window.releaseUSB());
+  await other.close();
   await page.evaluate(()=>window.noWire=true);
   await page.click('#link-refresh');
   await page.waitForFunction(()=>document.querySelector('#link-result').dataset.live==='false');

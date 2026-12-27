@@ -125,14 +125,14 @@ impl Keyboard<'_> {
         event_time: Instant,
     ) -> Option<KeyAction> {
         if let Some(i) = self.cancelled_chord.iter().position(|p| *p == event.pos) {
-            if !event.pressed || !event.resync {
+            if !event.pressed || !event.resync() {
                 self.cancelled_chord.swap_remove(i);
             }
-            if !event.pressed || event.resync {
+            if !event.pressed || event.resync() {
                 return None;
             }
         }
-        if event.resync {
+        if event.resync() {
             // Snapshots restore levels, never edges. Cancel unfinished chords
             // containing this source, leaving unrelated waiting keys alone.
             self.keymap.with_combos_mut(|cs| {
@@ -183,7 +183,7 @@ impl Keyboard<'_> {
                 return None;
             }
         }
-        if event.resync && event.pressed {
+        if event.resync() && event.pressed {
             return Some(*key_action);
         }
         // Combo idle cooldown: skip combo recording if within idle window
@@ -316,7 +316,7 @@ impl Keyboard<'_> {
                         // Losing just the first member also invalidates any
                         // release command when the last member comes up later.
                         let mut up = ownership::combo_event(id, false);
-                        up.resync = interrupted;
+                        up.set_resync(interrupted);
                         let saved = self.resync_active;
                         self.resync_active |= interrupted;
                         if interrupted && output.is_morse() {
@@ -333,7 +333,7 @@ impl Keyboard<'_> {
             }
 
             // When no key is updated(the combo is interruptted), or a key is released,
-            if !event.resync
+            if !event.resync()
                 && (event.pressed
                     || self
                         .held_buffer

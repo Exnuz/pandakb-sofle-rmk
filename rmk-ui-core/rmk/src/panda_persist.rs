@@ -352,9 +352,8 @@ async fn write_lighting(
             SAVED_SETTINGS.lock(|baseline| baseline.set(*tail));
         }
     }
-    if colors::REVISION.load(Relaxed) == rev {
-        LAST_RGB.lock(|v| v.set(Some(rev)));
-    }
+    let cached = record::committed_rgb_revision(rev, colors::REVISION.load(Relaxed), legacy);
+    LAST_RGB.lock(|v| v.set(cached));
     if rgb_only {
         crate::panda_system::rgb_saved(rev);
     }

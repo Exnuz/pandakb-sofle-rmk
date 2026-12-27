@@ -247,6 +247,12 @@ export function attachLink(root,session,run,notify,monitor,board,remember){
     lines.push('BLE RTT '+(d.ble?d.ble+' ms':'—')+'   MAX '+(d.maxBle?d.maxBle+' ms':'—')+'   TRRS MAX '+(d.maxWire?(d.maxWire/1000).toFixed(1)+' ms':'—'),
       (language==='ru'?'Очередь MAX ':'Queue MAX ')+d.depth+'/64   '+(language==='ru'?'Восстановлено ':'Repaired ')+d.repairs+'   '+(language==='ru'?'Смен пути ':'Switches ')+d.switches+'   Live gaps ~'+d.gaps);
   }
+  if(m.display){
+    const d=m.display,ru=language==='ru';
+    const ms=value=>value==null?'—':value+' ms';
+    lines.push('RIGHT OLED FPS '+(d.fps??'—')+'   '+(ru?'Возраст':'Age')+' '+ms(d.ageMs),
+      (ru?'Первая синхронизация':'Initial sync')+' '+ms(d.initialSyncMs)+'   '+(ru?'Переполнения':'Queue overflows')+' '+d.overflows);
+  }
   el('link-info').textContent=lines.join('\n');
   const g=el('link-graph').getContext('2d');g.fillStyle='#101822';g.fillRect(0,0,650,76);
   samples.forEach((q,i)=>{g.fillStyle=q==null?'#62778a':q>=80?'#43d9b8':'#f3af54';const h=q==null?2:2+q*.68;g.fillRect(5+i*10.65,73-h,8,h);});

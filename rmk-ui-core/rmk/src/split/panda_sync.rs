@@ -530,8 +530,8 @@ pub fn stats_visible_key(
     value: u32,
     fields: [u32; 14],
     fingers: [u32; 10],
-) -> [u32; 18] {
-    let mut key = [0; 18];
+) -> [u32; 13] {
+    let mut key = [0; 13];
     key[0] = page as u32;
     key[1] = award as u32;
     key[2] = value;
@@ -547,4 +547,55 @@ pub fn stats_visible_key(
         _ => {}
     }
     key
+}
+
+// Each control session owns one outstanding initial snapshot. The challenge
+// changes on every retry. A late echo cannot confirm another session.
+#[derive(Default)]
+pub struct UiSync {
+    first: Option<u64>,
+    sent: u64,
+    token: u32,
+    ready: bool,
+}
+impl UiSync {
+    pub fn due(&self, now: u64) -> bool {
+        !self.ready && self.first.is_some() && now.wrapping_sub(self.sent) >= 200
+    }
+    pub fn sent(&mut self, now: u64, token: u32) {
+        self.first.get_or_insert(now);
+        self.sent = now;
+        self.token = token;
+    }
+    pub fn accept(&mut self, now: u64, token: u32) -> Option<(Option<u16>, u16)> {
+        let start = self.first?;
+        let elapsed = now.wrapping_sub(self.sent);
+        if token == 0 || token != self.token || elapsed > 2000 {
+            return None;
+        }
+        self.token = 0;
+        let latency = (!self.ready).then(|| now.wrapping_sub(start).min(65534) as u16);
+        self.ready = true;
+        Some((latency, elapsed.max(1) as u16))
+    }
+    pub fn request(&self, now: u64) -> bool {
+        self.first.is_none() || self.due(now)
+    }
+}
+
+pub fn live_delay(normal: u64, remaining: u32) -> u64 {
+    if remaining == 0 {
+        normal
+    } else {
+        normal.min(remaining.into())
+    }
+}
+pub fn stats_period(page: u8, live: bool, active: bool) -> u64 {
+    if !active {
+        500
+    } else if page == 0 && live {
+        250
+    } else {
+        100
+    }
 }

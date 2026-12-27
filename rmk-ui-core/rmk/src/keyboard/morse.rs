@@ -126,15 +126,23 @@ impl<'a> Keyboard<'a> {
                 debug!("Releasing morse key: {:?}", k);
                 match k.state {
                     KeyState::Pressed(pattern) => {
-                        let released_time = Instant::now(); // TODO? It would be better if the event would carry the real timestamp of the release event!
+                        let released_time = Instant::now();
 
                         // A delayed confirmation may have moved the retry deadline.
-                        let threshold = k.press_time + Self::morse_timeout(self.keymap, &k.action, true);
-                        let hold = released_time >= threshold;
+                        let timeout = Self::morse_timeout(self.keymap, &k.action, true);
+                        let threshold = k.press_time + timeout;
+                        // A validated RIGHT up may arrive before the first
+                        // post-threshold heartbeat, or with a repaired down.
+                        // Never use reconstructed snapshot levels as timing.
+                        let source = event.duration()
+                            .filter(|_| !k.event.resync())
+                            .filter(|&ms| ms < 4094 || timeout <= Duration::from_millis(4094))
+                            .map(|ms| Duration::from_millis(u64::from(ms)));
+                        let hold = source.map_or(released_time >= threshold, |span| span >= timeout);
                         // Recovery can deliver the up late. Without a physical
                         // level confirmed across the threshold, neither replay
                         // a tap nor infer a menu/hold command from that delay.
-                        if hold && !Self::confirmed_since(k, threshold) {
+                        if hold && source.is_none() && !Self::confirmed_since(k, threshold) {
                             self.held_buffer.remove(event.pos);
                             if !self.has_unresolved_morse_key() {
                                 self.fire_held_non_morse_keys().await;
@@ -238,7 +246,7 @@ impl<'a> Keyboard<'a> {
                     KeyState::Holding(pattern) => {
                         // The try_predict_final_action => None is already decided, when we entered in Holding mode
                         // So, just expect a possible longer morse pattern (or idle timeout), update the state
-                        let released_time = Instant::now(); // TODO? It would be better if the event would carry the real timestamp of the release event!
+                        let released_time = Instant::now();
                         k.state = KeyState::Released(pattern);
                         // Use current release time for `IdleAfterTap` state
                         k.press_time = released_time; // Use release time as the "press_time"
