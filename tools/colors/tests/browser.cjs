@@ -30,10 +30,11 @@ const path=require('node:path');
         else if(op===179){view.setUint16(30,2,true);r.set([0,0,0,128,1,0,0,0,0,1,1,1,0,0,0,0,1,1,0,255,0,1,2,3,4,5,6,7],2);}
         else if(op===174)view.setUint32(3,3119611764,true);
         else if(op===188&&view.getUint16(2,true)===2)window.legacyCount=(window.legacyCount||0)+1;
-        else if(op===182)r.set([0,3,1,100,100,100,100,0,0,1,45,2,0,1],2);
+        else if(op===182)r.set([0,3,1,100,100,100,100,0,0,1,45,2,0,1,49,0,0],2);
         else if(op===184||op===185){r.set([1,5,99],2);if(op===185)r[26]=1;}
         else if(op===186){
           if(!r[2])r[27]=1;
+          else if(r[2]===253){r[3]=49;r[4]=12;}
           else if(r[2]===254)view.setUint32(3,window.noWire?0:70000,true);
           else{r[30]=1;if(r[2]>=3)view.setUint32(4,10,true);}
         }else if(![169,171].includes(op))throw Error('unexpected write '+op);
@@ -75,6 +76,12 @@ const path=require('node:path');
   await page.waitForFunction(()=>document.querySelector('#link-result').dataset.live==='true');
   await page.click('#link-activity');await page.waitForSelector('#link-heat span');
   assert.equal(await page.locator('#link-heat span').count(),60);
+  assert.match(await page.textContent('#link-info'),/12\/64/);
+  await page.selectOption('#link-12','1');
+  await page.selectOption('#link-18','3');
+  await page.click('#undo');assert.equal(await page.inputValue('#link-18'),'0');
+  await page.click('#redo');assert.equal(await page.inputValue('#link-18'),'3');
+  assert.equal(await page.inputValue('#link-12'),'1');
   await page.selectOption('#link-0','2');
   assert.match(await page.textContent('#link-result'),/Auto/);
   await page.click('#undo');assert.equal(await page.inputValue('#link-0'),'0');

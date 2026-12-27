@@ -35,6 +35,7 @@ static SAVED_EXTRA: embassy_sync::blocking_mutex::Mutex<crate::RawMutex, Cell<Op
 pub(crate) fn saved_extra() -> Option<[u8; 28]> {
     SAVED_EXTRA.lock(|v| v.get())
 }
+static SAVED_DISPLAY: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
 enum SaveKind {
     All(u16, u32, bool),
     Checked(u32),
@@ -109,6 +110,7 @@ fn snapshot(buf: &mut [u8; 4096], rgb_only: bool, legacy: bool) {
         }
     }
     record::seal_lighting_tail(buf, &state);
+    record::pack_display(buf, if rgb_only { SAVED_DISPLAY.load(Relaxed) } else { crate::panda_link::display_options() });
     if rgb_only {
         if let Some(extra) = saved_extra() {
             record::pack_extra(buf, &extra);
@@ -124,6 +126,9 @@ fn snapshot(buf: &mut [u8; 4096], rgb_only: bool, legacy: bool) {
 fn restore(buf: &[u8; 4096]) {
     let mut n = 16;
     SAVED_EXTRA.lock(|v| v.set(record::unpack_extra(buf)));
+    let display = record::unpack_display(buf);
+    SAVED_DISPLAY.store(display, Relaxed);
+    crate::panda_link::restore_display(display);
     let mut changed = false;
     for data in [&colors::BASE[..], &colors::BLINK[..], &colors::FLAGS[..]] {
         for v in data {
@@ -329,7 +334,8 @@ async fn write_lighting(
         if read_pair(&mut flash, BASE, &mut old, &mut buf, 1).await
             && let Some(page) = record::LIGHTING.latest(&old.0, &buf.0)
         {
-            SAVED_EXTRA.lock(|v| v.set(record::unpack_extra(page)));
+            SAVED_DISPLAY.store(record::unpack_display(page), Relaxed);
+        SAVED_EXTRA.lock(|v| v.set(record::unpack_extra(page)));
             if let Some(tail) = record::lighting_tail(page) {
                 if tail[30] >= 0xad {
                     SAVED_SETTINGS.lock(|v| v.set(*tail));
@@ -339,6 +345,7 @@ async fn write_lighting(
         return false;
     }
     if !rgb_only {
+        SAVED_DISPLAY.store(record::unpack_display(&buf.0), Relaxed);
         SAVED_EXTRA.lock(|v| v.set(record::unpack_extra(&buf.0)));
         crate::panda_stats::settings_committed();
         if let Some(tail) = record::lighting_tail(&buf.0) {

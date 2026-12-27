@@ -162,7 +162,7 @@ class ProvenanceTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, name):
                 release_environment({name: 'override'})
         env = release_environment({'PATH': 'path', 'CARGO_TARGET_DIR': 'build', 'DEFMT_LOG': 'trace'})
-        self.assertEqual(env['DEFMT_LOG'], 'error')
+        self.assertEqual(env['DEFMT_LOG'], 'off')
         self.assertEqual(env['RUSTC_WRAPPER'], '')
         self.assertEqual(env['RUSTC_WORKSPACE_WRAPPER'], '')
         self.assertEqual(env['CARGO_TARGET_DIR'], 'build')

@@ -1,12 +1,12 @@
 # Sofle RGB · RMK for nRF52840
 
-**RC9.44 local candidate** | [English](docs/RC9_44.md) | [Russian](docs/RC9_44_RU.md) | [Credits](ACKNOWLEDGEMENTS.md) | [Previous public RC9.5](https://github.com/Exnuz/pandakb-sofle-rmk/releases/tag/ui-rc9.5)
+**RC9.49 local candidate** | [English](docs/RC9_49.md) | [Russian](docs/RC9_49_RU.md) | [Credits](ACKNOWLEDGEMENTS.md) | [Previous public RC9.5](https://github.com/Exnuz/pandakb-sofle-rmk/releases/tag/ui-rc9.5)
 
 **Hardware testing pending.** Check the [board profile](docs/HARDWARE.md)
-before flashing. Use the matching RC9.44 UF2 for each role. Export the layout and all settings before updating.
+before flashing. Use the matching RC9.49 UF2 for each role. Export the layout and all settings before updating.
 The source ZIP is for building. Do not mix nRF52840 and RP2040 files.
 
-RC9.44 pairs a combined WPM chart on LEFT with a live view of 58 switches on RIGHT. Select Overview and the Speed page. The other statistics pages remain available.
+RC9.49 pairs a combined WPM chart on LEFT with a live view of 58 switches on RIGHT. Select Overview and page 0 on RIGHT. Colors lets you choose Live or Speed independently, tune short key flashes and change the WPM window. The other statistics pages remain available.
 
 RC9.40 spaced LEFT tiles one pixel apart and kept the RIGHT speed graph unchanged.
 
@@ -41,13 +41,13 @@ Experimental RMK firmware for the PandaKB Sofle with nice!nano v2–compatible n
 | Hardware | 2 EC11 encoders, 2 SSD1306 displays (128 × 32), 36 RGB LEDs per half |
 | Connectivity | BLE between halves with optional TRRS key transport, direct USB, 3 Bluetooth host profiles and an optional receiver |
 | Vial | 8 layers, encoder mapping, Tap Dance, combos and 8 configurable Key Overrides |
-| OLED | Battery status on both halves, layer and modifiers on the left, WPM and a 60 s graph on the right |
+| OLED | Battery status on both halves, combined WPM, history and modifiers on LEFT, Live or statistics on RIGHT |
 | RGB | Per-key and per-layer colors over WebHID, persistent settings, 10 brightness levels and 10 saturation levels for keyboard controls |
 | Navigation | NAV on layer 6 and MOUSE on layer 7 |
 
 ## Build and flash
 
-Install Rust with the `thumbv7em-none-eabihf` target, a host C compiler, Clang with libclang, `arm-none-eabi-objcopy` and Python 3.11+. RC9.44 is built with Rust 1.99.1.
+Install Rust with the `thumbv7em-none-eabihf` target, a host C compiler, Clang with libclang, `arm-none-eabi-objcopy` and Python 3.11+. RC9.49 is built with Rust 1.99.1.
 
 ```sh
 rustup target add thumbv7em-none-eabihf
@@ -68,20 +68,20 @@ Run `python tools/test_build_provenance.py` to check this safeguard.
 
 | Board | Firmware |
 | --- | --- |
-| Left half | `PandaKB_Sofle_LEFT_UI_RC9_44.uf2` |
-| Right half | `PandaKB_Sofle_RIGHT_UI_RC9_44.uf2` |
-| USB receiver | `PandaKB_Sofle_RECEIVER_UI_RC9_44.uf2` |
+| Left half | `PandaKB_Sofle_LEFT_UI_RC9_49.uf2` |
+| Right half | `PandaKB_Sofle_RIGHT_UI_RC9_49.uf2` |
+| USB receiver | `PandaKB_Sofle_RECEIVER_UI_RC9_49.uf2` |
 
 1. Back up your layout in Vial using **File → Save current layout**.
 2. Connect each board individually and double-press Reset to open the `NICENANO` drive.
 3. Copy the matching UF2 to the drive and reopen Vial after the keyboard restarts.
 
-For RC9.44, update all roles that you use together. Export your Vial layout and
+For RC9.49, update all roles that you use together. Export your Vial layout and
 color JSON before updating. See the [migration table](docs/MIGRATION.md).
 RC8.1 is the minimum color-capabilities protocol version, not the current
 recommended firmware. Existing RC8 storage identifiers and geometry are retained;
 upgrade persistence still requires the hardware checks in the recovery guide.
-`release/verification.json` describes historical RC8 tests, not RC9.44 acceptance.
+`release/verification.json` describes historical RC8 tests, not RC9.49 acceptance.
 
 ## Tools and verification
 

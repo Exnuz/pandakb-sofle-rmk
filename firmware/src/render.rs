@@ -145,6 +145,10 @@ pub struct SystemModel {
     pub diagnostics: Diagnostics,
     pub live_keys: u64,
     pub live_peak: u8,
+    /// HELD is the instantaneous count. Short visual pulses affect pixels only.
+    pub live_held: Option<u8>,
+    pub live_flags: u8,
+    pub waiting: bool,
     /// 0 = settled, 1..=16 is the remaining sweep across the link name.
     pub route_progress: u8,
     /// 0 use validated link, 1 BLE, 2 TRRS for the most recent key.
@@ -207,6 +211,9 @@ impl Default for SystemModel {
             diagnostics: Diagnostics::default(),
             live_keys: 0,
             live_peak: 0,
+            live_held: None,
+            live_flags: 3,
+            waiting: false,
             route_progress: 0,
             key_route: 0,
             control_ready: false,
@@ -309,6 +316,8 @@ pub fn frame_key(left: bool, m: &Model, s: &SystemModel, tick: u64) -> FrameKey 
     significant.stats = Stats::default();
     significant.live_keys = 0;
     significant.live_peak = 0;
+    significant.live_held = None;
+    significant.live_flags = 0;
     if m.page == 0 {
         // Voltage and remote battery are only shown on dedicated pages.
         significant.current = 0;
@@ -345,10 +354,20 @@ pub fn frame_key(left: bool, m: &Model, s: &SystemModel, tick: u64) -> FrameKey 
     }
     let show_tiles = left && m.page == 0 && screen != 2;
     let telemetry = m.page == 0 && !left && (s.split_connected || s.control_ready);
-    let award = telemetry && statistics::award_active(s);
-    let speed = screen == 1 || (telemetry && !award && s.stats.page == 0);
+    significant.waiting &= telemetry;
+    let award = telemetry && !s.waiting && statistics::award_active(s);
+    let speed = screen == 1 || (telemetry && !s.waiting && !award && s.stats.page == 0);
+    if screen == 1 {
+        significant.stats.autoscale = s.stats.autoscale;
+        significant.stats.marker = s.stats.marker;
+        if s.stats.marker {
+            significant.stats.best = s.stats.best;
+        }
+    }
     if telemetry {
-        if award {
+        if s.waiting {
+            significant.stats.page = if s.stats.page == 8 { 8 } else { 0 };
+        } else if award {
             significant.stats.award = s.stats.award;
             significant.stats.award_value = s.stats.award_value;
             significant.stats.total = s.stats.total;
@@ -372,7 +391,13 @@ pub fn frame_key(left: bool, m: &Model, s: &SystemModel, tick: u64) -> FrameKey 
                 }
                 8 => {
                     significant.live_keys = s.live_keys;
-                    significant.live_peak = s.live_peak;
+                    significant.live_flags = s.live_flags & 3;
+                    if s.live_flags & 1 != 0 {
+                        significant.live_held = s.live_held;
+                    }
+                    if s.live_flags & 2 != 0 {
+                        significant.live_peak = s.live_peak;
+                    }
                 }
                 7 => significant.stats.fingers = s.stats.fingers,
                 1 => {
@@ -531,14 +556,15 @@ impl Frame {
     }
     fn header(&mut self, m: &Model, s: &SystemModel) {
         // Keep both outer columns clear, even for TRRS alongside 100%.
-        let route = if s.wired_active && !(s.key_route == 1 && s.split_connected) {
-            "TRRS"
-        } else if s.split_connected {
-            "BLE"
-        } else {
-            "--"
-        };
-        self.text(route, 1, 1, 1, true);
+        let route =
+            match super::display_update::route(s.split_connected, s.wired_active, 0, s.key_route) {
+                2 => "TRRS",
+                1 => "BLE",
+                _ => "--",
+            };
+        if route != "--" || s.animation == 2 || s.route_progress & 4 == 0 {
+            self.text(route, 1, 1, 1, true);
+        }
         if s.route_progress > 0 {
             self.rect(1, 7, s.route_progress.min(16) as i16, 1, true);
         }
@@ -574,17 +600,30 @@ impl Frame {
         }
         self.pair(side, &text, y);
     }
-    fn compact(&mut self, m: &Model) {
-        self.center("WPM", 8, 1);
-        statistics::speed_digits(self, m.wpm, 14);
-        // Keep 15 peak buckets. A 50 WPM floor avoids amplifying idle noise.
+    fn compact(&mut self, m: &Model, stats: &Stats) {
+        self.center("WPM", 9, 1);
+        statistics::speed_digits(self, m.wpm, 15);
         let values = statistics::bars(m.history);
-        let maximum = values.iter().copied().max().unwrap_or(0);
-        let scale = u16::from(maximum.max(50)).div_ceil(10) * 10;
-        for (i, value) in values.iter().enumerate() {
-            let height = ((u16::from(*value) * 39 + scale / 2) / scale) as i16;
+        let scale = if stats.autoscale {
+            let maximum = values.iter().copied().max().unwrap_or(0);
+            u16::from(maximum.max(50)).div_ceil(10) * 10
+        } else {
+            graph_scale(m.history, m.wpm)
+        };
+        if stats.marker && stats.best != 0 {
+            let height = ((stats.best.min(scale) * 39 + scale / 2) / scale).max(1);
+            for x in (2..31).step_by(4) {
+                self.px(x, 75 - height as i16, true);
+            }
+        }
+        for (i, &value) in values.iter().enumerate() {
+            let x = 1 + i as i16 * 2;
+            let height = ((u16::from(value).min(scale) * 39 + scale / 2) / scale) as i16;
             if height != 0 {
-                self.rect(1 + i as i16 * 2, 75 - height, 1, height, true);
+                self.rect(x, 75 - height, 1, height, true);
+            }
+            if u16::from(value) > scale {
+                self.px(x + 1, 36, true);
             }
         }
         self.rect(1, 76, 30, 1, true);
@@ -658,11 +697,11 @@ impl Frame {
                 self.diagnostic(s);
                 return;
             }
-            1 => self.compact(m),
+            1 => self.compact(m, &s.stats),
             #[cfg(not(feature = "no-pet"))]
             _ => companion::draw(self, _key.pose),
             #[cfg(feature = "no-pet")]
-            _ => self.compact(m),
+            _ => self.compact(m, &s.stats),
         }
         let active = match m.layer {
             0 => 1,
@@ -959,7 +998,15 @@ impl Frame {
         } else if left {
             f.home_left(m, s, key);
         } else if s.split_connected || s.control_ready {
-            statistics::draw(&mut f, m, s);
+            if s.waiting {
+                if s.stats.page == 8 {
+                    f.center("LIVE", 10, 1);
+                    f.rect(1, 17, 30, 1, true);
+                }
+                f.center("WAIT", 59, 2);
+            } else {
+                statistics::draw(&mut f, m, s);
+            }
         } else {
             // A valid key path may precede the matching control snapshot.
             // Never display an old WPM, level or award as if it were current.
@@ -971,7 +1018,9 @@ impl Frame {
         }
         if m.page == 0
             && versions_differ(s)
-            && (left || ((s.split_connected || s.control_ready) && !statistics::award_active(s)))
+            && (left
+                || ((s.split_connected || s.control_ready)
+                    && (s.waiting || !statistics::award_active(s))))
         {
             if !left || s.diagnostics.screen() == 2 {
                 if !left && s.stats.page == 0 {

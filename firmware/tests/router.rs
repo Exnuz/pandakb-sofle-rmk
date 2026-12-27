@@ -330,3 +330,36 @@ fn repair_only_releases_previous_owners_after_new_host_and_mouse_motion() {
     assert!(matches!(&r,Report::KeyboardReport(r) if r.modifier==1 && r.keycodes==[0;6]));
     assert!(queue.is_empty());
 }
+
+#[path = "../../rmk-ui-core/rmk/src/ble/direct_repair.rs"]
+mod direct_repair;
+
+#[test]
+fn direct_ble_retries_levels_only_within_the_original_host() {
+    struct Fault(Vec<Report>);
+    impl HidWriterTrait for Fault {
+        type ReportType = Report;
+        async fn write_report(&mut self, r: &Report) -> Result<usize, ()> {
+            self.0.push(r.clone());
+            Err(())
+        }
+    }
+    let mut f = Fault(vec![]);
+    state::ROUTE.set(8);
+    for r in [key(0, 0), motion(1), Report::MediaKeyboardReport(MediaKeyboardReport { usage_id: 0 }),
+              Report::SystemControlReport(SystemControlReport { usage_id: 0 })] {
+        test_support::test_block_on(direct_repair::retry(&mut f, r, 8));
+    }
+    assert_eq!(f.0.len(), 8);
+    assert!(matches!(&f.0[0], Report::KeyboardReport(r) if r.modifier == 0 && r.keycodes == [0; 6]));
+    assert!(matches!(&f.0[2], Report::MouseReport(r) if (r.buttons,r.x,r.y,r.wheel,r.pan) == (1,0,0,0,0)));
+    for r in [Report::MediaKeyboardReport(MediaKeyboardReport { usage_id: 1 }),
+              Report::SystemControlReport(SystemControlReport { usage_id: 1 })] {
+        test_support::test_block_on(direct_repair::retry(&mut f, r, 8));
+    }
+    for generation in [9, 10] {
+        state::ROUTE.set(generation);
+        test_support::test_block_on(direct_repair::retry(&mut f, key(1, 4), 8));
+    }
+    assert_eq!(f.0.len(), 8);
+}

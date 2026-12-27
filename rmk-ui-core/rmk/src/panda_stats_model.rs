@@ -579,6 +579,9 @@ impl State {
         };
         self.revision = self.revision.wrapping_add(1);
     }
+    pub fn reset_peak(&mut self) {
+        self.live_peak = self.live_matrix().0.count_ones() as u8;
+    }
     pub fn live_matrix(&self) -> (u64, u8) {
         // Two 5x6 halves. Exclude the two encoder switches.
         (self.held & (0x1fff_ffff | (0x1fff_ffffu64 << 30)), self.live_peak)

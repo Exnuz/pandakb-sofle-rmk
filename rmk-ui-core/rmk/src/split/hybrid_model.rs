@@ -118,6 +118,11 @@ pub struct Router {
     pub wire_count: u32,
     pub radio_count: u16,
     pub route: u8,
+    route_at: u64,
+    observed_at: u64,
+    // Preserve the last accepted sequence across brief carrier loss.
+    // The full 16-bit ordering becomes ambiguous after a long separation.
+    fence_cookie: u16,
     frame: Frame,
     last: Option<u64>,
     gap_since: Option<u64>,
@@ -130,7 +135,7 @@ pub struct Router {
     handoff_until: u64,
     watchdog: bool,
     synced: bool,
-    queue: Deque<Edge, 64>,
+    queue: Deque<u8, 64>,
     delivered: u32,
 }
 impl Router {
@@ -141,6 +146,9 @@ impl Router {
             wire_count: 0,
             radio_count: 0,
             route: 0,
+            route_at: 0,
+            observed_at: 0,
+            fence_cookie: 0,
             frame: Frame { seq: 0, held: 0 },
             last: None,
             gap_since: None,
@@ -155,6 +163,15 @@ impl Router {
             synced: false,
             queue: Deque::new(),
             delivered: 0,
+        }
+    }
+    pub fn recent_route(&self, now: u64) -> u8 {
+        if now.saturating_sub(self.route_at) < 2000
+            && ((self.route == 1 && self.ble) || (self.route == 2 && self.active(now)))
+        {
+            self.route
+        } else {
+            0
         }
     }
     pub fn active(&self, now: u64) -> bool {
@@ -202,6 +219,7 @@ impl Router {
     }
     pub fn disconnect(&mut self, now: u64) {
         self.ble = false;
+        self.route = 0;
         self.replacement = None;
         self.tick(now);
     }
@@ -213,10 +231,12 @@ impl Router {
             self.last = None;
             self.qualified = false;
             self.candidate = None;
+            self.route = 0;
             self.cookie = cookie;
         }
     }
     pub fn disable_wire(&mut self, now: u64) {
+        self.route = 0;
         self.replacement = None;
         self.last = None;
         self.qualified = false;
@@ -243,13 +263,18 @@ impl Router {
             self.last = None;
             self.qualified = false;
             self.cookie = cookie;
-        } else if self.synced && self.active(now) && snap.seq.wrapping_sub(self.frame.seq) >= 0x8000
+            self.route = 0;
+        } else if self.fence_cookie == cookie
+            && (self.active(now) || self.confirmed_at.is_some_and(|t| now.saturating_sub(t) < 5000))
+            && snap.seq.wrapping_sub(self.frame.seq) >= 0x8000
         {
-            // Live wire may have overtaken the queued Hello image.
+            // A queued Hello may arrive after the 100 ms wire lease.
+            // Keep the accepted sequence even after releasing a timed-out hold.
             self.ble = true;
             return;
         }
         self.ble = true;
+        self.fence_cookie = cookie;
         self.confirmed_at = Some(now);
         self.synced = true;
         self.reconcile(snap.held);
@@ -278,6 +303,7 @@ impl Router {
         if !self.ble || !valid(snap.held) || snap.seq.wrapping_sub(self.frame.seq) >= 0x8000 {
             return;
         }
+        self.observed_at = now;
         if !self.synced {
             self.reconcile(snap.held);
             self.frame.seq = snap.seq;
@@ -315,6 +341,8 @@ impl Router {
             if mask != snap.held {
                 return;
             }
+            #[cfg(target_arch = "arm")]
+            if n > 1 { crate::panda_link::repaired((n - 1) as u16); }
             for &id in history[..n].iter().rev() {
                 self.toggle(id, false, false);
             }
@@ -362,9 +390,14 @@ impl Router {
             self.handoff_until = 0;
             self.watchdog = false;
         }
+        if !self.active(now) && self.route == 2 {
+            self.route = 0;
+        }
+        self.observed_at = now;
         let duplicate = self.synced && self.frame == snap;
         let first = self.frame.held == 0 && snap.held != 0;
         if self.merge_wire(now, cookie, snap, history) {
+            self.fence_cookie = cookie;
             self.replacement = None;
             self.confirmed_at = Some(now);
             if first && self.ble && self.watchdog {
@@ -420,6 +453,8 @@ impl Router {
                     return false;
                 }
                 self.reconcile(base.held);
+                #[cfg(target_arch = "arm")]
+                if count > 1 { crate::panda_link::repaired((count - 1) as u16); }
                 for &id in history[..count].iter().rev() {
                     self.toggle(id, false, true);
                 }
@@ -443,6 +478,8 @@ impl Router {
             self.reconcile(snap.held);
             self.synced = true;
         } else {
+            #[cfg(target_arch = "arm")]
+            if n > 1 { crate::panda_link::repaired((n - 1) as u16); }
             for &id in history[..n].iter().rev() {
                 self.toggle(id, false, true);
             }
@@ -464,6 +501,7 @@ impl Router {
         self.frame.held ^= 1 << id;
         let down = self.frame.held & (1 << id) != 0;
         if !recovery && down {
+            self.route_at = self.observed_at;
             self.route = if wire { 2 } else { 1 };
             if id < 30 && !wire {
                 self.radio_count = self.radio_count.wrapping_add(1);
@@ -472,15 +510,15 @@ impl Router {
         if wire && down && id < 30 {
             self.wire_count = self.wire_count.saturating_add(1);
         }
-        if self
-            .queue
-            .push_back(Edge {
-                id,
-                down,
-                resync: recovery,
-            })
-            .is_err()
+        // The source is always one of 32 physical switches/encoder directions.
+        // Store edge flags in unused bits instead of allocating a bool per flag.
+        let packed = id | ((down as u8) << 5) | ((recovery as u8) << 6);
+        #[cfg(target_arch = "arm")]
         {
+            if recovery { crate::panda_link::repaired(1); }
+            crate::panda_link::queue_depth((self.queue.len() + 1).min(64));
+        }
+        if self.queue.push_back(packed).is_err() {
             // Bounded overload recovery: reconcile against the last dispatched state.
             let goal = self.frame.held;
             self.queue.clear();
@@ -489,11 +527,46 @@ impl Router {
         }
     }
     pub fn pop(&mut self) -> Option<Edge> {
-        let edge = self.queue.pop_front()?;
+        let packed = self.queue.pop_front()?;
+        let edge = Edge { id: packed & 31, down: packed & 32 != 0, resync: packed & 64 != 0 };
         self.delivered ^= 1 << edge.id;
         Some(edge)
     }
     pub fn pending(&self) -> bool {
         !self.queue.is_empty()
+    }
+}
+
+/// The radio peer must have been observed on this host *before* going
+/// offline. A new baseline cannot retroactively authorize an offline tap.
+/// Permit at most one marker in the keyboard queue. Never replace its owner.
+#[derive(Default)]
+pub(super) struct WakeGate {
+    previous: Option<(u16, u32)>,
+    pending: Option<(u16, u32)>,
+}
+impl WakeGate {
+    pub const fn new() -> Self {
+        Self { previous: None, pending: None }
+    }
+    pub fn observe(&mut self, peer: u16, generation: u32) -> bool {
+        let session = (peer, generation);
+        self.previous.replace(session) == Some(session) && peer != 0
+    }
+    pub fn reserve(&mut self, generation: u32) -> bool {
+        if self.pending.is_some() || !self.previous.is_some_and(|(_, g)| g == generation) {
+            return false;
+        }
+        self.pending = self.previous;
+        true
+    }
+    pub fn consume(&mut self, peer: u16, generation: u32) -> bool {
+        self.pending.take() == Some((peer, generation)) && peer != 0
+    }
+    pub fn disconnect(&mut self) {
+        if self.pending.is_some() {
+            // Keep the reservation until the old FIFO marker is drained.
+            self.pending = Some((0, 0));
+        }
     }
 }

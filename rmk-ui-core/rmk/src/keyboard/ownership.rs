@@ -137,3 +137,36 @@ pub(crate) fn release_slot(
         .zip(codes)
         .position(|(owner, held)| owner.is_some_and(|e| e.pos == release.pos) && *held == code)
 }
+
+/// HID consumer/system reports carry a single usage. Same-usage owners
+/// share the level. A different usage replaces it permanently, since
+/// restoring Play, Mute or Power would trigger another command.
+#[derive(Default)]
+pub(crate) struct UsageOwners {
+    usage: u16,
+    owners: heapless::Vec<crate::event::KeyboardEventPos, 8>,
+}
+impl UsageOwners {
+    pub fn update(&mut self, e: crate::event::KeyboardEvent, usage: u16, recovery: bool) -> Option<u16> {
+        if e.pressed {
+            if recovery || e.resync || self.owners.contains(&e.pos) {
+                return None;
+            }
+            let changed = self.usage != usage;
+            if changed {
+                self.owners.clear();
+                self.usage = usage;
+            }
+            self.owners.push(e.pos).ok()?;
+            changed.then_some(usage)
+        } else {
+            let i = self.owners.iter().position(|pos| *pos == e.pos)?;
+            self.owners.swap_remove(i);
+            if !self.owners.is_empty() {
+                return None;
+            }
+            self.usage = 0;
+            Some(0)
+        }
+    }
+}

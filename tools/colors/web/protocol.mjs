@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) Exnuz and contributors
-import {validateLink,decodeLink} from './link.mjs';
+import {validateLink,decodeLink,decodeDisplay,encodeDisplay} from './link.mjs';
 import {validateSlots,validateSystem} from './extended.mjs';
 export const profiles = {
   qmk: { name: 'RP2040 / QMK COLORS RC1.1+', vid: 0xfc32, pids: [0x0287], uid: '05cd9f8af4dfdeb2', map: 'pandakb-sofle-rgb-72-v1' },
@@ -350,12 +350,19 @@ export class Colors {
   async linkRequest(){
     if(!this.capability?.link)throw new Error('Requires RC9.20');
     const r=await this.transport.exchange([2,0xb6],r=>r[0]===2&&r[1]===0xb6);
-    return {values:validateLink(Array.from(r.slice(2,13))),revision:r[13]|r[14]<<8,ready:r[15]===1};
+    const values=Array.from(r.slice(2,13));
+    if(r[16]===49)values.push(...decodeDisplay(r[17]|r[18]<<8));
+    return {values:validateLink(values),revision:r[13]|r[14]<<8,ready:r[15]===1};
   }
   async metricsRequest(){
     const read=cmd=>this.transport.exchange([2,cmd],r=>r[0]===2&&r[1]===cmd);
     const metrics=await read(0xb8), faults=await read(0xb9);
     this.linkStats=decodeLink(metrics,faults);
+    if(this.linkSettings?.length===19){
+      const p=await this.transport.exchange([2,0xba,253],r=>r[0]===2&&r[1]===0xba&&r[2]===253&&r[3]===49);
+      const n=i=>p[i]|p[i+1]<<8;
+      this.linkStats.live={depth:p[4],repairs:u32(p,5),switches:u32(p,9),maxWire:n(13),maxBle:n(15),ble:n(17),gaps:u32(p,19)};
+    }
     if(faults[26]===1){
       const p=await this.transport.exchange([2,0xba,254],r=>r[0]===2&&r[1]===0xba&&r[2]===254);
       this.linkStats.frames=Object.fromEntries(['physical','accepted','duplicate','rejected','fallback','errors','pending'].map((k,i)=>[k,u32(p,3+i*4)]));
@@ -408,13 +415,28 @@ export class Colors {
       await this.statusRequest();await this.refreshLinkSettings();await this.metricsRequest();
     });
   }
+  async resetPeak(){
+    if(this.linkSettings?.length!==19)throw new Error('Requires RC9.49');
+    return this.operation('reset-peak','none',async()=>{
+      this.requireBaseline();
+      const old=await this.linkRequest();
+      if(!old.ready||!sameProject(old.values,this.linkSettings))throw new SettingsConflict('Read link settings again.');
+      const bytes=[2,0xb7,...old.values.slice(0,11),old.revision&255,old.revision>>>8,0,49,0,0,1];
+      await this.transport.exchange(bytes,echoOf(bytes));
+    });
+  }
   async previewLink(next){
-    const values=validateLink(next);
+    let values=validateLink(next);
+    if(values.length===19&&this.linkSettings?.length!==19)throw new Error('Requires RC9.49');
+    if(values.length===11&&this.linkSettings?.length===19)values.push(...this.linkSettings.slice(11));
     if(this.capability?.link!==2&&(values[1]>2||values[10]!==1))throw new Error('These settings need RC9.26');
     return this.operation('link-preview','read-back',async()=>{
       this.requireBaseline();const old=await this.linkRequest();
       if(!old.ready||!sameProject(old.values,this.linkSettings))throw new SettingsConflict('Link settings changed or unavailable. Read the device again.');
-      const bytes=[2,0xb7,...values,old.revision&255,old.revision>>>8];
+      const bytes=[2,0xb7,...values.slice(0,11),old.revision&255,old.revision>>>8];
+      if(values.length===19){
+        const bits=encodeDisplay(values);bytes.push(0,49,bits&255,bits>>>8);
+      }
       await this.transport.exchange(bytes,echoOf(bytes));
       const actual=await this.linkRequest();
       if(!sameProject(actual.values,values))throw new Error('Link settings did not match.');

@@ -18,7 +18,7 @@ pub(crate) fn current_wpm() -> u16 {
 /// Processor to estimate typing speed in words per minute (WPM)
 pub struct WpmProcessor {
     wpm: u16,
-    estimator: crate::panda_wpm::Estimator,
+    epoch: u32,
 }
 
 impl Default for WpmProcessor {
@@ -31,18 +31,20 @@ impl WpmProcessor {
     pub fn new() -> Self {
         Self {
             wpm: 0,
-            estimator: crate::panda_wpm::Estimator::new(),
+            epoch: 0,
         }
     }
 
     fn poll(&mut self) {
-        crate::panda_stats::tick(embassy_time::Instant::now().as_millis() as u32);
-        let avg_wpm = self.estimator.sample(crate::panda_wpm::take());
-
-        if avg_wpm != self.wpm {
+        let now = embassy_time::Instant::now().as_millis();
+        crate::panda_stats::tick(now as u32);
+        let epoch = crate::panda_stats::reset_epoch();
+        let avg_wpm = crate::panda_wpm::sample_ui(now, epoch, crate::panda_prefs::typing().0, &crate::panda_ui::WPM);
+        if avg_wpm != self.wpm || self.epoch != epoch {
+            self.epoch = epoch;
             self.wpm = avg_wpm;
             CURRENT_WPM.store(self.wpm, Ordering::Relaxed);
-            publish_event(WpmUpdateEvent::new(self.wpm));
+            publish_event(WpmUpdateEvent(self.wpm));
         }
     }
 }
@@ -51,9 +53,12 @@ impl WpmProcessor {
 // switch transition is necessary, only a clock for the rolling window.
 impl Runnable for WpmProcessor {
     async fn run(&mut self) -> ! {
-        let mut clock = embassy_time::Ticker::every(embassy_time::Duration::from_millis(250));
+        use crate::panda_wpm::PERIOD;
+        use embassy_time::{Instant, Timer};
         loop {
-            clock.next().await;
+            // Registration owns timestamps. Skip missed ticks after a stall.
+            let next = (Instant::now().as_millis() / PERIOD + 1) * PERIOD;
+            Timer::at(Instant::from_millis(next)).await;
             self.poll();
         }
     }

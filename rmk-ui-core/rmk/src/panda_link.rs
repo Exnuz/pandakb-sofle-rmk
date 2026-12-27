@@ -146,9 +146,28 @@ pub fn policy() -> u8 {
 pub fn transition_ms() -> u16 {
     [100, 0, 50, 150, 200, 300][usize::from(get(10) >> 3)]
 }
+// Separate from link policy so older clients may still edit B7 safely.
+static DISPLAY_OPTIONS: AtomicU16 = AtomicU16::new(0);
+pub fn display_options() -> u16 {
+    DISPLAY_OPTIONS.load(Relaxed)
+}
+pub fn restore_display(v: u16) {
+    if v < 4096 && v & 3 != 3 {
+        DISPLAY_OPTIONS.store(v, Relaxed);
+    }
+}
+static OLED_CHANGE: AtomicBool = AtomicBool::new(false);
+pub fn take_oled_change() -> bool {
+    OLED_CHANGE.swap(false, Relaxed)
+}
+pub(crate) static REPORT_WAKE: embassy_sync::signal::Signal<crate::RawMutex, ()> =
+    embassy_sync::signal::Signal::new();
 static OLED: AtomicBool = AtomicBool::new(true);
 pub fn set_oled_visible(v: bool) {
-    OLED.store(v, Relaxed);
+    if OLED.swap(v, Relaxed) != v {
+        OLED_CHANGE.store(true, Relaxed);
+        REPORT_WAKE.signal(());
+    }
 }
 pub fn peer_fresh() -> bool {
     fresh()
@@ -223,6 +242,8 @@ fn fresh() -> bool {
 }
 /// A new HELLO may precede the first telemetry frame after reconnect.
 pub fn forget_peer() {
+    PING_ACTIVE.store(false, Relaxed);
+    BLE_MS.store(0, Relaxed);
     SEEN.store(false, Relaxed);
     PEER.store(0, Relaxed);
     REMOTE_RGB.store(255, Relaxed);
@@ -314,6 +335,55 @@ pub fn battery_adc(raw: u16) -> u8 {
     FILTER.store(filtered, Relaxed);
     percent(left).unwrap_or(0)
 }
+// Cumulative transport diagnostics, never store characters or positions.
+static DEPTH: AtomicU8 = AtomicU8::new(0);
+static MISSED: AtomicU32 = AtomicU32::new(0);
+pub(crate) fn missed(n: u16) {
+    let _ = MISSED.try_update(Relaxed, Relaxed, |v| Some(v.saturating_add(n.into())));
+}
+static REPAIRS: AtomicU32 = AtomicU32::new(0);
+static SWITCHES: AtomicU32 = AtomicU32::new(0);
+static ROUTE: AtomicU8 = AtomicU8::new(0);
+static MAX_WIRE: AtomicU16 = AtomicU16::new(0);
+static PING: AtomicU32 = AtomicU32::new(0);
+static PING_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PROBE: AtomicBool = AtomicBool::new(false);
+static BLE_MS: AtomicU16 = AtomicU16::new(0);
+static MAX_BLE: AtomicU16 = AtomicU16::new(0);
+pub fn queue_depth(n: usize) {
+    DEPTH.fetch_max(n.min(255) as u8, Relaxed);
+}
+pub fn repaired(n: u16) {
+    let _ = REPAIRS.try_update(Relaxed, Relaxed, |v| Some(v.saturating_add(n.into())));
+}
+pub(crate) fn report_route(route: u8) {
+    if route != 0 {
+        let old = ROUTE.swap(route, Relaxed);
+        if old != 0 && old != route {
+            increment(&SWITCHES);
+        }
+    }
+}
+pub(crate) fn probe() -> Option<u32> {
+    if !PROBE.swap(false, Relaxed) {
+        return None;
+    }
+    let stamp = now();
+    BLE_MS.store(0, Relaxed);
+    PING.store(stamp, Relaxed);
+    PING_ACTIVE.store(true, Relaxed);
+    Some(stamp)
+}
+pub(crate) fn ble_echo(stamp: u32) {
+    if stamp == PING.load(Relaxed) && PING_ACTIVE.swap(false, Relaxed) {
+        let elapsed = now().wrapping_sub(stamp);
+        if elapsed <= 2000 {
+            let ms = elapsed.max(1) as u16;
+            BLE_MS.store(ms, Relaxed);
+            MAX_BLE.fetch_max(ms, Relaxed);
+        }
+    }
+}
 pub fn sample(ok: bool, elapsed_us: u32, fault: u8) {
     if !ok && fault == 1 && matches!(WIRE.load(Relaxed), 0 | 3 | 5) {
         return;
@@ -334,6 +404,7 @@ pub fn sample(ok: bool, elapsed_us: u32, fault: u8) {
         Relaxed,
     );
     if ok {
+        MAX_WIRE.fetch_max(elapsed_us.min(65535) as u16, Relaxed);
         RTT.store(elapsed_us.min(65535) as u16, Relaxed);
     }
 }
@@ -395,7 +466,8 @@ pub fn report_frame() -> [u8; 8] {
     d[1] = u8::from(supply_usb())
         | (u8::from(VISIBLE.load(Relaxed)) << 1)
         | 8
-        | (u8::from(OLED.load(Relaxed)) << 2);
+        | (u8::from(OLED.load(Relaxed)) << 2)
+        | ((MISSED.load(Relaxed) as u8) << 4);
     d[2..4].copy_from_slice(&mv(false).to_le_bytes());
     d[4..6].copy_from_slice(&SCAN_MAX.load(Relaxed).to_le_bytes());
     d[6..8].copy_from_slice(&STACK.load(Relaxed).to_le_bytes());
@@ -412,6 +484,14 @@ pub fn receive_report(d: [u8; 8]) {
         _ => return,
     };
     REMOTE_RGB.store(rgb, Relaxed);
+    if d[1] & 8 != 0 {
+        // RIGHT advertises missing Live sequence count modulo 16 in the high nibble.
+        if fresh() {
+            missed(u16::from(
+                (d[1] >> 4).wrapping_sub(PEER.load(Relaxed) >> 4) & 15,
+            ));
+        }
+    }
     observe(d[1]);
     VOLTS[1].store(v, Relaxed);
     let level = if d[1] & 1 == 0 {
@@ -437,12 +517,33 @@ pub fn packet(req: &[u8; 32], out: &mut [u8; 32]) -> bool {
             out[2..13].copy_from_slice(&settings());
             out[13..15].copy_from_slice(&sys::SYS_REV.load(Relaxed).to_le_bytes());
             out[15] = READY.load(Relaxed) as u8;
+            out[16] = 49;
+            out[17..19].copy_from_slice(&display_options().to_le_bytes());
         }
         0xb7 => {
-            if apply(
-                req[2..13].try_into().unwrap(),
-                u16::from_le_bytes([req[13], req[14]]),
-            ) {
+            let opts = u16::from_le_bytes([req[17], req[18]]);
+            if req[16] == 49 && req[19] == 1 {
+                *out = *req;
+                if !READY.load(Relaxed)
+                    || sys::SYS_REV.load(Relaxed) != u16::from_le_bytes([req[13], req[14]])
+                {
+                    out[0] = 255;
+                } else {
+                    crate::panda_stats::reset_peak();
+                }
+                return true;
+            }
+            if (req[16] == 0 || (req[16] == 49 && opts < 4096 && opts & 3 != 3 && req[19] == 0))
+                && apply(
+                    req[2..13].try_into().unwrap(),
+                    u16::from_le_bytes([req[13], req[14]]),
+                )
+            {
+                if req[16] == 49 && display_options() != opts {
+                    restore_display(opts);
+                    sys::mark_dirty();
+                    ui::touch();
+                }
                 *out = *req
             } else {
                 *out = *req;
@@ -489,6 +590,22 @@ pub fn packet(req: &[u8; 32], out: &mut [u8; 32]) -> bool {
                         .min(65535) as u16;
                     out[start + 1..start + 3].copy_from_slice(&age.to_le_bytes());
                 }
+            } else if req[2] == 253 {
+                out[3] = 49;
+                out[4] = DEPTH.load(Relaxed);
+                out[5..9].copy_from_slice(&REPAIRS.load(Relaxed).to_le_bytes());
+                out[9..13].copy_from_slice(&SWITCHES.load(Relaxed).to_le_bytes());
+                out[13..15].copy_from_slice(&MAX_WIRE.load(Relaxed).to_le_bytes());
+                out[15..17].copy_from_slice(&MAX_BLE.load(Relaxed).to_le_bytes());
+                if crate::DIAGNOSTIC_SPLIT.load(Relaxed)
+                    && sys::RIGHT_VERSION.load(Relaxed) >= 0x0931
+                {
+                    if now().wrapping_sub(PING.load(Relaxed)) < 5000 {
+                        out[17..19].copy_from_slice(&BLE_MS.load(Relaxed).to_le_bytes());
+                    }
+                    PROBE.store(true, Relaxed);
+                }
+                out[19..23].copy_from_slice(&MISSED.load(Relaxed).to_le_bytes());
             } else if req[2] == 254 {
                 let accepted = COUNT[0].load(Relaxed);
                 let rejected = REJECTED.load(Relaxed);

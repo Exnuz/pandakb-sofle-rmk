@@ -1,4 +1,4 @@
-//! Standalone tests/preview of the actual RC9.44 renderer, without USB/BLE devices.
+//! Standalone tests/preview of the actual RC9.49 renderer, without USB/BLE devices.
 #![allow(dead_code, unexpected_cfgs)]
 extern crate self as embassy_time;
 pub struct Instant;
@@ -820,7 +820,7 @@ fn export_actual_framebuffer_preview() {
         examples.push((label, s, 0, 0, page, 100));
     }
     let mut html = String::from(
-        "<!doctype html><meta charset='utf-8'><title>RC9.44 actual framebuffer preview</title><style>body{background:#121720;color:#e8f1fa;font:14px system-ui;margin:28px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}.card{background:#1d2633;border-radius:12px;padding:12px}.pair{display:flex;gap:22px;justify-content:center}svg{width:96px;height:384px;border:6px solid #060a10;image-rendering:pixelated}h2{font-size:14px}</style><h1>RC9.44 · actual Rust framebuffer</h1><p>Top left shows the key path between halves (TRRS, BLE, or --). Bottom shows the host. HOST? means RIGHT awaits fresh status. Q is wire quality. MS is round-trip time in milliseconds. TR and BT count presses delivered by each path, ER counts errors. Default graph shows 15 × 4-second bars. Logical 32×128 view; hardware rotation is tested separately. No hardware connected.</p><div class='grid'>",
+        "<!doctype html><meta charset='utf-8'><title>RC9.49 actual framebuffer preview</title><style>body{background:#121720;color:#e8f1fa;font:14px system-ui;margin:28px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}.card{background:#1d2633;border-radius:12px;padding:12px}.pair{display:flex;gap:22px;justify-content:center}svg{width:96px;height:384px;border:6px solid #060a10;image-rendering:pixelated}h2{font-size:14px}</style><h1>RC9.49 · actual Rust framebuffer</h1><p>Top left shows the key path between halves (TRRS, BLE, or --). Bottom shows the host. HOST? means RIGHT awaits fresh status. Q is wire quality. MS is round-trip time in milliseconds. TR and BT count presses delivered by each path, ER counts errors. Default graph shows 15 × 4-second bars. Logical 32×128 view; hardware rotation is tested separately. No hardware connected.</p><div class='grid'>",
     );
     for (label, screen, event, page) in [
         ("Panda · cable connected", 0, 7, 0),
@@ -1092,6 +1092,7 @@ fn preview_913_and_event_frames() {
         sample.split_connected = event == 8;
         sample.right_battery = Some(76);
         sample.diagnostics = sample_diagnostics(screen);
+        sample.stats.autoscale = true;
         sample.stats.event = event;
         sample.stats.event_ms = 600;
         let mut m = model(&left_history);
@@ -1106,6 +1107,7 @@ fn preview_913_and_event_frames() {
         let mut sample = settings();
         sample.right_battery = Some(76);
         sample.diagnostics = sample_diagnostics(1);
+        sample.stats.autoscale = true;
         sample.diagnostics.usb[0] = usb;
         sample.diagnostics.mode = 2;
         if !usb {
@@ -1444,19 +1446,19 @@ fn compact_tracks_local_wpm_usb_and_ignores_hidden_diagnostics() {
     let original = Frame::draw_keyed(&m, &s, 0, &key);
     let mut expected = Frame::new();
     expected.text("USB", 20, 1, 1, true);
-    expected.center("WPM", 8, 1);
+    expected.center("WPM", 9, 1);
     expected.rect(1, 76, 30, 1, true);
     assert_eq!(
         region(&original, 17, 1, 14, 5),
         region(&expected, 17, 1, 14, 5)
     );
     assert_eq!(
-        region(&original, 0, 8, 32, 5),
-        region(&expected, 0, 8, 32, 5)
+        region(&original, 0, 9, 32, 5),
+        region(&expected, 0, 9, 32, 5)
     );
     assert_eq!(
-        region(&original, 0, 34, 32, 44),
-        region(&expected, 0, 34, 32, 44)
+        region(&original, 0, 35, 32, 43),
+        region(&expected, 0, 35, 32, 43)
     );
     for x in [0, 31] {
         assert!(!region(&original, x, 0, 1, 128).contains(&true));
@@ -1478,12 +1480,12 @@ fn compact_tracks_local_wpm_usb_and_ignores_hidden_diagnostics() {
     assert_ne!(key, frame_key(true, &m, &s, 0));
     let fast = Frame::draw_with_system(true, &m, &s, 0);
     assert_ne!(
-        region(&fast, 0, 14, 32, 20),
-        region(&original, 0, 14, 32, 20)
+        region(&fast, 0, 15, 32, 20),
+        region(&original, 0, 15, 32, 20)
     );
     assert_eq!(
-        region(&fast, 0, 34, 32, 94),
-        region(&original, 0, 34, 32, 94)
+        region(&fast, 0, 35, 32, 93),
+        region(&original, 0, 35, 32, 93)
     );
     let fast_key = frame_key(true, &m, &s, 0);
     m.usb = false;
@@ -1498,6 +1500,7 @@ fn compact_tracks_local_wpm_usb_and_ignores_hidden_diagnostics() {
 fn compact_peak_buckets_round_and_stay_inside_the_plot() {
     let mut s = settings();
     s.diagnostics = sample_diagnostics(1);
+    s.stats.autoscale = true;
     let baseline = frame_key(true, &model(&[0; 30]), &s, 0);
     for (peak, scale) in [
         (1, 50),
@@ -1518,7 +1521,7 @@ fn compact_peak_buckets_round_and_stay_inside_the_plot() {
             let f = Frame::draw_keyed(&m, &s, 0, &key);
             let height = (usize::from(peak) * 39 + scale / 2) / scale;
             for x in 0..32 {
-                for y in 34..76 {
+                for y in 35..76 {
                     assert_eq!(
                         pixel(&f, x, y),
                         x == 1 + slot / 2 * 2 && (75 - height..75).contains(&y)
@@ -1633,67 +1636,295 @@ fn layer_fade_duration_handles_zero_and_timer_wrap() {
 #[path = "../../rmk-ui-core/rmk/src/panda_wpm.rs"]
 mod panda_wpm;
 
-#[test]
-fn overview_shows_combined_typing_in_digits_and_chart() {
-    let mut rate = panda_wpm::Estimator::new();
-    let mut history = display_update::History::new();
-    let mut s = settings();
-    s.diagnostics = sample_diagnostics(1);
-    for _ in 0..8 { rate.sample(0); }
-    // A and J from opposite halves enter the same HID text stream.
-    for (i, usage) in [13, 4, 13].into_iter().enumerate() {
-        panda_wpm::record(usage, 0);
-        let speed = rate.sample(panda_wpm::take());
-        assert_eq!(speed, 6 * (i as u16 + 1));
-        history.update_period(i as u64 * 250, speed, 0);
-        let h = history.live(speed);
-        assert_eq!(u16::from(h[29]), speed);
-        let mut m = model(&h);
-        m.wpm = speed;
-        let pixels = Frame::draw_with_system(true, &m, &s, 0).pixels;
-        m.wpm = 0;
-        assert_ne!(pixels, Frame::draw_with_system(true, &m, &s, 0).pixels);
-        m.wpm = speed;
-        m.history = &[0; 30];
-        assert_ne!(pixels, Frame::draw_with_system(true, &m, &s, 0).pixels);
-    }
-}
+#[path = "typing49.rs"]
+mod typing49;
 
 #[test]
 fn paired_oled_preview() {
-    let Ok(path) = std::env::var("SOFLE_LIVE_FRAMES") else { return };
+    let Ok(path) = std::env::var("SOFLE_LIVE_FRAMES") else {
+        return;
+    };
     let mut frames = Vec::new();
     let mut s = settings();
     s.diagnostics = sample_diagnostics(1);
     s.diagnostics.usb = [false; 2];
     s.stats.page = 8;
-    let mut h = [12,24,30,18,6,0,18,24,36,30,12,24,18,12,30,42,36,18,24,36,30,18,6,12,36,24,30,18,12,0];
+    s.stats.autoscale = true;
+    let mut h = [
+        12, 24, 30, 18, 6, 0, 18, 24, 36, 30, 12, 24, 18, 12, 30, 42, 36, 18, 24, 36, 30, 18, 6,
+        12, 36, 24, 30, 18, 12, 0,
+    ];
     let mut events = Vec::new();
-    for (i,key) in [13,44,14,45,9,47,10,26,43,16,8,7,9,13,39,14,8,44,21,22,14,13,10,45,40,58,43,46,16,10,44,8,13,14,9,10,15,7,38,16,44,14].into_iter().enumerate() {
-        let start = 300 + 190*i as u64;
-        events.push((start, start + 140 + i as u64%3*60, key));
+    for (i, key) in [
+        13, 44, 14, 45, 9, 47, 10, 26, 43, 16, 8, 7, 9, 13, 39, 14, 8, 44, 21, 22, 14, 13, 10, 45,
+        40, 58, 43, 46, 16, 10, 44, 8, 13, 14, 9, 10, 15, 7, 38, 16, 44, 14,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let start = 300 + 190 * i as u64;
+        events.push((start, start + 140 + i as u64 % 3 * 60, key));
     }
-    events.extend([(8700,10200,18),(9100,10500,12),(9400,9900,45),(10800,11400,58)]);
+    events.extend([
+        (8700, 10200, 18),
+        (9100, 10500, 12),
+        (9400, 9900, 45),
+        (10800, 11400, 58),
+    ]);
     for tick in (0u64..12000).step_by(100) {
         let mut keys = 0u64;
         let mut speed = 0;
-        for &(start,end,key) in &events {
-            if (start..end).contains(&tick) { keys |= 1u64 << key; }
-            if start < 8700 && key != 26 && (start..start+2000).contains(&(tick/250*250)) {
+        for &(start, end, key) in &events {
+            if (start..end).contains(&tick) {
+                keys |= 1u64 << key;
+            }
+            if start < 8700 && key != 26 && (start..start + 2000).contains(&(tick / 250 * 250)) {
                 speed += 6;
             }
         }
-        if tick % 2000 == 0 { h.rotate_left(1); h[29] = 0; }
+        if tick % 2000 == 0 {
+            h.rotate_left(1);
+            h[29] = 0;
+        }
         h[29] = h[29].max(speed);
         let mut m = model(&h);
-        m.mods = u8::from(keys & (1<<18) != 0) | (u8::from(keys & (1<<12) != 0)<<1);
+        m.mods = u8::from(keys & (1 << 18) != 0) | (u8::from(keys & (1 << 12) != 0) << 1);
         m.wpm = speed as u16;
         s.live_keys = keys;
         s.live_peak = s.live_peak.max(keys.count_ones() as u8);
-        frames.extend_from_slice(&Frame::draw_with_system(true,&m,&s,tick).pixels);
+        frames.extend_from_slice(&Frame::draw_with_system(true, &m, &s, tick).pixels);
         m.battery = Some(76);
-        frames.extend_from_slice(&Frame::draw_with_system(false,&m,&s,tick).pixels);
+        frames.extend_from_slice(&Frame::draw_with_system(false, &m, &s, tick).pixels);
     }
-    assert_eq!(frames.len(),120*1024);
-    std::fs::write(path,frames).unwrap();
+    assert_eq!(frames.len(), 120 * 1024);
+    std::fs::write(path, frames).unwrap();
+}
+
+#[test]
+fn shared_route_prefers_valid_wire_and_expires_auto_without_changing_host() {
+    use display_update::{RouteNotice, route};
+    let mut notice = RouteNotice::default();
+    let m = model(&[0; 30]);
+    let mut s = settings();
+    let mut last = None;
+    for (time, ble, wire, mode, fresh, label, event) in [
+        (0, true, false, 0, 1, "BLE", 0),
+        (100, true, true, 0, 1, "BLE", 0),
+        (200, true, true, 2, 1, "TRRS", 7),
+        (300, true, true, 0, 1, "BLE", 8),
+        (400, true, true, 0, 0, "TRRS", 7),
+        (500, true, false, 2, 2, "BLE", 8),
+        (600, false, false, 2, 2, "--", 9),
+        (700, false, true, 2, 1, "TRRS", 7),
+        (800, true, true, 1, 2, "BLE", 8),
+    ] {
+        s.key_route = route(ble, wire, mode, fresh);
+        s.wired_active = wire && mode != 1;
+        s.split_connected = ble;
+        let (action, progress) =
+            notice.update(time, s.key_route == 1, s.key_route == 2, 900, false);
+        assert_eq!(action, event);
+        s.route_progress = progress;
+        let mut expected = Frame::new();
+        expected.text(label, 1, 1, 1, true);
+        for left in [true, false] {
+            let frame = Frame::draw_with_system(left, &m, &s, time.into());
+            assert_eq!(region(&frame, 0, 0, 17, 7), region(&expected, 0, 0, 17, 7));
+            if left {
+                let footer = region(&frame, 0, 117, 32, 11);
+                if let Some(old) = last.replace(footer.clone()) {
+                    assert_eq!(old, footer);
+                }
+            }
+        }
+    }
+    s.split_connected = false;
+    s.key_route = 0;
+    for progress in 0..=16 {
+        s.route_progress = progress;
+        let frame = Frame::draw_with_system(false, &m, &s, 0);
+        assert_eq!(
+            region(&frame, 1, 1, 9, 5).contains(&true),
+            progress & 4 == 0
+        );
+    }
+}
+
+#[test]
+fn overview_keeps_a_blank_row_and_honors_scale_marker_and_overflow() {
+    let mut s = settings();
+    s.diagnostics = sample_diagnostics(1);
+    let mut h = [0; 30];
+    h[29] = 50;
+    let m = model(&h);
+    for progress in 0..=16 {
+        s.route_progress = progress;
+        let f = Frame::draw_with_system(true, &m, &s, 0);
+        for y in [8, 14, 35, 75, 77] {
+            assert!(!region(&f, 0, y, 32, 1).contains(&true));
+        }
+    }
+    let key = frame_key(true, &m, &s, 0);
+    assert!(!pixel(&Frame::draw_keyed(&m, &s, 0, &key), 29, 36));
+    s.stats.autoscale = true;
+    let auto = frame_key(true, &m, &s, 0);
+    assert_ne!(key, auto);
+    assert!(pixel(&Frame::draw_keyed(&m, &s, 0, &auto), 29, 36));
+    s.stats.best = 25;
+    assert_eq!(auto, frame_key(true, &m, &s, 0));
+    s.stats.marker = true;
+    assert_ne!(auto, frame_key(true, &m, &s, 0));
+    let marker = Frame::draw_with_system(true, &m, &s, 0);
+    assert!(pixel(&marker, 2, 55));
+    s.stats.best = u16::MAX;
+    let clamped = Frame::draw_with_system(true, &m, &s, 0);
+    assert!(pixel(&clamped, 2, 36));
+    assert_ne!(marker.pixels, clamped.pixels);
+    s.stats.autoscale = false;
+    s.stats.marker = false;
+    for peak in [179, 180, 181, 255] {
+        h[29] = peak;
+        let f = Frame::draw_with_system(true, &model(&h), &s, 0);
+        assert_eq!(pixel(&f, 30, 36), peak > 180);
+        assert!(!pixel(&f, 31, 36));
+    }
+}
+
+#[test]
+fn new_session_waits_for_current_page_and_matching_telemetry() {
+    use display_update::right_page;
+    for old_page in [0, 1, 7] {
+        for live in [true, false] {
+            assert_eq!(right_page(old_page, false, live, true, true), (0, true));
+        }
+    }
+    assert_eq!(right_page(0, true, false, true, false), (0, true));
+    assert_eq!(right_page(0, true, false, false, true), (0, false));
+    assert_eq!(right_page(0, true, true, false, true), (8, true));
+    assert_eq!(right_page(0, true, true, true, false), (8, false));
+    assert_eq!(right_page(7, true, true, false, false), (7, false));
+    let mut s = settings();
+    let mut m = model(&[255; 30]);
+    s.waiting = true;
+    s.stats.page = 8;
+    let key = frame_key(false, &m, &s, 0);
+    let pending = Frame::draw_keyed(&m, &s, 0, &key);
+    s.stats.award = 2;
+    s.stats.award_ms = 80;
+    s.live_keys = 3;
+    s.live_peak = 7;
+    m.wpm += 1;
+    assert_eq!(key, frame_key(false, &m, &s, 0));
+    assert_eq!(
+        pending.pixels,
+        Frame::draw_with_system(false, &m, &s, 0).pixels
+    );
+    let mut label = Frame::new();
+    label.center("WAIT", 59, 2);
+    assert_eq!(
+        region(&pending, 0, 20, 32, 95),
+        region(&label, 0, 20, 32, 95)
+    );
+    s.waiting = false;
+    s.stats.award = 0;
+    assert_ne!(key, frame_key(false, &m, &s, 0));
+    assert_ne!(
+        pending.pixels,
+        Frame::draw_with_system(false, &m, &s, 0).pixels
+    );
+}
+
+#[test]
+fn live_pulses_do_not_inflate_either_counter_and_hidden_counters_are_cached() {
+    let mut s = settings();
+    let m = model(&[0; 30]);
+    s.stats.page = 8;
+    s.live_peak = 1;
+    s.live_held = Some(0);
+    let idle = Frame::draw_with_system(false, &m, &s, 0);
+    s.live_keys = 1 | (1 << 58);
+    let hit = Frame::draw_with_system(false, &m, &s, 0);
+    assert_ne!(region(&hit, 0, 27, 32, 69), region(&idle, 0, 27, 32, 69));
+    assert_eq!(region(&hit, 0, 98, 32, 18), region(&idle, 0, 98, 32, 18));
+    for flags in 0..4 {
+        s.live_flags = flags;
+        s.live_peak = 1;
+        s.live_held = Some(0);
+        let key = frame_key(false, &m, &s, 0);
+        let frame = Frame::draw_keyed(&m, &s, 0, &key);
+        for (bit, y) in [(1, 101), (2, 110)] {
+            assert_eq!(
+                region(&frame, 0, y, 32, 5).contains(&true),
+                flags & bit != 0
+            );
+        }
+        s.live_held = Some(1);
+        assert_eq!(key != frame_key(false, &m, &s, 0), flags & 1 != 0);
+        s.live_held = Some(0);
+        s.live_peak = 2;
+        assert_eq!(key != frame_key(false, &m, &s, 0), flags & 2 != 0);
+    }
+}
+
+#[test]
+fn only_complete_oled_writes_enable_panel_after_sleep_and_i2c_errors() {
+    use display_update::{Panel, PanelBus};
+    use embassy_futures::block_on;
+    #[derive(Default)]
+    struct Bus {
+        log: Vec<(u8, Vec<u8>)>,
+        fail: usize,
+    }
+    impl PanelBus for Bus {
+        async fn transfer(&mut self, prefix: u8, data: &[u8]) -> bool {
+            self.log.push((prefix, data.to_vec()));
+            self.fail != self.log.len()
+        }
+    }
+    let pixels = [0xa5; 512];
+    let mut panel = Panel::default();
+    let mut bus = Bus::default();
+    assert!(block_on(panel.present(&mut bus, 89, &pixels, &pixels)));
+    assert_eq!(panel, Panel::On(89));
+    assert_eq!(bus.log[0].1[0], 0xae);
+    assert_eq!(bus.log.last().unwrap().1, [0xaf]);
+    assert!(bus.log[0].1.windows(2).any(|p| p == [0x81, 89]));
+    assert_eq!(
+        bus.log
+            .iter()
+            .filter(|(p, _)| *p == 0x40)
+            .flat_map(|(_, b)| b)
+            .copied()
+            .collect::<Vec<_>>(),
+        pixels
+    );
+    let successful = bus.log;
+    for failed in 1..=successful.len() {
+        let mut bus = Bus {
+            fail: failed,
+            ..Default::default()
+        };
+        let mut panel = Panel::Off;
+        assert!(!block_on(panel.present(&mut bus, 89, &pixels, &pixels)));
+        assert_eq!(bus.log, successful[..failed]);
+        assert_eq!(panel, Panel::Unknown);
+        assert!(block_on(panel.sleep(&mut bus)));
+        assert_eq!(bus.log.last().unwrap().1, [0xae]);
+        assert_eq!(panel, Panel::Off);
+        bus.log.clear();
+        bus.fail = 0;
+        assert!(block_on(panel.present(&mut bus, 89, &pixels, &pixels)));
+        assert_eq!(bus.log, successful);
+    }
+    let mut bus = Bus::default();
+    assert!(block_on(panel.present(&mut bus, 89, &pixels, &pixels)));
+    assert!(bus.log.is_empty());
+    bus.fail = 1;
+    assert!(!block_on(panel.present(&mut bus, 90, &pixels, &pixels)));
+    assert_eq!(panel, Panel::Unknown);
+    assert_eq!(bus.log, [(0, vec![0x81, 90])]);
+    bus.log.clear();
+    assert!(!block_on(panel.sleep(&mut bus)));
+    assert_eq!(panel, Panel::Unknown);
+    assert_eq!(bus.log, [(0, vec![0xae])]);
 }

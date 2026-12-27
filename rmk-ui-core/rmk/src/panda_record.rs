@@ -192,8 +192,24 @@ pub fn pack_extra(page: &mut [u8; PAGE], extra: &[u8; EXTRA_BYTES]) {
         pair[1] = (pair[1] & 15) | (byte & 240);
     }
 }
+// Continue after CFG1, still inside the checked core. Old readers mask the high nibble.
+pub fn pack_display(page: &mut [u8; PAGE], value: u16) {
+    for (i, flag) in page[FLAGS_START + 64..FLAGS_START + 68]
+        .iter_mut()
+        .enumerate()
+    {
+        *flag = (*flag & 15) | (((value | 0x9000) >> (4 * i)) as u8) << 4;
+    }
+}
+pub fn unpack_display(page: &[u8; PAGE]) -> u16 {
+    let mut bits = 0u16;
+    for (i, flag) in page[FLAGS_START + 64..FLAGS_START + 68].iter().enumerate() {
+        bits |= u16::from(flag >> 4) << (4 * i);
+    }
+    if bits >> 12 == 9 { bits & 4095 } else { 0 }
+}
 pub fn strip_extra(page: &mut [u8; PAGE]) {
-    for flag in &mut page[FLAGS_START..FLAGS_START + 64] {
+    for flag in &mut page[FLAGS_START..FLAGS_START + 68] {
         *flag &= 15;
     }
 }

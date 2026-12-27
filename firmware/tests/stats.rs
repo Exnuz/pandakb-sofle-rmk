@@ -201,6 +201,7 @@ fn level_and_unlock_thresholds() {
 fn complete_minute_precedes_eviction_and_running_sum_matches_reference() {
     let mut s = State::new();
     let mut times = Vec::new();
+    let mut best = 0;
     for sec in 0..180 {
         for k in 0..(sec % 8 + 1) {
             let time = sec * 1000 + k * 50;
@@ -217,7 +218,8 @@ fn complete_minute_precedes_eviction_and_running_sum_matches_reference() {
                 .filter(|&&t| t >= now - 60000 && t < now)
                 .count()
                 / 5;
-            assert!(s.progress.best >= expected as u16);
+            best = best.max(expected as u16);
+            assert_eq!(s.progress.best, best);
         }
     }
     assert!(s.progress.best > 0);

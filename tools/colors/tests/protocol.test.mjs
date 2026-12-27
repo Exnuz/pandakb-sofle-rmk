@@ -608,6 +608,36 @@ test('RC9.14 diagnostics distinguish active TRRS from presses received first by 
  assert.deepEqual(colors.getDiagnostics().firmwareStatus.splitLink,{ble:true,trrs:true,wireFirstPresses:4660});
 });
 
+test('RC9.49 keeps display options on old profile preview and peak reset, rejects stale edits',async()=>{
+ class DisplayDevice extends AdvancedDevice {
+  config=[0,0,0,100,100,100,100,0,0,1,1];
+  flags=0; resets=0;
+  emit(r){if(r[1]===0xac)r[15]=1;super.emit(r);}
+  async sendReport(id,request){
+   const r=request.slice(),op=r[1];
+   if(op===186&&r[2]===253){r[3]=49;this.emit(r);return;}
+   if(op<182||op>185)return super.sendReport(id,request);
+   if(op===182)r.set([...this.config,this.sysRevision,0,1,49,this.flags&255,this.flags>>8],2);
+   if(op===183){
+    assert.equal(r[13],this.sysRevision);assert.equal(r[16],49);
+    if(r[19]===1)this.resets++;
+    else {this.config=Array.from(r.slice(2,13));this.flags=r[17]|r[18]<<8;this.sysRevision++;}
+   }
+   if(op>=184)r[2]=1;
+   this.emit(r);
+  }
+ }
+ const device=new DisplayDevice(),c=new Colors(new Transport(device),'rmk');
+ await c.identify();
+ const next=[...c.linkSettings];assert.equal(next.length,19);
+ next[11]=1;next[18]=1;
+ await c.previewLink(next);
+ const bits=device.flags;assert.ok(bits);
+ await c.previewLink(next.slice(0,11));
+ await c.resetPeak();assert.equal(device.resets,1);assert.equal(device.flags,bits);
+ device.flags=0;await assert.rejects(c.previewLink(next));assert.equal(device.flags,0);
+});
+
 test('RC9.20 link settings require a matching readback and reject stale save',async()=>{
  class LinkDevice extends AdvancedDevice {
   config=[0,0,0,100,100,100,100,0,0,1,1];
@@ -732,4 +762,16 @@ test('RC9.37 interrupted preview and checked downgrade never fall back to unguar
  await c.saveAll(c.snapshot,c.statusSnapshot.preferences,c.slotsSnapshot,c.systemSnapshot,true);
  assert.equal(device.requests.filter(r=>r[1]===0xae).length,8);
  assert.equal(device.requests.at(-1)[1],0xbc);assert.equal(device.persisted,1);
+});
+
+test('RC9.49 link options round trip and reject unsupported bits',async()=>{
+ const {validateLink,encodeDisplay,decodeDisplay}=await import('../web/link.mjs');
+ const link=[0,3,1,100,100,100,100,0,0,1,45];
+ assert.deepEqual(validateLink(link),link);
+ for(let i=0;i<4096;i++){
+   if((i&3)===3)assert.throws(()=>decodeDisplay(i));
+   else assert.equal(encodeDisplay([...link,...decodeDisplay(i)]),i);
+ }
+ assert.throws(()=>decodeDisplay(4096));
+ assert.throws(()=>encodeDisplay([...link,2,3,3,1,1,1,4,0]));
 });

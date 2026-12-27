@@ -452,3 +452,93 @@ fn discovery_never_replaces_fresh_radio_and_legacy_peer() {
         assert_eq!(dst.cookie, TAG);
     }
 }
+
+
+#[test]
+fn older_ble_start_cannot_repeat_an_acknowledged_tap_after_expiry() {
+    for age in [99, 100, 101, 480, 4999] {
+        for seq in [10, 65534] {
+            let mut r = Router::new();
+            let mut s = Source::new();
+            s.frame.seq = seq;
+            let old = s.frame;
+            r.discover(TAG, 1);
+            assert!(!exchange(&s, &mut r, 1));
+            assert!(exchange(&s, &mut r, 2));
+            s.update_id(5, true);
+            s.update_id(5, false);
+            assert!(exchange(&s, &mut r, 10));
+            assert!(r.pop().unwrap().down);
+            assert!(!r.pop().unwrap().down);
+            r.hello(TAG, old, 10 + age);
+            r.observe_radio(11 + age, s.frame, s.history);
+            assert!(r.pop().is_none());
+            r.observe_radio(12 + age, s.update_id(5, true), s.history);
+            assert!(r.pop().unwrap().down);
+            r.hello(TAG + 1, old, 13 + age);
+            assert!(!r.pop().unwrap().down);
+            assert!(r.pop().is_none());
+        }
+    }
+}
+
+#[test]
+fn route_is_down_scoped_and_expires_after_two_seconds() {
+    let now = u32::MAX as u64 - 100;
+    let mut r = Router::new();
+    let mut s = Source::new();
+    r.hello(TAG, s.frame, now);
+    r.observe_radio(now + 1, s.update_id(5, true), s.history);
+    r.observe_radio(now + 2, s.update_id(5, false), s.history);
+    r.observe_radio(now + 99, s.frame, s.history);
+    assert_eq!(r.recent_route(now + 2000), 1);
+    assert_eq!(r.recent_route(now + 2001), 0);
+    r.observe_radio(now + 2100, s.update_id(5, true), s.history);
+    assert_eq!(r.recent_route(now + 2101), 1);
+    r.disconnect(now + 2102);
+    assert_eq!(r.recent_route(now + 2102), 0);
+    let mut r = Router::new();
+    r.discover(TAG, now);
+    assert!(!exchange(&s, &mut r, now));
+    assert!(exchange(&s, &mut r, now+2));
+    s.update_id(3, true);
+    assert!(exchange(&s, &mut r, now+3));
+    assert_eq!(r.recent_route(now+102), 2);
+    assert_eq!(r.recent_route(now+103), 0);
+}
+
+#[test]
+fn reconnect_wake_requires_same_peer_and_host_at_enqueue_and_dispatch() {
+    let mut gate = model::WakeGate::new();
+    assert!(!gate.observe(TAG, 1));
+    assert!(gate.observe(TAG, 1));
+    assert!(!gate.reserve(2));
+    assert!(gate.reserve(1));
+    assert!(!gate.reserve(1));
+    assert!(!gate.consume(TAG, 3));
+    assert!(!gate.observe(TAG, 3));
+    assert!(!gate.observe(TAG + 1, 3));
+    assert!(gate.observe(TAG + 1, 3));
+    assert!(gate.reserve(3));
+    gate.disconnect();
+    assert!(!gate.consume(TAG + 1, 3));
+    assert!(gate.reserve(3));
+    assert!(gate.consume(TAG + 1, 3));
+    assert!(!gate.consume(TAG + 1, 3));
+}
+
+#[test]
+fn saturated_edge_queue_converges_on_the_last_absolute_state() {
+    let mut r = Router::new();
+    let mut s = Source::new();
+    r.hello(TAG, s.frame, 0);
+    for n in 0..65 {
+        r.observe_radio(n+1, s.update_id(7, n%2==0), s.history);
+    }
+    let edge = r.pop().unwrap();
+    assert_eq!((edge.id,edge.down,edge.resync),(7,true,true));
+    assert!(r.pop().is_none());
+    r.observe_radio(80,s.update_id(7,false),s.history);
+    assert!(!r.pop().unwrap().down);
+    assert!(r.pop().is_none());
+}

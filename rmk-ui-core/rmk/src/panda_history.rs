@@ -11,6 +11,137 @@ struct Image {
     period: u8,
 }
 
+const HALF: u64 = (1 << 29) - 1;
+const KEYS: u64 = HALF | (HALF << 30);
+fn selected(opts: u16, screen: u8) -> bool {
+    match opts & 3 {
+        1 => true,
+        2 => false,
+        _ => screen == 1,
+    }
+}
+fn interval(opts: u16, eco: bool) -> u32 {
+    [34, 50, 67, 100][((opts >> 4) & 3) as usize].max(if eco { 67 } else { 0 })
+}
+fn pulse(opts: u16) -> u8 {
+    [80, 0, 50, 120][((opts >> 2) & 3) as usize]
+}
+#[cfg(not(test))]
+pub fn live_requested() -> bool {
+    selected(
+        crate::panda_link::display_options(),
+        crate::panda_link::settings()[1],
+    )
+}
+#[cfg(target_arch = "arm")]
+pub fn live_flags() -> u8 {
+    (!(crate::panda_link::display_options() >> 6) & 3) as u8
+}
+#[cfg(not(test))]
+pub fn live_frame_ms(eco: bool) -> u32 {
+    interval(crate::panda_link::display_options(), eco)
+}
+
+static HITS: Mutex<CriticalSectionRawMutex, RefCell<(u64, u32)>> = Mutex::new(RefCell::new((0, 0)));
+fn fresh_hits(bits: u64, started: u32, now: u32) -> u64 {
+    if now.wrapping_sub(started) <= 1200 {
+        bits
+    } else {
+        0
+    }
+}
+pub fn hit(id: u8) {
+    hit_at(id, embassy_time::Instant::now().as_millis() as u32)
+}
+fn hit_at(id: u8, now: u32) {
+    if id < 60 {
+        HITS.lock(|v| {
+            let (bits, start) = *v.borrow();
+            let bits = fresh_hits(bits, start, now);
+            v.replace((
+                bits | ((1u64 << id) & KEYS),
+                if bits == 0 { now } else { start },
+            ));
+        });
+    }
+}
+pub fn clear_hits() {
+    HITS.lock(|v| {
+        v.replace((0, 0));
+    });
+}
+fn take_hits(now: u32) -> u64 {
+    let (bits, start) = HITS.lock(|v| v.replace((0, 0)));
+    fresh_hits(bits, start, now)
+}
+#[test]
+fn pulse_backlog_expires_across_wrap() {
+    for age in [1199u32, 1200, 1201] {
+        assert_eq!(fresh_hits(1, u32::MAX, age - 1), u64::from(age <= 1200));
+    }
+}
+
+// A pulse never changes HELD or produces a keyboard event. Ages saturate
+// even when rendering has stopped for an entire sleep interval.
+struct Pulses {
+    last: u32,
+    left: [u8; 60],
+}
+impl Default for Pulses {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl Pulses {
+    const fn new() -> Self {
+        Self {
+            last: 0,
+            left: [0; 60],
+        }
+    }
+    fn show(&mut self, now: u32, hits: u64, duration: u8) -> u64 {
+        let age = now.wrapping_sub(self.last).min(255) as u8;
+        self.last = now;
+        let mut bits = 0;
+        for (i, t) in self.left.iter_mut().enumerate() {
+            *t = if hits & (1 << i) != 0 {
+                duration
+            } else {
+                t.saturating_sub(age).min(duration)
+            };
+            if *t != 0 {
+                bits |= 1 << i;
+            }
+        }
+        bits & KEYS
+    }
+}
+#[cfg(all(target_arch = "arm", feature = "split", feature = "_ble"))]
+pub fn live_image(now: u32) -> Option<(u64, u8, u64)> {
+    use crate::split::hybrid;
+    let opts = crate::panda_link::display_options();
+    let local = opts & 256 == 0;
+    let right = (hybrid::local_keys() as u64 & HALF) << 30;
+    LINK.lock(|v| {
+        let mut link = v.borrow_mut();
+        let image = link.fresh_matrix(now);
+        let remote = core::mem::take(&mut link.hits);
+        let Some((mut held, peak)) = image else {
+            link.pulses = Pulses::new();
+            return None;
+        };
+        let local_hits = (hybrid::take_local_hits() as u64 & HALF) << 30;
+        let hits = if local {
+            held = (held & HALF) | right;
+            (remote & HALF) | local_hits
+        } else {
+            remote
+        };
+        let recent = link.pulses.show(now, hits, pulse(opts));
+        Some((held, peak, recent))
+    })
+}
+
 const MATRIX_TTL: u32 = 2000;
 
 pub(crate) fn live_enabled(version: u16, mode: u8, page: u8) -> bool {
@@ -29,6 +160,25 @@ pub(crate) struct MatrixTx {
 }
 
 impl MatrixTx {
+    pub(crate) fn snapshot(&mut self, now: u32, image: (u64, u8), period: u32) -> Option<[u8; 26]> {
+        let elapsed = now.wrapping_sub(self.at);
+        if self.last.is_some() && elapsed < period {
+            return None;
+        }
+        let hits = take_hits(now);
+        if self.last == Some(image) && hits == 0 && elapsed < 500 {
+            return None;
+        }
+        self.last = Some(image);
+        self.at = now;
+        self.epoch = self.epoch.wrapping_add(1).max(1);
+        let mut d = [0; 26];
+        d[..2].copy_from_slice(&self.epoch.to_le_bytes());
+        d[2..10].copy_from_slice(&image.0.to_le_bytes());
+        d[10..18].copy_from_slice(&hits.to_le_bytes());
+        d[18] = image.1;
+        Some(d)
+    }
     // No event queue or ACK. One lost release is repaired by the next full image.
     pub(crate) fn sample(&mut self, now: u32, image: Option<(u64, u8)>) -> Option<(u16, [u8; 15])> {
         let Some((held, peak)) = image else {
@@ -52,6 +202,8 @@ impl MatrixTx {
 
 #[derive(Default)]
 struct HistoryLink {
+    hits: u64,
+    pulses: Pulses,
     matrix: Option<(u64, u8)>,
     matrix_at: u32,
     matrix_epoch: u16,
@@ -63,6 +215,29 @@ struct HistoryLink {
 }
 
 impl HistoryLink {
+    fn receive49(&mut self, now: u32, d: [u8; 26]) -> Option<u16> {
+        let epoch = u16::from_le_bytes([d[0], d[1]]);
+        let held = u64::from_le_bytes(d[2..10].try_into().unwrap());
+        let hits = u64::from_le_bytes(d[10..18].try_into().unwrap());
+        let gap = epoch.wrapping_sub(self.matrix_epoch);
+        if epoch == 0
+            || (self.matrix_epoch != 0 && !(1..0x8000).contains(&gap))
+            || (held | hits) & !KEYS != 0
+            || !(held.count_ones() as u8..=58).contains(&d[18])
+        {
+            return None;
+        }
+        let missed = if self.matrix_epoch == 0 {
+            0
+        } else {
+            gap - 1 - u16::from(epoch < self.matrix_epoch)
+        };
+        self.matrix_epoch = epoch;
+        self.matrix_at = now;
+        self.matrix = Some((held, d[18]));
+        self.hits |= hits;
+        Some(missed)
+    }
     fn fresh_matrix(&self, now: u32) -> Option<(u64, u8)> {
         self.matrix
             .filter(|_| now.wrapping_sub(self.matrix_at) <= MATRIX_TTL)
@@ -148,6 +323,8 @@ const EMPTY: Image = Image {
 };
 static LINK: Mutex<CriticalSectionRawMutex, RefCell<HistoryLink>> =
     Mutex::new(RefCell::new(HistoryLink {
+        hits: 0,
+        pulses: Pulses::new(),
         matrix: None,
         matrix_at: 0,
         matrix_epoch: 0,
@@ -191,9 +368,9 @@ pub fn receive(index: u8, epoch: u16, samples: [u8; 15], average: u16, period: u
     let now = embassy_time::Instant::now().as_millis() as u32;
     let changed = LINK.lock(|v| {
         let mut link = v.borrow_mut();
-        let before = link.fresh_matrix(now);
+        let before = (link.fresh_matrix(now), link.live.epoch);
         link.receive(now, index, epoch, samples, average, period);
-        before != link.fresh_matrix(now)
+        before != (link.fresh_matrix(now), link.live.epoch)
     });
     if changed {
         #[cfg(target_arch = "arm")]
@@ -201,21 +378,55 @@ pub fn receive(index: u8, epoch: u16, samples: [u8; 15], average: u16, period: u
     }
 }
 
+#[cfg(target_arch = "arm")]
+pub fn receive49(d: [u8; 26]) {
+    let now = embassy_time::Instant::now().as_millis() as u32;
+    LINK.lock(|v| {
+        let mut link = v.borrow_mut();
+        let old = link.fresh_matrix(now);
+        if let Some(n) = link.receive49(now, d) {
+            if n > 0 {
+                crate::panda_link::missed(n);
+            }
+            if old != link.matrix || link.hits != 0 {
+                crate::panda_lighting::OLED_WAKE.signal(());
+            }
+        }
+    })
+}
 pub fn live_matrix(now: u32) -> Option<(u64, u8)> {
     LINK.lock(|v| v.borrow().fresh_matrix(now))
 }
 
+#[cfg(all(target_arch = "arm", feature = "split", feature = "_ble"))]
+pub fn discard_hits() {
+    crate::split::hybrid::take_local_hits();
+    LINK.lock(|v| {
+        let mut link = v.borrow_mut();
+        link.hits = 0;
+        link.pulses = Pulses::new();
+    });
+}
 pub(crate) fn reset_matrix() {
+    #[cfg(all(target_arch = "arm", feature = "split", feature = "_ble"))]
+    crate::split::hybrid::take_local_hits();
     LINK.lock(|v| {
         let mut link = v.borrow_mut();
         link.matrix = None;
+        link.pulses = Pulses::new();
+        link.hits = 0;
         link.matrix_epoch = 0;
     });
 }
 
 pub(crate) fn clear_matrix() {
     // Preserve the sequence fence across page switches within one session.
-    LINK.lock(|v| v.borrow_mut().matrix = None);
+    LINK.lock(|v| {
+        let mut link = v.borrow_mut();
+        link.matrix = None;
+        link.hits = 0;
+        link.pulses = Pulses::new();
+    });
 }
 pub fn read(now: u32, period: u8) -> Option<([u8; 30], u16)> {
     LINK.lock(|v| {
@@ -226,6 +437,8 @@ pub fn read(now: u32, period: u8) -> Option<([u8; 30], u16)> {
     })
 }
 pub fn reset() {
+    #[cfg(all(target_arch = "arm", feature = "split", feature = "_ble"))]
+    crate::split::hybrid::take_local_hits();
     LINK.lock(|v| *v.borrow_mut() = HistoryLink::default());
 }
 
@@ -300,4 +513,43 @@ fn graph_pair_has_independent_live_and_assembly_deadlines() {
         h.receive(at(6022), 1, 2, [7; 15], 3, 0);
         assert_eq!(h.live.samples[29], 7);
     }
+}
+
+#[test]
+fn live49_snapshot_and_short_tap() {
+    assert!(selected(0, 1) && selected(1, 0) && !selected(2, 1));
+    assert_eq!(interval(0, false), 34);
+    assert_eq!(interval(0, true), 67);
+    assert_eq!(interval(48, false), 100);
+    let mut rx = HistoryLink::default();
+    let mut tx = MatrixTx::default();
+    let idle = tx.snapshot(0, (0, 0), 34).unwrap();
+    assert_eq!(rx.receive49(0, idle), Some(0));
+    hit_at(13, 0);
+    hit_at(13, 1);
+    hit_at(29, 2);
+    assert!(tx.snapshot(33, (0, 1), 34).is_none());
+    let tap = tx.snapshot(34, (0, 1), 34).unwrap();
+    assert_eq!(rx.receive49(34, tap), Some(0));
+    assert_eq!(rx.matrix, Some((0, 1)));
+    assert_eq!(rx.hits, 1 << 13);
+    assert_eq!(rx.receive49(35, tap), None);
+    let mut pulses = Pulses::new();
+    let t = u32::MAX - 20;
+    assert_eq!(pulses.show(t, rx.hits, pulse(0)), 1 << 13);
+    assert_eq!(
+        pulses.show(t.wrapping_add(79), 1 << 45, 80),
+        (1 << 13) | (1 << 45)
+    );
+    assert_eq!(pulses.show(t.wrapping_add(80), 0, 80), 1 << 45);
+    assert_eq!(pulses.show(t.wrapping_add(81), 0, 0), 0);
+    let _lost = tx.snapshot(68, (1, 1), 34).unwrap();
+    let now = tx.snapshot(102, (0, 1), 34).unwrap();
+    assert_eq!(rx.receive49(102, now), Some(1));
+    assert_eq!(rx.fresh_matrix(2102), Some((0, 1)));
+    assert_eq!(rx.fresh_matrix(2103), None);
+    let mut bad = now;
+    bad[0] += 1;
+    bad[18] = 59;
+    assert_eq!(rx.receive49(2104, bad), None);
 }

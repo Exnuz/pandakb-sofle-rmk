@@ -15,7 +15,8 @@ impl<'a> Keyboard<'a> {
 
         match key.state {
             KeyState::Pressed(pattern) => {
-                if !Self::hold_confirmed(key) {
+                let threshold = key.press_time + Self::morse_timeout(self.keymap, &key.action, true);
+                if !Self::confirmed_since(key, threshold) {
                     // A stale down alone cannot open a menu. Wait for a new
                     // snapshot, a real up, or a watchdog cancellation.
                     if let Some(k) = self.held_buffer.find_pos_mut(key.event.pos) {
@@ -128,7 +129,18 @@ impl<'a> Keyboard<'a> {
                         let released_time = Instant::now(); // TODO? It would be better if the event would carry the real timestamp of the release event!
 
                         // A delayed confirmation may have moved the retry deadline.
-                        let hold = released_time >= k.press_time + Self::morse_timeout(self.keymap, &k.action, true);
+                        let threshold = k.press_time + Self::morse_timeout(self.keymap, &k.action, true);
+                        let hold = released_time >= threshold;
+                        // Recovery can deliver the up late. Without a physical
+                        // level confirmed across the threshold, neither replay
+                        // a tap nor infer a menu/hold command from that delay.
+                        if hold && !Self::confirmed_since(k, threshold) {
+                            self.held_buffer.remove(event.pos);
+                            if !self.has_unresolved_morse_key() {
+                                self.fire_held_non_morse_keys().await;
+                            }
+                            return;
+                        }
 
                         let pattern = if hold {
                             debug!("pattern after hold release: {:?}", pattern);

@@ -313,7 +313,7 @@ pub(super) fn draw(f: &mut Frame, m: &Model, s: &SystemModel) {
         return;
     }
     if s.stats.page == 8 {
-        live(f, s.live_keys, s.live_peak);
+        live(f, s.live_keys, s.live_peak, s.live_held, s.live_flags);
         return;
     }
     match s.stats.page.min(7) {
@@ -547,7 +547,7 @@ const LIVE_POSITIONS: [(u8, u8); 29] = [
                     (10,49), (14,48), (19,49), (23,50), (27,52),
 ];
 
-fn live(f: &mut Frame, keys: u64, peak: u8) {
+fn live(f: &mut Frame, keys: u64, peak: u8, actual: Option<u8>, flags: u8) {
     f.center("LIVE", 10, 1);
     f.rect(1, 17, 30, 1, true);
     f.center("LEFT", 20, 1);
@@ -574,7 +574,11 @@ fn live(f: &mut Frame, keys: u64, peak: u8) {
             bits >>= 1;
         }
     }
-    for (label, n, y) in [("HELD", held, 101), ("PEAK", peak.clamp(held, 58), 110)] {
+    let held = actual.unwrap_or(held).min(58);
+    for (bit, label, n, y) in [(1, "HELD", held, 101), (2, "PEAK", peak.min(58), 110)] {
+        if flags & bit == 0 {
+            continue;
+        }
         let t = count(n.into());
         f.text(label, 1, y, 1, true);
         f.text(&t, 31 - Frame::text_width(&t, 1), y, 1, true);
@@ -586,7 +590,7 @@ mod live_tests {
     use super::*;
     fn frame(keys: u64, peak: u8) -> Frame {
         let mut f = Frame::new();
-        live(&mut f, keys, peak);
+        live(&mut f, keys, peak, None, 3);
         f
     }
     fn pixel(f: &Frame, x: usize, y: usize) -> bool {

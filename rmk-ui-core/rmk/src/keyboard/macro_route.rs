@@ -17,6 +17,8 @@ impl Keyboard<'_> {
             return;
         }
         self.cancel_waiting_chords();
+        self.media = Default::default();
+        self.system = Default::default();
         self.cancel_armed_oneshots();
         self.abort_macro(u16::MAX).await;
         self.macro_generation = crate::state::route_generation();

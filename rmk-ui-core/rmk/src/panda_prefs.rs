@@ -11,6 +11,10 @@ pub fn extra() -> [u8; 16] {
         DEFAULT
     }
 }
+pub fn typing() -> (u8, bool) {
+    let v = crate::panda_link::display_options();
+    ([2,1,3,5][((v >> 9) & 3) as usize], v & 2048 != 0)
+}
 fn valid(data: &[u8; 16]) -> bool {
     let mut seen = 0u8;
     for &page in &data[8..] {

@@ -155,6 +155,10 @@ pub fn resync_key(row: u8, col: u8, pressed: bool, time: u32) {
     STATE.lock(|s| s.borrow_mut().resync_key(row, col, pressed, time));
 }
 pub fn key(row: u8, col: u8, pressed: bool, time: u32) {
+    #[cfg(target_arch = "arm")]
+    if pressed && row < 10 && col < 6 {
+        crate::panda_history::hit(row * 6 + col);
+    }
     STATE.lock(|state| state.borrow_mut().key(row, col, pressed, time));
     if pressed {
         changed(time);
@@ -375,23 +379,32 @@ pub fn receive(snapshot: Snapshot, time: u32) {
         }
     }
 }
+pub fn reset_epoch() -> u32 {
+    RESET_EPOCH.load(Relaxed)
+}
+pub fn telemetry_ready() -> bool {
+    PRIMARY.load(Relaxed)
+        || REMOTE.lock(|v| {
+            v.get()
+                .is_some_and(|(_, at)| now().wrapping_sub(at) <= 6500)
+        })
+}
+pub fn reset_remote() {
+    if !PRIMARY.load(Relaxed) {
+        REMOTE.lock(|r| r.set(None));
+        RESET_EPOCH.fetch_add(1, Relaxed);
+        #[cfg(target_arch = "arm")]
+        crate::panda_ui::WPM.store(0, Relaxed);
+    }
+}
+pub fn reset_peak() {
+    STATE.lock(|s| s.borrow_mut().reset_peak());
+}
 pub fn right_disconnected() {
     PAGE_COMMAND.lock(|v| v.set(None));
     STATE.lock(|state| state.borrow_mut().release_right());
     if !PRIMARY.load(Relaxed) {
-        REMOTE.lock(|remote| {
-            if let Some((mut snapshot, time)) = remote.get() {
-                snapshot.paws = 0;
-                snapshot.held_paws = 0;
-                snapshot.paw_left_ms = 255;
-                snapshot.paw_right_ms = 255;
-                snapshot.action = 0;
-                snapshot.action_ms = 0;
-                snapshot.award = 0;
-                snapshot.award_ms = 0;
-                remote.set(Some((snapshot, time)));
-            }
-        });
+        reset_remote();
     }
 }
 pub fn reset() {
@@ -410,6 +423,12 @@ pub fn reset() {
     LOADED.store(true, Relaxed);
     freeze_activity();
     RESET_EPOCH.fetch_add(1, Relaxed);
+    #[cfg(target_arch = "arm")]
+    {
+        crate::panda_ui::WPM.store(0, Relaxed);
+        crate::panda_history::clear_hits();
+        crate::panda_history::reset();
+    }
     RESET_PENDING.store(true, Relaxed);
     SAVE_STATE.store(1, Relaxed);
     IDLE_FLUSH.store(false, Relaxed);

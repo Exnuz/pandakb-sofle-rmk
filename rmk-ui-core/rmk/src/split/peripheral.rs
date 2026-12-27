@@ -148,7 +148,13 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                 let next_key = async {
                     #[cfg(feature = "_ble")]
                     {
-                        match super::ble::peripheral::reconnect_next_key(link, extended_link, repair_due).await {
+                        match super::ble::peripheral::reconnect_next_key(
+                            link,
+                            extended_link,
+                            repair_due,
+                        )
+                        .await
+                        {
                             None => SplitMessage::PandaHello {
                                 version: 0,
                                 capabilities: 0,
@@ -182,7 +188,7 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                         let (frame,history)=super::hybrid::image();
                         link_frame(extended_link,frame,history)
                     },
-                    with_feature("_ble"): _ = async {if link {embassy_time::Timer::at(report_due).await;} else {core::future::pending::<()>().await;}}.fuse()=>SplitMessage::LinkReport(crate::panda_link::report_frame()),
+                    with_feature("_ble"): _ = async {if link {let _=embassy_futures::select::select(embassy_time::Timer::at(report_due),crate::panda_link::REPORT_WAKE.wait()).await;} else {core::future::pending::<()>().await;}}.fuse()=>SplitMessage::LinkReport(crate::panda_link::report_frame()),
                     ack = async {
                         match pending_ack {
                             Some(message) => message,
@@ -225,6 +231,8 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                             extended_link = matches!(split_message,SplitMessage::PandaHello{version,..} if version>=0x091a);
                             super::hybrid::set_legacy(!link);
                             crate::panda_history::reset_matrix();
+                            crate::panda_stats::reset_remote();
+                            crate::panda_link::restore_display(0);
                             crate::DIAGNOSTIC_SPLIT
                                 .store(true, core::sync::atomic::Ordering::Relaxed);
                             let fresh = matches!(split_message,SplitMessage::PandaHello{version,..} if version>=0x090d);
@@ -506,6 +514,7 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                     }
                     #[cfg(feature = "_ble")]
                     if matches!(e, SplitMessage::LinkReport(_)) {
+                        crate::panda_link::take_oled_change();
                         report_due =
                             embassy_time::Instant::now() + embassy_time::Duration::from_secs(1);
                     }
@@ -547,7 +556,10 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                             core::sync::atomic::Ordering::Relaxed,
                         );
                     }
-                    if matches!(e, SplitMessage::PandaPaletteAck { .. }) {
+                    if matches!(
+                        e,
+                        SplitMessage::PandaPaletteAck { .. } | SplitMessage::LiveAck(_)
+                    ) {
                         pending_ack = None;
                         // No retry sleeps on the input path. An absent ACK
                         // triggers the central's bounded full-frame retry.
@@ -582,9 +594,33 @@ pub(super) fn apply_control(
     pending_ack: &mut Option<SplitMessage>,
 ) {
     match message {
+        SplitMessage::LivePrefs(opts, epoch) => {
+            use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+            static LAST: AtomicU32 = AtomicU32::new(0);
+            if LAST.swap(epoch, Relaxed) != epoch {
+                crate::panda_history::reset();
+                crate::panda_stats::reset_remote();
+                *stats_rx = crate::panda_stats_model::RemoteRx::new();
+                stats_rx.extended = true;
+                stats_rx.fingers_supported = true;
+            }
+            if opts != crate::panda_link::display_options() {
+                crate::panda_link::restore_display(opts);
+                if !crate::panda_history::live_requested() {
+                    crate::panda_history::clear_matrix();
+                }
+                crate::panda_lighting::OLED_WAKE.signal(());
+            }
+        }
+        SplitMessage::Live49(d) if crate::panda_history::live_requested() => {
+            crate::panda_history::receive49(d)
+        }
+        SplitMessage::LivePing(stamp) if pending_ack.is_none() => {
+            *pending_ack = Some(SplitMessage::LiveAck(stamp));
+        }
         SplitMessage::LinkConfig { data, route } => {
             crate::panda_link::receive_config(data);
-            if crate::panda_link::settings()[1] != 1 {
+            if !crate::panda_history::live_requested() {
                 crate::panda_history::clear_matrix();
             }
             #[cfg(feature = "_ble")]

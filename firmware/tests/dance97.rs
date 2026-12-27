@@ -198,6 +198,8 @@ pub mod keyboard {
         pub macro_step: bool,
         pub resync_active: bool,
         pub(crate) macro_owners: ownership::MacroOwners,
+        pub(crate) media: ownership::UsageOwners,
+        pub(crate) system: ownership::UsageOwners,
     }
     impl<'a> Keyboard<'a> {
         pub fn new(keymap: &'a keymap::KeyMap) -> Self {
@@ -223,6 +225,8 @@ pub mod keyboard {
                 macro_step: false,
                 resync_active: false,
                 macro_owners: ownership::MacroOwners::default(),
+                media: Default::default(),
+                system: Default::default(),
             }
         }
         pub fn hold_layer(&mut self, l: u8, down: bool) {
@@ -255,7 +259,7 @@ pub mod keyboard {
             self.dispatched.push(e);
             self.process_key_action_normal(a.to_action(), e).await;
         }
-        pub fn hold_confirmed(_: &held_buffer::HeldKey) -> bool {
+        pub fn confirmed_since(_: &held_buffer::HeldKey, _: Instant) -> bool {
             FRESH.with(|f| f.get())
         }
         pub fn buffered_action(&self, key: &held_buffer::HeldKey) -> KeyAction {
@@ -1066,5 +1070,76 @@ fn interrupted_chord_cannot_run_a_release_command_on_the_last_local_up() {
         let up = k.dispatched.last().unwrap();
         assert!(!up.pressed && up.resync);
         assert!(!k.resync_active);
+    }
+}
+
+#[path = "typing_dance49.rs"]
+mod typing_dance49;
+
+
+#[test]
+fn route_change_discards_pending_double_tap_and_unconfirmed_hold() {
+    for delta in [1,2] {
+        for age in [199,200,201] {
+            for release in [false,true] {
+                clock(0);
+                let mut m = map(4, 0x7e10);
+                m.dance = Morse::new_from_vial(action(4), action(0x7e10), action(5), Action::No, m.dance.profile);
+                let mut k = keyboard::Keyboard::new(&m);
+                let key = KeyAction::Morse(0);
+                let event = |d| event::KeyboardEvent::key(9, 2, d);
+                run(k.process_key_action_morse(&key,event(true),Instant::now()));
+                if release {
+                    clock(10);
+                    run(k.process_key_action_morse(&key,event(false),Instant::now()));
+                }
+                assert!(!k.held_buffer.is_empty());
+                clock(age + if release {10} else {0});
+                state::GENERATION.with(|g| g.set(g.get() + delta));
+                run(k.sync_macro_route());
+                assert!(k.held_buffer.is_empty());
+                if !release {
+                    assert!(run(k.process_combo(&key,event(false),Instant::now())).is_none());
+                }
+                assert!(k.cancelled_chord.is_empty());
+                assert!(k.output.is_empty());
+            }
+        }
+    }
+}
+#[test]
+fn missing_right_up_cannot_open_an_unconfirmed_menu() {
+    for at in [199,200,201] {
+        let m = map(4,0x7e10);
+        let mut k=keyboard::Keyboard::new(&m);
+        clock(0);
+        run(k.process_key_action_morse(&KeyAction::Morse(0),event::KeyboardEvent::key(9,2,true),Instant::now()));
+        clock(at);
+        FRESH.with(|f| f.set(false));
+        run(k.process_key_action_morse(&KeyAction::Morse(0),event::KeyboardEvent::key(9,2,false),Instant::now()));
+        FRESH.with(|f| f.set(true));
+        assert!(k.held_buffer.is_empty());
+        assert_eq!(k.output.len(), if at < 200 {2} else {0});
+    }
+}
+#[test]
+fn media_owners_share_levels_and_never_resurrect_actions() {
+    for row in [5, 253,254] {
+        let a = |down| event::KeyboardEvent::key(1,2,down);
+        let b = |down| event::KeyboardEvent::key(row,2,down);
+        for order in [false,true] {
+            let mut s=ownership::UsageOwners::default();
+            assert_eq!(s.update(a(true),0xe9,false),Some(0xe9));
+            assert_eq!(s.update(a(true),0xe9,false),None);
+            assert_eq!(s.update(b(true),0xe9,true),None);
+            assert_eq!(s.update(b(false),0xe9,true),None);
+            assert_eq!(s.update(b(true),0xe9,false),None);
+            assert_eq!(s.update(if order {a(false)} else {b(false)},0xe9,false),None);
+            assert_eq!(s.update(if order {b(false)} else {a(false)},0xe9,false),Some(0));
+            assert_eq!(s.update(a(true),0xe9,false),Some(0xe9));
+            assert_eq!(s.update(b(true),0xe2,false),Some(0xe2));
+            assert_eq!(s.update(a(false),0xe9,false),None);
+            assert_eq!(s.update(b(false),0xe2,false),Some(0));
+        }
     }
 }

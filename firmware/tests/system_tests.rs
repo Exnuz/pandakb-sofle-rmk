@@ -326,18 +326,18 @@ pub fn verify() {
             code
         );
     }
-    panda_wpm::take();
+    let mut rate = panda_wpm::Estimator::new();
     for usage in [4, 27, 30, 44, 55, 89] {
-        panda_wpm::record(usage, 2);
+        rate.record_at(usage, 2, 1, 0);
     }
     for usage in [40, 41, 42, 43, 57, 58, 79, 224] {
-        panda_wpm::record(usage, 0);
+        rate.record_at(usage, 0, 1, 0);
     }
     for mods in [1, 4, 8, 16, 128] {
-        panda_wpm::record(4, mods);
+        rate.record_at(4, mods, 1, 0);
     }
-    assert_eq!(panda_wpm::take(), 6);
-    assert_eq!(panda_wpm::take(), 0);
+    assert_eq!(rate.sample_at(250, 0, 2), 6 * 6);
+    assert_eq!(rate.sample_at(2250, 0, 2), 0);
     println!(
         "PASS RC9.14: paired encoders, menu & pairing guard, 60-key test isolation, RGB profiles, time wrap, Vial IDs and text-only WPM"
     );

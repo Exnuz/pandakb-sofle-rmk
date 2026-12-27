@@ -208,7 +208,8 @@ impl Runnable for Keyboard<'_> {
                     self.send_keyboard_report_with_resolved_modifiers(true)
                         .await;
                 }
-                if let Some(k) = key.filter(|k| k.timeout_time <= now) {
+                // sync_macro_route may have cancelled the previously selected dance.
+                if let Some(k) = self.next_buffered_key().filter(|k| k.timeout_time <= now) {
                     if k.state == KeyState::WaitingCombo {
                         self.dispatch_combos(&k.action, k.event).await;
                     } else {
@@ -314,11 +315,8 @@ pub struct Keyboard<'a> {
     resync_sources: Vec<KeyboardEventPos, 64>,
     cancelled_chord: Vec<KeyboardEventPos, 64>,
 
-    /// Internal media report buf
-    media_report: MediaKeyboardReport,
-
-    /// Internal system control report buf
-    system_control_report: SystemControlReport,
+    media: ownership::UsageOwners,
+    system: ownership::UsageOwners,
 
     /// Used for temporarily disabling combos
     combo_on: bool,
@@ -371,8 +369,8 @@ impl<'a> Keyboard<'a> {
             resync_active: false,
             resync_sources: Vec::new(),
             cancelled_chord: Vec::new(),
-            media_report: MediaKeyboardReport { usage_id: 0 },
-            system_control_report: SystemControlReport { usage_id: 0 },
+            media: Default::default(),
+            system: Default::default(),
             last_key_code: HidKeyCode::No,
             combo_on: true,
             #[cfg(feature = "steno")]
@@ -491,6 +489,10 @@ impl<'a> Keyboard<'a> {
         }
         #[cfg(feature = "split")]
         if event.wake_tap {
+            #[cfg(feature = "_ble")]
+            if !crate::split::hybrid::consume_wake() {
+                return;
+            }
             use crate::panda_ui as ui;
             use core::sync::atomic::Ordering::Relaxed;
             if !self.held_buffer.is_empty()
@@ -662,12 +664,16 @@ impl<'a> Keyboard<'a> {
     }
 
     fn hold_confirmed(key: &HeldKey) -> bool {
+        Self::confirmed_since(key, key.press_time)
+    }
+    fn confirmed_since(key: &HeldKey, threshold: Instant) -> bool {
         #[cfg(all(feature = "split", feature = "_ble"))]
         if let KeyboardEventPos::Key(pos) = key.event.pos {
             // Require at least one later frame. Recheck every 40 ms on radio
             // jitter, without extending the configured tap/hold threshold.
             let since = Instant::now().as_millis().saturating_sub(120)
-                .max(key.press_time.as_millis().saturating_add(1));
+                .max(key.press_time.as_millis().saturating_add(1))
+                .max(threshold.as_millis());
             return crate::split::hybrid::right_confirmed(pos.row, pos.col, since);
         }
         true
@@ -1791,12 +1797,11 @@ impl<'a> Keyboard<'a> {
 
     /// Process consumer control action. Consumer control keys are keys in hid consumer page, such as media keys.
     async fn process_action_consumer_control(&mut self, key: ConsumerKey, event: KeyboardEvent) {
+        let Some(usage_id) = self.media.update(event, key.into(), self.resync_active) else {
+            return;
+        };
         if event.pressed
-            && !self.resync_active
-            && matches!(
-                key,
-                ConsumerKey::VolumeIncrement | ConsumerKey::VolumeDecrement
-            )
+            && matches!(key, ConsumerKey::VolumeIncrement | ConsumerKey::VolumeDecrement)
         {
             use core::sync::atomic::Ordering::Relaxed;
             let up = u8::from(key == ConsumerKey::VolumeIncrement);
@@ -1805,25 +1810,15 @@ impl<'a> Keyboard<'a> {
             });
         }
 
-        if event.pressed && self.resync_active {
-            return;
-        }
-        self.media_report.usage_id = if event.pressed { key.into() } else { 0 };
-
-        self.send_media_report().await;
+        self.send_report(Report::MediaKeyboardReport(MediaKeyboardReport { usage_id })).await;
+        yield_now().await;
     }
 
     /// Process system control action. System control keys are keys in system page, such as power key.
     async fn process_action_system_control(&mut self, key: SystemControlKey, event: KeyboardEvent) {
-        if event.pressed {
-            if self.resync_active {
-                return;
-            }
-            self.system_control_report.usage_id = key as u8;
-            self.send_system_control_report().await;
-        } else {
-            self.system_control_report.usage_id = 0;
-            self.send_system_control_report().await;
+        if let Some(usage) = self.system.update(event, key as u16, self.resync_active) {
+            self.send_report(Report::SystemControlReport(SystemControlReport { usage_id: usage as u8 })).await;
+            yield_now().await;
         }
     }
 
@@ -1979,22 +1974,25 @@ impl<'a> Keyboard<'a> {
             modifiers,
             crate::panda_input::WIN_LOCK.load(core::sync::atomic::Ordering::Relaxed),
         );
-        if let Some(slot) = self.count_slot.take() {
-            let usage = raw_keys[slot];
-            if usage != 0
-                && !raw_keys
-                    .iter()
-                    .enumerate()
-                    .any(|(i, k)| i != slot && *k == usage)
-            {
-                crate::panda_wpm::record(usage, modifiers);
-                crate::panda_stats::record(usage, modifiers, Instant::now().as_millis() as u32);
+        let leds = LOCK_LED_STATES.load(core::sync::atomic::Ordering::Relaxed);
+        if self.count_slot.is_some() {
+            let now = Instant::now().as_millis();
+            if let Some(usage) = crate::panda_wpm::record_report(
+                &mut self.count_slot,
+                &raw_keys,
+                modifiers,
+                leds,
+                crate::panda_prefs::typing().1,
+                now,
+                crate::panda_stats::reset_epoch(),
+            ) {
+                crate::panda_stats::record(usage, modifiers, now as u32);
             }
         }
         KeyboardReport {
             modifier: modifiers,
             reserved: 0,
-            leds: LOCK_LED_STATES.load(core::sync::atomic::Ordering::Relaxed),
+            leds,
             keycodes,
         }
     }
@@ -2005,22 +2003,6 @@ impl<'a> Keyboard<'a> {
         self.send_report(Report::KeyboardReport(report)).await;
 
         // Yield once after sending the report to channel
-        yield_now().await;
-    }
-
-    /// Send system control report if needed
-    pub(crate) async fn send_system_control_report(&mut self) {
-        self.send_report(Report::SystemControlReport(self.system_control_report))
-            .await;
-        self.system_control_report.usage_id = 0;
-        yield_now().await;
-    }
-
-    /// Send media report if needed
-    pub(crate) async fn send_media_report(&mut self) {
-        self.send_report(Report::MediaKeyboardReport(self.media_report))
-            .await;
-        self.media_report.usage_id = 0;
         yield_now().await;
     }
 
@@ -2052,23 +2034,15 @@ impl<'a> Keyboard<'a> {
 
     /// Register a key to be sent in hid report.
     fn register_keycode(&mut self, key: HidKeyCode, event: KeyboardEvent) {
-        // First, find the key event slot according to the position, then the first
-        // free slot.
-        let slot = self
-            .registered_keys
-            .iter()
-            .position(|k| k.is_some_and(|e| e.pos == event.pos))
-            .or_else(|| self.held_keycodes.iter().position(|&k| k == HidKeyCode::No));
-
-        if let Some(slot) = slot {
-            if !self.resync_active
-                && !self.macro_step
-                && matches!(event.pos, KeyboardEventPos::Key(_))
-            {
-                self.count_slot = Some(slot);
-            }
-            self.held_keycodes[slot] = key;
-            self.registered_keys[slot] = Some(event);
+        if let Some(slot) = crate::panda_wpm::register(
+            &mut self.registered_keys,
+            &mut self.held_keycodes,
+            event,
+            key,
+            |e| e.pos,
+            !self.resync_active && !self.macro_step && matches!(event.pos, KeyboardEventPos::Key(_)),
+            &mut self.count_slot,
+        ) {
             #[cfg(all(feature = "panda_usb", feature = "_nrf_ble", feature = "storage"))]
             self.overrides.press(
                 slot,

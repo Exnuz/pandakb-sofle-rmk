@@ -202,6 +202,7 @@ mod panda_stats {
     pub fn set_gesture_rate(value: u8) {
         super::panda_system::GESTURE_RATE.store(value.min(3), Relaxed);
     }
+    pub fn reset_peak() {}
     pub fn reset() {
         LEVEL_GEAR.store(0, Relaxed);
     }
@@ -462,5 +463,27 @@ fn main() {
     persistence::verify();
     overrides::verify();
     system_tests::verify();
+    let mut reply=[0;32];
+    let mut req=[0;32];
+    req[..2].copy_from_slice(&[2,0xb6]);
+    panda_link::restore([0;11]);
+    assert!(panda_link::packet(&req,&mut reply));
+    assert_eq!(reply[16],49);
+    req=reply;
+    req[1]=0xb7;
+    req[17..19].copy_from_slice(&0x0e51u16.to_le_bytes());
+    assert!(panda_link::packet(&req,&mut reply));
+    assert_eq!(req,reply);
+    assert_eq!(panda_prefs::typing(),(5,true));
+    req[17]=2;
+    panda_link::packet(&req,&mut reply);
+    assert_eq!(reply[0],255);
+    assert_eq!(panda_link::display_options(),0x0e51);
+    req[13..15].copy_from_slice(&panda_system::SYS_REV.load(Relaxed).to_le_bytes());
+    req[17]=3;
+    panda_link::packet(&req,&mut reply);
+    assert_eq!(reply[0],255);
+    panda_link::restore_display(0);
+    println!("PASS RC9.49 B6/B7 settings, stale revision, reserved value, WPM options");
     display::verify();
 }

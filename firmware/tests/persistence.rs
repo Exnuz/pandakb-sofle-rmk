@@ -369,11 +369,13 @@ fn atomic_settings() {
             }
             if n != 0 {
                 pack_extra(page, &[n; 28]);
+                panda_record::pack_display(page, 0x800 | u16::from(n));
             }
         }))
     };
     assert!(write(&mut flash, &mut a, &mut b, 0));
     assert_eq!(unpack_extra(&b), None);
+    assert_eq!(panda_record::unpack_display(&b),0);
     assert!(write(&mut flash, &mut a, &mut b, 0xab));
     for failure in [1, 2, 0] {
         flash.fail = Some(flash.writes + failure);
@@ -386,6 +388,7 @@ fn atomic_settings() {
             .unwrap();
         assert_eq!(page[16], if failure == 0 { 0xcd } else { 0xab });
         assert_eq!(unpack_extra(page), Some([page[16]; 28]));
+        assert_eq!(panda_record::unpack_display(page), 0x800 | u16::from(page[16]));
         for (index, v) in page[FLAGS_START..FLAGS_START + 576].iter().enumerate() {
             assert_eq!(v & 15, index as u8 & 15);
         }
@@ -401,10 +404,12 @@ fn atomic_settings() {
                 *v = index as u8 & 15;
             }
             pack_extra(page, &[0x5a; 28]);
+            panda_record::pack_display(page,0xab0);
             crate::panda_record::strip_extra(page);
         }
     )));
     assert_eq!(unpack_extra(&b), None);
+    assert_eq!(panda_record::unpack_display(&b),0);
     for (index, v) in b[FLAGS_START..FLAGS_START + 576].iter().enumerate() {
         assert_eq!(*v, index as u8 & 15);
     }

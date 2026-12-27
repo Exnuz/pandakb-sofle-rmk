@@ -85,11 +85,17 @@ pub(crate) fn update_status(f: impl FnOnce(&mut ConnectionStatus)) {
     }
 
     if prev_active != new_active {
+        #[cfg(target_arch = "arm")]
+        {
+            crate::keyboard::LOCK_LED_STATES.store(0, core::sync::atomic::Ordering::Relaxed);
+            crate::panda_ui::LEDS.store(0, core::sync::atomic::Ordering::Relaxed);
+        }
         ROUTE_CHANGED.signal(());
     }
     #[cfg(not(feature = "_no_usb"))]
     if prev.usb != new.usb || prev_active != new_active {
-        crate::usb::USB_CHANGED.signal(prev.usb == UsbState::Suspended && new.usb == UsbState::Configured);
+        crate::usb::USB_CHANGED
+            .signal(prev.usb == UsbState::Suspended && new.usb == UsbState::Configured);
     }
     crate::panda_lighting::OLED_WAKE.signal(());
     publish_event(ConnectionStatusChangeEvent(new));
@@ -141,7 +147,13 @@ pub(crate) async fn load_preferred_connection() -> ConnectionType {
         #[cfg(feature = "_no_usb")]
         None => ConnectionType::Ble,
         #[cfg(not(feature = "_no_usb"))]
-        None => if cfg!(feature="diagnostic_receiver_default") {ConnectionType::Ble} else {ConnectionType::Usb},
+        None => {
+            if cfg!(feature = "diagnostic_receiver_default") {
+                ConnectionType::Ble
+            } else {
+                ConnectionType::Usb
+            }
+        }
     }
 }
 
@@ -175,7 +187,8 @@ mod tests {
     use embassy_time::{Duration, Timer};
 
     use super::{
-        CONNECTION_STATUS, ConnectionStatus, ConnectionType, UsbState, set_preferred_connection, set_usb_state,
+        CONNECTION_STATUS, ConnectionStatus, ConnectionType, UsbState, set_preferred_connection,
+        set_usb_state,
     };
     use crate::event::{ConnectionStatusChangeEvent, EventSubscriber, SubscribableEvent};
     use crate::hid::{KeyboardReport, Report};
@@ -250,7 +263,10 @@ mod tests {
         // Re-setting the same value should not publish.
         set_usb_state(UsbState::Configured);
 
-        match block_on(select(Timer::after(Duration::from_millis(1)), sub.next_event())) {
+        match block_on(select(
+            Timer::after(Duration::from_millis(1)),
+            sub.next_event(),
+        )) {
             Either::First(_) => {}
             Either::Second(event) => panic!("unexpected status change event: {:?}", event),
         }
@@ -288,8 +304,12 @@ mod tests {
             matches!(USB_REPORT_CHANNEL.try_receive(), Ok(Report::MouseReport(report)) if report.buttons == 0),
             "USB_REPORT_CHANNEL should release mouse buttons after the keyboard report"
         );
-        assert!(matches!(USB_REPORT_CHANNEL.try_receive(), Ok(Report::MediaKeyboardReport(r)) if r.usage_id == 0));
-        assert!(matches!(USB_REPORT_CHANNEL.try_receive(), Ok(Report::SystemControlReport(r)) if r.usage_id == 0));
+        assert!(
+            matches!(USB_REPORT_CHANNEL.try_receive(), Ok(Report::MediaKeyboardReport(r)) if r.usage_id == 0)
+        );
+        assert!(
+            matches!(USB_REPORT_CHANNEL.try_receive(), Ok(Report::SystemControlReport(r)) if r.usage_id == 0)
+        );
         assert!(USB_REPORT_CHANNEL.try_receive().is_err());
     }
 
@@ -323,9 +343,15 @@ mod tests {
                 .try_receive()
                 .expect("USB_REPORT_CHANNEL should contain keyboard all-up report"),
         );
-        assert!(matches!(USB_REPORT_CHANNEL.try_receive(), Ok(Report::MouseReport(r)) if r.buttons == 0));
-        assert!(matches!(USB_REPORT_CHANNEL.try_receive(), Ok(Report::MediaKeyboardReport(r)) if r.usage_id == 0));
-        assert!(matches!(USB_REPORT_CHANNEL.try_receive(), Ok(Report::SystemControlReport(r)) if r.usage_id == 0));
+        assert!(
+            matches!(USB_REPORT_CHANNEL.try_receive(), Ok(Report::MouseReport(r)) if r.buttons == 0)
+        );
+        assert!(
+            matches!(USB_REPORT_CHANNEL.try_receive(), Ok(Report::MediaKeyboardReport(r)) if r.usage_id == 0)
+        );
+        assert!(
+            matches!(USB_REPORT_CHANNEL.try_receive(), Ok(Report::SystemControlReport(r)) if r.usage_id == 0)
+        );
         assert!(USB_REPORT_CHANNEL.try_receive().is_err());
     }
 
@@ -352,9 +378,15 @@ mod tests {
                 .try_receive()
                 .expect("BLE_REPORT_CHANNEL should contain keyboard all-up report"),
         );
-        assert!(matches!(BLE_REPORT_CHANNEL.try_receive(), Ok(Report::MouseReport(r)) if r.buttons == 0));
-        assert!(matches!(BLE_REPORT_CHANNEL.try_receive(), Ok(Report::MediaKeyboardReport(r)) if r.usage_id == 0));
-        assert!(matches!(BLE_REPORT_CHANNEL.try_receive(), Ok(Report::SystemControlReport(r)) if r.usage_id == 0));
+        assert!(
+            matches!(BLE_REPORT_CHANNEL.try_receive(), Ok(Report::MouseReport(r)) if r.buttons == 0)
+        );
+        assert!(
+            matches!(BLE_REPORT_CHANNEL.try_receive(), Ok(Report::MediaKeyboardReport(r)) if r.usage_id == 0)
+        );
+        assert!(
+            matches!(BLE_REPORT_CHANNEL.try_receive(), Ok(Report::SystemControlReport(r)) if r.usage_id == 0)
+        );
         assert!(BLE_REPORT_CHANNEL.try_receive().is_err());
     }
 

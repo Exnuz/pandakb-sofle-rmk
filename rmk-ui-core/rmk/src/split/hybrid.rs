@@ -16,8 +16,35 @@ use embassy_sync::{blocking_mutex::Mutex, signal::Signal};
 use embassy_time::{Instant, Timer};
 
 static SOURCE: Mutex<RawMutex, RefCell<Source>> = Mutex::new(RefCell::new(Source::new()));
+static LOCAL_SINCE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static LOCAL_HITS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub fn local_keys() -> u32 {
+    SOURCE.lock(|s| s.borrow().frame.held & 0x1fff_ffff)
+}
+pub fn take_local_hits() -> u32 {
+    let hits = LOCAL_HITS.swap(0, Relaxed);
+    if hits != 0 && (now() as u32).wrapping_sub(LOCAL_SINCE.load(Relaxed)) <= 1200 {
+        hits
+    } else {
+        0
+    }
+}
+
 static RIGHT_COOKIE: AtomicU16 = AtomicU16::new(0);
 static ACK: Mutex<RawMutex, RefCell<Option<(u64, u16)>>> = Mutex::new(RefCell::new(None));
+static WAKE_GATE: Mutex<RawMutex, RefCell<super::hybrid_model::WakeGate>> =
+    Mutex::new(RefCell::new(super::hybrid_model::WakeGate::new()));
+pub(super) fn reserve_wake() -> bool {
+    crate::state::active_transport().is_some()
+        && WAKE_GATE.lock(|g| g.borrow_mut().reserve(crate::state::route_generation()))
+}
+pub(crate) fn consume_wake() -> bool {
+    let peer = left_cookie();
+    WAKE_GATE.lock(|g| {
+        g.borrow_mut()
+            .consume(peer, crate::state::route_generation())
+    })
+}
 static ROUTER: Mutex<RawMutex, RefCell<Router>> = Mutex::new(RefCell::new(Router::new()));
 pub(crate) static RETIRE_RADIO: Signal<RawMutex, ()> = Signal::new();
 static WORK: Signal<RawMutex, ()> = Signal::new();
@@ -45,7 +72,7 @@ pub fn last_route() -> u8 {
     if RIGHT_COOKIE.load(Relaxed) != 0 {
         ROUTE.load(Relaxed)
     } else {
-        ROUTER.lock(|s| s.borrow().route)
+        ROUTER.lock(|s| s.borrow().recent_route(now()))
     }
 }
 pub(super) fn set_legacy(old: bool) {
@@ -57,10 +84,25 @@ pub(super) fn set_legacy(old: bool) {
     }
 }
 pub(crate) fn record(id: u8, pressed: bool) -> ([u8; 6], [u8; 8]) {
-    SOURCE.lock(|s| {
+    let (frame, history, changed) = SOURCE.lock(|s| {
         let mut src = s.borrow_mut();
-        (src.update_id(id, pressed).pack(), src.history)
-    })
+        let before = src.frame.seq;
+        let frame = src.update_id(id, pressed);
+        (frame.pack(), src.history, frame.seq != before)
+    });
+    if changed && id < 29 {
+        if pressed {
+            let stamp = now() as u32;
+            if LOCAL_HITS.load(Relaxed) == 0 || stamp.wrapping_sub(LOCAL_SINCE.load(Relaxed)) > 1200
+            {
+                LOCAL_HITS.store(0, Relaxed);
+                LOCAL_SINCE.store(stamp, Relaxed);
+            }
+            LOCAL_HITS.fetch_or(1 << id, Relaxed);
+        }
+        crate::panda_lighting::OLED_WAKE.signal(());
+    }
+    (frame, history)
 }
 pub(super) fn image() -> ([u8; 6], [u8; 8]) {
     SOURCE.lock(|s| {
@@ -182,7 +224,11 @@ pub(crate) fn left_begin(cookie: u16, snap: [u8; 6], watchdog: bool) -> bool {
         repeated
     });
     WORK.signal(());
-    repeated
+    let known = WAKE_GATE.lock(|g| {
+        g.borrow_mut()
+            .observe(cookie, crate::state::route_generation())
+    });
+    repeated || !known
 }
 pub(crate) fn left_frame(snap: [u8; 6], history: Option<[u8; 8]>) {
     let (wake, count) = ROUTER.lock(|s| {
@@ -196,6 +242,11 @@ pub(crate) fn left_frame(snap: [u8; 6], history: Option<[u8; 8]>) {
         }
         (r.pending(), r.radio_count.wrapping_sub(prev))
     });
+    let cookie = left_cookie();
+    WAKE_GATE.lock(|g| {
+        g.borrow_mut()
+            .observe(cookie, crate::state::route_generation())
+    });
     for _ in 0..count {
         crate::panda_link::radio_press();
     }
@@ -205,6 +256,7 @@ pub(crate) fn left_frame(snap: [u8; 6], history: Option<[u8; 8]>) {
 }
 pub(crate) fn left_disconnect() {
     RETIRE_RADIO.reset();
+    WAKE_GATE.lock(|g| g.borrow_mut().disconnect());
     ROUTER.lock(|s| s.borrow_mut().disconnect(now()));
     WIRED_WAKE.signal(());
     WORK.signal(());
@@ -362,7 +414,15 @@ pub async fn control_left() {
                 && standalone()
             {
                 let mut msg = msg;
-                if let SplitMessage::LinkHistory { part: 2, ref mut samples, .. } = msg {
+                if let SplitMessage::Live49(ref mut data) = msg {
+                    data[22..26].copy_from_slice(&epoch.token().to_le_bytes());
+                }
+                if let SplitMessage::LinkHistory {
+                    part: 2,
+                    ref mut samples,
+                    ..
+                } = msg
+                {
                     samples[11..].copy_from_slice(&epoch.token().to_le_bytes());
                 }
                 let _ = OUT.try_send(msg);
@@ -384,6 +444,7 @@ pub async fn control_right() {
         wait_standalone().await;
         // Preserve the graph but never carry held positions across sessions.
         crate::panda_history::reset_matrix();
+        crate::panda_stats::reset_remote();
         let mut epoch = super::panda_sync::WireEpoch::default();
         let mut palette = super::panda_sync::PaletteRx::new();
         palette.enable_delta(true);
@@ -397,6 +458,9 @@ pub async fn control_right() {
             if !OUT.is_full() {
                 if let Some(msg) = ack.take() {
                     let _ = OUT.try_send(msg);
+                } else if crate::panda_link::take_oled_change() {
+                    let _ =
+                        OUT.try_send(SplitMessage::LinkReport(crate::panda_link::report_frame()));
                 } else if Instant::now() >= due {
                     let msg = match report {
                         0 => SplitMessage::PandaHello {
@@ -422,8 +486,11 @@ pub async fn control_right() {
                 && standalone()
             {
                 match message {
-                    SplitMessage::LinkHistory { part: 2, samples, .. }
-                        if !crate::panda_history::wire_matches(&samples, epoch.token()) => {}
+                    SplitMessage::Live49(data)
+                        if epoch.token() == 0 || data[22..26] != epoch.token().to_le_bytes() => {}
+                    SplitMessage::LinkHistory {
+                        part: 2, samples, ..
+                    } if !crate::panda_history::wire_matches(&samples, epoch.token()) => {}
                     SplitMessage::WireOpen(token) if token != 0 => {
                         if epoch.open(token) {
                             OUT.clear();
@@ -433,6 +500,7 @@ pub async fn control_right() {
                             stats.extended = true;
                             stats.fingers_supported = true;
                             crate::panda_history::reset();
+                            crate::panda_stats::reset_remote();
                         }
                         ack = Some(SplitMessage::WireReady(token));
                     }

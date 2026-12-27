@@ -29,11 +29,17 @@ impl Keyboard<'_> {
             }
         });
         self.held_buffer.keys.retain(|k| {
-            if k.state != KeyState::WaitingCombo {
-                return true;
+            match k.state {
+                // A released dance still waiting for the double-tap window
+                // has no remaining physical release to consume.
+                KeyState::Released(_) | KeyState::EarlyFired(_) => false,
+                KeyState::WaitingCombo | KeyState::Pressed(_) | KeyState::Holding(_) => {
+                    let _ = self.cancelled_chord.push(k.event.pos);
+                    false
+                }
+                // Already dispatched actions must unwind their own releases.
+                KeyState::FlowTapped(_) | KeyState::ProcessedButReleaseNotReportedYet(_) => true,
             }
-            let _ = self.cancelled_chord.push(k.event.pos);
-            false
         });
     }
 

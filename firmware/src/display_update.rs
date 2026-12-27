@@ -102,6 +102,83 @@ impl PanelRetry {
     }
 }
 
+/// SSD1306 ownership stays with ui_task. Unknown after an interrupted transfer
+/// means both power state and display RAM are untrusted.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Panel {
+    #[default]
+    Unknown,
+    Off,
+    On(u8),
+}
+pub trait PanelBus {
+    async fn transfer(&mut self, prefix: u8, bytes: &[u8]) -> bool;
+}
+impl Panel {
+    pub async fn sleep(&mut self, bus: &mut impl PanelBus) -> bool {
+        if *self == Self::Off {
+            return true;
+        }
+        *self = Self::Unknown;
+        if !bus.transfer(0, &[0xAE]).await {
+            return false;
+        }
+        *self = Self::Off;
+        true
+    }
+    pub async fn present(
+        &mut self,
+        bus: &mut impl PanelBus,
+        contrast: u8,
+        frame: &[u8; 512],
+        previous: &[u8; 512],
+    ) -> bool {
+        let old = core::mem::take(self);
+        let force = !matches!(old, Self::On(_));
+        if force {
+            if !bus
+                .transfer(
+                    0,
+                    &[
+                        0xAE, 0xD5, 0x80, 0xA8, 31, 0xD3, 0, 0x40, 0x8D, 0x14, 0x20, 0, 0xA1, 0xC8,
+                        0xDA, 2, 0x81, contrast, 0xD9, 0xF1, 0xDB, 0x40, 0xA4, 0xA6,
+                    ],
+                )
+                .await
+            {
+                return false;
+            }
+        } else if old != Self::On(contrast) && !bus.transfer(0, &[0x81, contrast]).await {
+            return false;
+        }
+        if force || frame != previous {
+            for page in 0..4 {
+                let base = page * 128;
+                let plan =
+                    dirty_spans(&previous[base..base + 128], &frame[base..base + 128], force);
+                for span in plan.spans() {
+                    if !bus.transfer(0, &span.page_command(page as u8)).await {
+                        return false;
+                    }
+                    for bytes in frame[base + span.start as usize..base + span.end as usize]
+                        .chunks(DATA_CHUNK_BYTES)
+                    {
+                        if !bus.transfer(0x40, bytes).await {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        // Never expose a stale or partially initialized first image.
+        if force && !bus.transfer(0, &[0xAF]).await {
+            return false;
+        }
+        *self = Self::On(contrast);
+        true
+    }
+}
+
 /// Sample changing wire metrics at most four times a second without delaying
 /// route transitions, key counters, or other OLED content.
 #[derive(Default)]
@@ -132,6 +209,16 @@ impl WireMeter {
         (quality, rtt)
     }
 }
+/// Resolve availability and fresh key routing once for the header and notice.
+/// Never display a requested cable before its input path is qualified.
+pub fn route(ble: bool, wire: bool, mode: u8, last: u8) -> u8 {
+    if wire && mode != 1 && (!ble || mode == 2 || last != 1) {
+        2
+    } else {
+        u8::from(ble)
+    }
+}
+
 /// Link changes are independent of keyboard host or RGB animation speed.
 #[derive(Default)]
 pub struct RouteNotice {
@@ -147,13 +234,7 @@ impl RouteNotice {
         duration: u32,
         still: bool,
     ) -> (u8, u8) {
-        let path = if wire {
-            2
-        } else if ble {
-            1
-        } else {
-            0
-        };
+        let path = route(ble, wire, 0, 0);
         if self.previous.replace(path).is_some_and(|old| old != path) {
             self.start = Some(now);
         }
@@ -297,12 +378,44 @@ impl SmoothWpm {
         self.value(now)
     }
 }
+/// RIGHT has no local substitute for LEFT history. A partial or expired
+/// transfer cannot resurrect a graph from a preceding connection.
+pub fn right_page(
+    page: u8,
+    telemetry_ready: bool,
+    live_requested: bool,
+    live_ready: bool,
+    graph_ready: bool,
+) -> (u8, bool) {
+    if !telemetry_ready {
+        return (0, true);
+    }
+    if page != 0 {
+        return (page, false);
+    }
+    if live_requested {
+        (8, !live_ready)
+    } else {
+        (0, !graph_ready)
+    }
+}
+
+/// One combined stream, irrespective of where the switch was scanned.
+pub fn speed_source(available: bool, wpm: &core::sync::atomic::AtomicU16) -> u16 {
+    if available {
+        wpm.load(core::sync::atomic::Ordering::Relaxed)
+    } else {
+        0
+    }
+}
+
 pub struct History {
+    epoch: u32,
     pub samples: [u8; 30],
     last: Option<u64>,
     peak: u8,
     average_values: [u16; 60],
-    average_valid: [bool; 60],
+    average_valid: [u8; 8],
     average_next: u8,
     period: u8,
     average_last: Option<u64>,
@@ -312,17 +425,26 @@ pub struct History {
 impl History {
     pub const fn new() -> Self {
         Self {
+            epoch: 0,
             samples: [0; 30],
             last: None,
             peak: 0,
             average_values: [0; 60],
-            average_valid: [false; 60],
+            average_valid: [0; 8],
             average_next: 0,
             period: 0,
             average_last: None,
             average_sum: 0,
             average_count: 0,
         }
+    }
+    pub fn update_left(&mut self, epoch: u32, now: u64, wpm: u16, period: u8) -> ([u8; 30], u16) {
+        if self.epoch != epoch {
+            *self = Self::new();
+            self.epoch = epoch;
+        }
+        self.update_period(now, wpm, period);
+        (self.live(wpm), self.average())
     }
     pub fn update(&mut self, now: u64, wpm: u16) {
         self.update_period(now, wpm, 0);
@@ -372,12 +494,15 @@ impl History {
     }
     fn average_push(&mut self, value: Option<u16>) {
         let index = self.average_next as usize;
-        if self.average_valid[index] {
+        let bit = 1 << (index % 8);
+        let flags = &mut self.average_valid[index / 8];
+        if *flags & bit != 0 {
             self.average_sum -= self.average_values[index] as u32;
             self.average_count -= 1;
         }
-        self.average_valid[index] = value.is_some();
+        *flags &= !bit;
         if let Some(value) = value {
+            *flags |= bit;
             self.average_values[index] = value;
             self.average_sum += value as u32;
             self.average_count += 1;
@@ -396,7 +521,7 @@ impl History {
         }
         self.average_last = Some(last + steps * 1000);
         if steps >= 60 {
-            self.average_valid.fill(false);
+            self.average_valid.fill(0);
             self.average_sum = 0;
             self.average_count = 0;
         }

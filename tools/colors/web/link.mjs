@@ -1,8 +1,18 @@
 // SPDX-License-Identifier: MIT
 const limits=[2,3,1,100,100,200,200,3,3,3,45];
 export function validateLink(v){
- if(!Array.isArray(v)||v.length!==11||!(v[10]&1)||(v[10]&6)===6||limits.some((max,i)=>!Number.isInteger(v[i])||v[i]<0||v[i]>max)) throw new Error('Invalid link settings');
+ if(!Array.isArray(v)||![11,19].includes(v.length)||v.slice(11).some((n,i)=>!Number.isInteger(n)||n<0||n>[2,3,3,1,1,1,3,1][i])||!(v[10]&1)||(v[10]&6)===6||limits.some((max,i)=>!Number.isInteger(v[i])||v[i]<0||v[i]>max)) throw new Error('Invalid link settings');
  return [...v];
+}
+const shifts=[0,2,4,6,7,8,9,11];
+export function decodeDisplay(bits){
+ if(!Number.isInteger(bits)||bits<0||bits>4095||(bits&3)===3)throw new Error('Unsupported display options');
+ return shifts.map((s,i)=>(bits>>s)&([3,3,3,1,1,1,3,1][i]));
+}
+export function encodeDisplay(values){
+ validateLink(values);
+ if(values.length!==19)throw new Error('RC9.49 required');
+ return shifts.reduce((bits,s,i)=>bits|(values[i+11]<<s),0);
 }
 const word=(p,i)=>p[i]|p[i+1]<<8;
 export function decodeLink(p,f){
@@ -87,17 +97,18 @@ export function attachLink(root,session,run,notify,monitor,board,remember){
    }
  }
  function unsupported(data){
-   return !!data&&bound?.capability.link===1&&(data[1]>2||data[10]!==1);
+   return !!data&&((bound?.capability.link===1&&(data[1]>2||data[10]!==1))||(data.length===19&&bound?.linkSettings.length!==19));
  }
  function fields(){
    const a=Array.from({length:10},(_,i)=>Number(el('link-'+i).value||'NaN')+([5,6].includes(i)?100:0));
    a.push(1+2*Number(el('link-10')?.value??0)+8*Number(el('link-11')?.value??0));
+   if(bound.linkSettings.length===19)for(let i=12;i<20;i++)a.push(Number(el('link-'+i).value));
    return validateLink(a);
  }
  function stage(data){
    store(validateLink(data));unsaved=true;
    if(!bound)return;
-   if(unsupported(data)){dirty=bound.linkEdited=true;notify('Requires RC9.26');return;}
+   if(unsupported(data)){dirty=bound.linkEdited=true;notify(data.length===19?'Requires RC9.49':'Requires RC9.26');return;}
    values=[...data];dirty=true;bound.linkEdited=true;mount(language==='ru');
    el('link-panel').open=true;el('link-save').disabled=true;document.getElementById('save-all').disabled=true;
    el('link-note').textContent=language==='ru'?'Черновик загружен. Сначала примените изменения.':'Draft loaded. Preview before saving.';paint();
@@ -121,6 +132,17 @@ export function attachLink(root,session,run,notify,monitor,board,remember){
     labels.push([t('Performance','Режим работы'),[t('Balanced','Баланс'),t('Performance','Быстрый'),t('Battery Saver','Экономия')]],
       [t('RGB transition','Переход RGB'),['100 ms','0 ms','50 ms','150 ms','200 ms','300 ms']]);
   }
+  const paired=bound.linkSettings.length===19;
+  if(paired){
+    labels[1][1][1]=t('Overview · WPM','Обзор · WPM');
+    const on=[t('Show','Показать'),t('Hide','Скрыть')];
+    labels.push([t('Right OLED · page 0','Правый OLED · стр. 0'),[t('Auto · Live with Overview','Авто · Live с обзором'),'Live','Speed']],
+      [t('Tap visibility','Видимость нажатия'),['80 ms',t('Off','Выкл.'),'50 ms','120 ms']],
+      [t('Live · FPS limit','Live · лимит FPS'),['30','20','15','10']],
+      ['HELD',on],['PEAK',on],[t('RIGHT feedback','Отклик RIGHT'),[t('Local','Локальный'),t('Via LEFT','Через LEFT')]],
+      [t('WPM window','Окно WPM'),['2 s','1 s','3 s','5 s']],
+      [t('Numeric keypad · WPM','Цифровой блок · WPM'),[t('Always','Всегда'),t('With Num Lock','С Num Lock')]]);
+  }
   const open=el('link-panel')?.open;
   root.innerHTML='<details id="link-panel"><summary>'+t('Connection, screens & power','Связь, экраны и питание')+'</summary><p id="link-result" role="status"></p><div id="link-fields"></div><div class="toolbar"><button id="link-apply">'+t('Preview settings','Применить в ОЗУ')+'</button><button id="link-save">'+t('Save all','Сохранить всё')+'</button><button id="link-refresh">'+t('Read status','Прочитать статус')+'</button><label><input id="link-watch" type="checkbox"> '+t('Monitor · 2 s','Мониторинг · 2 с')+'</label></div><p id="link-note" class="hint"></p><pre id="link-info"></pre><canvas id="link-graph" height="76" width="650"></canvas><p class="hint">'+t('TRRS response rate · last 60 samples. VDDH is a rail estimate. Shared timers never connect batteries. Save all writes settings and statistics.','Ответы TRRS · 60 последних замеров. VDDH — оценка питания. Общие таймеры не управляют цепью питания. «Сохранить всё» записывает настройки и статистику.')+'</p></details>';
   const row=el('link-apply').parentNode;
@@ -137,13 +159,16 @@ export function attachLink(root,session,run,notify,monitor,board,remember){
     button('link-clock',t('Sync local date','Сверить дату с ПК'),()=>activity(true));
     el('link-panel').insertAdjacentHTML('beforeend','<pre id="link-days"></pre><div id="link-heat"></div>');
   }
+  if(paired)button('link-peak',t('Reset PEAK','Сбросить PEAK'),()=>run(async()=>{
+    const c=bound;await c.resetPeak();if(session()===c)notify(t('PEAK reset to current holds','PEAK сброшен до числа удерживаемых клавиш'));
+  }));
   if(watch){clearTimeout(timer);queueMicrotask(schedule);}
   labels.forEach(([text,choices],i)=>{
     const label=document.createElement('label');label.textContent=text;
     const field=document.createElement(choices?'select':'input');field.id='link-'+i;
     if(choices)choices.forEach((v,j)=>field.add(new Option(v,String(j))));
     else {field.type='number';field.min=i<5?0:-100;field.max=100;field.step=1;}
-    field.value=String(i===10?(values[10]>>1)&3:i===11?values[10]>>3:values[i]-([5,6].includes(i)?100:0));
+    field.value=String(i>=12?(values[i-1]??bound.linkSettings[i-1]):i===10?(values[10]>>1)&3:i===11?values[10]>>3:values[i]-([5,6].includes(i)?100:0));
     field.oninput=()=>{
       try{const next=fields();remember();values=next;store(next);}
       catch{notify(t('Invalid setting','Некорректное значение'));}
@@ -217,6 +242,11 @@ export function attachLink(root,session,run,notify,monitor,board,remember){
     lines.push('TRRS RX '+f.physical+'   OK '+f.accepted+'   DUP '+f.duplicate+'   DROP '+f.rejected,
       'Fallback '+f.fallback+'   Errors '+f.errors+'   Pending '+f.pending);
   }
+  if(m.live){
+    const d=m.live;
+    lines.push('BLE RTT '+(d.ble?d.ble+' ms':'—')+'   MAX '+(d.maxBle?d.maxBle+' ms':'—')+'   TRRS MAX '+(d.maxWire?(d.maxWire/1000).toFixed(1)+' ms':'—'),
+      (language==='ru'?'Очередь MAX ':'Queue MAX ')+d.depth+'/64   '+(language==='ru'?'Восстановлено ':'Repaired ')+d.repairs+'   '+(language==='ru'?'Смен пути ':'Switches ')+d.switches+'   Live gaps ~'+d.gaps);
+  }
   el('link-info').textContent=lines.join('\n');
   const g=el('link-graph').getContext('2d');g.fillStyle='#101822';g.fillRect(0,0,650,76);
   samples.forEach((q,i)=>{g.fillStyle=q==null?'#62778a':q>=80?'#43d9b8':'#f3af54';const h=q==null?2:2+q*.68;g.fillRect(5+i*10.65,73-h,8,h);});
@@ -257,7 +287,7 @@ export function attachLink(root,session,run,notify,monitor,board,remember){
   }
   if(dirty&&unsupported(draft)){
     el('link-apply').disabled=true;
-    el('link-note').textContent='Draft requires RC9.26. Export or discard it.';
+    el('link-note').textContent=draft.length===19?'Draft requires RC9.49.':'Draft requires RC9.26. Export or discard it.';
   }
   if(c.linkChanged&&c.linkUnsaved){
     c.linkEdited=dirty=true;

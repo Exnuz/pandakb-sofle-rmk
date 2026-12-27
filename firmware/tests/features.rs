@@ -117,7 +117,13 @@ pub fn verify(){
  panda_lighting::HUE.store(0,Relaxed);panda_lighting::SAT.store(255,Relaxed);assert_eq!(panda_lighting::color(5,100,0,0,0),[48,0,0]);panda_lighting::SAT.store(0,Relaxed);assert_eq!(panda_lighting::color(5,100,0,0,0),[48,48,48]);
  assert_eq!(panda_lighting::color(0,100,0,0,0),[0;3]);assert_ne!(panda_lighting::color(0,100,0,0,8),[0;3]);
  for hue in 0..=255{panda_lighting::HUE.store(hue,Relaxed);for mode in 0..8{for index in 0..36{assert!(panda_lighting::color(mode,100,7,u64::MAX,index).iter().all(|v|*v<=48));assert_eq!(panda_lighting::color(mode,0,7,u64::MAX,index),[0;3]);}}}
- let mut wpm=panda_wpm::Estimator::new();assert_eq!(wpm.sample(0),0);assert!(wpm.sample(1)>0,"Typing must appear on the next 250 ms sample");for _ in 0..8{wpm.sample(5);}assert_eq!(wpm.sample(5),240,"Five keys per 250 ms is 240 WPM");for _ in 0..8{wpm.sample(0);}assert_eq!(wpm.sample(0),0,"Idle window must decay fully to zero");
+ let mut wpm=panda_wpm::Estimator::new();
+ assert_eq!(wpm.sample_at(0,0,2),0);
+ wpm.record_at(4,0,100,0);
+ assert!(wpm.sample_at(250,0,2)>0,"Typing must appear on the next 250 ms sample");
+ for bucket in 1..=8 { for _ in 0..5 { wpm.record_at(4,0,bucket*250,0); } }
+ assert_eq!(wpm.sample_at(2250,0,2),240,"Five keys per 250 ms is 240 WPM");
+ assert_eq!(wpm.sample_at(4250,0,2),0,"Idle window must decay fully to zero");
  let mut matrix=panda_matrix::MatrixState::new(10,6);
  for row in 0..10{for col in 0..6{matrix.update(&key(row,col,true));assert!(matrix.read(row,col));let mut report=[0;30];matrix.read_all(&mut report);assert_eq!(report[row as usize],1<<col);assert_eq!(report.iter().map(|v|v.count_ones()).sum::<u32>(),1);matrix.update(&key(row,col,false));assert!(!matrix.read(row,col));}}
  // Unlock uses physical positions, including menu-consumed buttons.

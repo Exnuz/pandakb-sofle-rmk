@@ -239,7 +239,7 @@ def release_environment(environ):
             raise RuntimeError(f'Remove inherited {key}; release inputs must come from the captured project configuration.')
     # Empty overrides also disable wrappers configured in CARGO_HOME/config.toml.
     env['RUSTC_WRAPPER'] = env['RUSTC_WORKSPACE_WRAPPER'] = ''
-    env['DEFMT_LOG'] = 'error'
+    env['DEFMT_LOG'] = 'off'
     return env
 
 
