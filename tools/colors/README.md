@@ -1,6 +1,6 @@
 # Keyboard Colors
 
-Version **0.10 local** accompanies RC9.38. Offline editing was smoke-tested in
+Version **0.11 local** works with RC9.38. Use the top tabs to edit LEDs, preview effects, inspect split links or manage settings and projects. The connection tab displays the last device reading separately from uncommitted changes. A missing TRRS reply cannot establish whether a plug is inserted. Offline editing was smoke-tested in
 Chrome. Physical keyboard and WebHID acceptance are still required.
 
 Independently authored WebHID editor for supported keyboard color profiles.

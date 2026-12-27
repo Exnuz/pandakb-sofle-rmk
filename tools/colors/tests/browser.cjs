@@ -25,7 +25,7 @@ const path=require('node:path');
         else if(r[0]===17)r[1]=8;
         else if(op===172)r.set([2,172,80,67,79,76,1,2,1,8,72,1,153,1,1,1,1,1,17]);
         else if(op===167)r.fill(32,5,5+3*r[4]);
-        else if(op===173){r.set([31,9,31,9,0,0,2,8,20,0,255,128,0,0,0],2);r.set([255,89],23);r.set([1,3],28);}
+        else if(op===173){r.set([31,9,31,9,0,0,2,8,20,0,255,128,0,0,0],2);r.set([255,89],23);r.set([1,window.noWire?1:3],28);}
         else if(op===177)r.set(Array(5).fill([8,20,0,255,128]).flat(),2);
         else if(op===179){view.setUint16(30,2,true);r.set([0,0,0,128,1,0,0,0,0,1,1,1,0,0,0,0,1,1,0,255,0,1,2,3,4,5,6,7],2);}
         else if(op===174)view.setUint32(3,3119611764,true);
@@ -34,7 +34,7 @@ const path=require('node:path');
         else if(op===184||op===185){r.set([1,5,99],2);if(op===185)r[26]=1;}
         else if(op===186){
           if(!r[2])r[27]=1;
-          else if(r[2]===254)view.setUint32(3,70000,true);
+          else if(r[2]===254)view.setUint32(3,window.noWire?0:70000,true);
           else{r[30]=1;if(r[2]>=3)view.setUint32(4,10,true);}
         }else if(![169,171].includes(op))throw Error('unexpected write '+op);
         const event=new Event('inputreport');event.data=view;this.dispatchEvent(event);
@@ -45,12 +45,38 @@ const path=require('node:path');
   });
   await page.goto(url);await page.waitForSelector('.led');
   await page.selectOption('#language','ru');await page.click('#detect');
-  await page.waitForSelector('#link-panel');await page.click('#link-panel summary');
+  await page.click('#tab-link');await page.waitForSelector('#link-result');
+  assert.match(await page.textContent('#link-result'),/TRRS \+ BLE/);
+  await page.click('#tab-keys');
+  const positions=await page.locator('.underglow .led').evaluateAll(nodes=>Object.fromEntries(nodes.map(el=>{
+    const b=el.getBoundingClientRect();return [el.dataset.led,[b.x+b.width/2,b.y+b.height/2]];
+  })));
+  assert.equal(Object.keys(positions).length,14);
+  for(let i=0;i<7;i++){
+    assert(Math.abs(positions[i][0]+positions[36+i][0]-positions[0][0]-positions[36][0])<1);
+    assert.equal(positions[i][1],positions[36+i][1]);
+  }
+  assert(positions[2][1]<positions[1][1]&&positions[1][1]<positions[0][1]&&positions[0][1]<positions[4][1]);
+  await page.click('[data-led="4"]');
+  const pressed=await page.getAttribute('[data-led="4"]','aria-pressed');
+  await page.click('#tab-effects');await page.waitForSelector('#sim-rgb');
+  await page.click('#tab-keys');
+  assert.equal(await page.getAttribute('[data-led="4"]','aria-pressed'),pressed);
+  await page.click('#tab-link');
   assert(await page.isDisabled('#save'));
   assert.match(await page.textContent('#link-info'),/70000/);
+  await page.evaluate(()=>window.noWire=true);
+  await page.click('#link-refresh');
+  await page.waitForFunction(()=>document.querySelector('#link-result').dataset.live==='false');
+  assert.match(await page.textContent('#link-result'),/Нет подтверждённого ответа TRRS/);
+  assert.match(await page.textContent('#link-info'),/TRRS RX 0/);
+  await page.evaluate(()=>window.noWire=false);
+  await page.click('#link-refresh');
+  await page.waitForFunction(()=>document.querySelector('#link-result').dataset.live==='true');
   await page.click('#link-activity');await page.waitForSelector('#link-heat span');
   assert.equal(await page.locator('#link-heat span').count(),60);
   await page.selectOption('#link-0','2');
+  assert.match(await page.textContent('#link-result'),/Auto/);
   await page.click('#undo');assert.equal(await page.inputValue('#link-0'),'0');
   await page.click('#redo');assert.equal(await page.inputValue('#link-0'),'2');
   await page.click('#disconnect');await page.click('#detect');
@@ -61,7 +87,7 @@ const path=require('node:path');
   await page.waitForFunction(()=>document.querySelector('header').textContent.includes('Offline ready'));
   await page.context().setOffline(true);await page.reload();await page.waitForSelector('.led');
   assert.equal(await page.locator('.led').count(),72);
-  await page.click('#detect');await page.waitForSelector('#link-panel');
+  await page.click('#detect');await page.click('#tab-link');await page.waitForSelector('#link-panel');
   assert.equal(await page.inputValue('#link-0'),'2');
   assert(await page.isDisabled('#save-all'));
   await page.evaluate(()=>document.querySelector('#link-discard').click());
@@ -74,7 +100,7 @@ const path=require('node:path');
   page.once('dialog',dialog=>dialog.accept());
   await page.evaluate(()=>document.querySelector('#prepare-legacy').click());
   await page.waitForFunction(()=>window.legacyCount===1&&!document.querySelector('#disconnect').disabled);
-  await page.evaluate(()=>document.querySelectorAll('details').forEach(d=>d.open=true));
+  await page.click('#tab-effects');
   for(let mode=10;mode<=16;mode++){
     await page.selectOption('#pref-mode',String(mode),{force:true});
     assert.equal(await page.inputValue('#slot-mode'),String(mode));

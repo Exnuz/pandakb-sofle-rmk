@@ -26,6 +26,21 @@ export function activityMap(board,heat){
    return {...p,n,percent:total?100*n/total:0};
  })};
 }
+// A successful reply establishes a data path. No jack-detect signal exists.
+export function connectionSummary(mode,s,m,ru=false){
+ const t=(en,local)=>ru?local:en;
+ const policy=['Auto',t('BLE only','Только BLE'),t('Prefer TRRS','Приоритет TRRS')][mode]??'—';
+ const active=s.trrs?(s.ble?'TRRS + BLE':'TRRS'):s.ble?'BLE':t('No link','Нет связи');
+ const info=s.trrs?t('TRRS data confirmed.','Передача данных по TRRS подтверждена.'):
+   mode===1?t('Wire polling disabled by settings.','Опрос TRRS выключен в настройках.'):
+   m.wireState===6?t('Wire task stopped. Restart LEFT.','Опрос остановлен. Перезапустите LEFT.'):
+   m.wireState===5?t('Wire polling inactive. Check firmware versions.','Опрос выключен. Проверьте версии прошивок.'):
+   m.wireState===1?t('Checking TRRS replies.','Проверяем ответы TRRS.'):
+   m.wireState===4?t('TRRS exchange error. Check the counters below.','Ошибка обмена TRRS. Проверьте счётчики ниже.'):
+   m.wireState===3?t('TRRS replies stopped.','Ответы по TRRS прекратились.'):
+   t('No confirmed TRRS reply. Cable presence cannot be sensed.','Нет подтверждённого ответа TRRS. Наличие штекера не определяется.');
+ return t('Device mode','Режим на плате')+' · '+policy+'   /   '+t('Active','Связь')+' · '+active+' — '+info;
+}
 export class LinkDraft {
  constructor(name,storage){
    this.key=name?'sofle:link-draft:2:rmk:'+encodeURIComponent(name):'sofle:link-draft:1';
@@ -107,7 +122,7 @@ export function attachLink(root,session,run,notify,monitor,board,remember){
       [t('RGB transition','Переход RGB'),['100 ms','0 ms','50 ms','150 ms','200 ms','300 ms']]);
   }
   const open=el('link-panel')?.open;
-  root.innerHTML='<details id="link-panel"><summary>'+t('Connection, screens & power','Связь, экраны и питание')+'</summary><div id="link-fields"></div><div class="toolbar"><button id="link-apply">'+t('Preview settings','Применить в ОЗУ')+'</button><button id="link-save">'+t('Save all','Сохранить всё')+'</button><button id="link-refresh">'+t('Read status','Прочитать статус')+'</button><label><input id="link-watch" type="checkbox"> '+t('Monitor · 2 s','Мониторинг · 2 с')+'</label></div><p id="link-note" class="hint"></p><pre id="link-info"></pre><canvas id="link-graph" height="76" width="650"></canvas><p class="hint">'+t('TRRS response rate · last 60 samples. VDDH is a rail estimate. Shared timers never connect batteries. Save all writes settings and statistics.','Ответы TRRS · 60 последних замеров. VDDH — оценка питания. Общие таймеры не управляют цепью питания. «Сохранить всё» записывает настройки и статистику.')+'</p></details>';
+  root.innerHTML='<details id="link-panel"><summary>'+t('Connection, screens & power','Связь, экраны и питание')+'</summary><p id="link-result" role="status"></p><div id="link-fields"></div><div class="toolbar"><button id="link-apply">'+t('Preview settings','Применить в ОЗУ')+'</button><button id="link-save">'+t('Save all','Сохранить всё')+'</button><button id="link-refresh">'+t('Read status','Прочитать статус')+'</button><label><input id="link-watch" type="checkbox"> '+t('Monitor · 2 s','Мониторинг · 2 с')+'</label></div><p id="link-note" class="hint"></p><pre id="link-info"></pre><canvas id="link-graph" height="76" width="650"></canvas><p class="hint">'+t('TRRS response rate · last 60 samples. VDDH is a rail estimate. Shared timers never connect batteries. Save all writes settings and statistics.','Ответы TRRS · 60 последних замеров. VDDH — оценка питания. Общие таймеры не управляют цепью питания. «Сохранить всё» записывает настройки и статистику.')+'</p></details>';
   const row=el('link-apply').parentNode;
   if(advanced)el('link-panel').insertAdjacentHTML('beforeend','<p class="hint">'+t('Sync local date after LEFT restarts. Four dated records. Key counts by position reset on reboot.','После перезапуска LEFT сверьте дату. Хранятся 4 даты. Карта нажатий сбрасывается при перезапуске.')+'</p>');
   const button=(id,name,action)=>{const b=document.createElement('button');b.id=id;b.textContent=name;b.onclick=action;row.append(b);};
@@ -146,7 +161,7 @@ export function attachLink(root,session,run,notify,monitor,board,remember){
   el('link-save').onclick=()=>document.getElementById('save-all').click();
   el('link-refresh').onclick=()=>refresh();
   el('link-watch').checked=watch;el('link-watch').onchange=()=>{watch=el('link-watch').checked;schedule();};
-  el('link-panel').open=!!open;el('link-panel').ontoggle=schedule;
+  el('link-panel').open=open??!root.closest('[role=tabpanel]')?.hidden;el('link-panel').ontoggle=schedule;
  }
  async function activity(sync){
   const c=bound,ru=language==='ru';
@@ -185,12 +200,15 @@ export function attachLink(root,session,run,notify,monitor,board,remember){
   const mark=x=>x==null?'—':x?'ON':'OFF',v=x=>x?(x/1000).toFixed(3)+' V':'—';
   const versions=bound.statusSnapshot.versions;
   const version=n=>n?(n>>8)+'.'+(n&255):'—';
+  const result=el('link-result');
+  result.dataset.live=String(s.trrs);
+  result.textContent=connectionSummary(bound.linkSettings[0],s,m,language==='ru');
   const lines=[
     'LEFT '+version(versions.left)+'   RIGHT '+version(versions.right)+'   RECEIVER '+version(m.receiverVersion||versions.receiver),
-    ...(bound.capability.link===2?['TRRS '+(['—','probe','on','lost','error','off','stopped'][m.wireState]||'—')+'   Receiver stack '+(m.receiverStack?m.receiverStack+' B':'—')]:[]),
+    ...(bound.capability.link===2?['TRRS '+(['no reply','probe','on','lost','error','off','stopped'][m.wireState]||'—')+'   Receiver stack '+(m.receiverStack?m.receiverStack+' B':'—')]:[]),
     'LEFT USB '+mark(m.usbLeft)+'   RIGHT USB '+mark(m.usbRight)+'   RIGHT RGB '+mark(m.visibleRight),
     'VDDH   L '+v(m.mvLeft)+'   R '+v(m.mvRight),
-    'TRRS '+mark(s.trrs)+'   BLE '+mark(s.ble)+'   Q '+(m.quality??'—')+'%   RTT '+(s.trrs&&m.rttUs?(m.rttUs/1000).toFixed(1)+' ms':'—'),
+    'TRRS '+mark(s.trrs)+'   BLE '+mark(s.ble)+'   Q '+(m.quality==null?'—':m.quality+'%')+'   RTT '+(s.trrs&&m.rttUs?(m.rttUs/1000).toFixed(1)+' ms':'—'),
     'RIGHT → TRRS '+s.wireFirstPresses+'   BLE '+m.radioFirst+'   CRC/invalid '+m.crcOrInvalid+'   timeout '+m.timeouts,
     'Scan max L/R µs   '+m.scanMaxUs+' / '+(m.rightMaxUs??'—')+'   Stack L/R B   '+(m.stackBytes??'—')+' / '+(m.rightStackBytes??'—'),
     'UART '+m.counters.uart+'   DMA '+m.counters.dmaStop+'   late '+m.counters.late+'   clock '+m.counters.clock];
@@ -218,7 +236,7 @@ export function attachLink(root,session,run,notify,monitor,board,remember){
  const update=(client,busy)=>{
   const c=client?.linkStats?client:null;
   root.hidden=!c;
-  if(!c){bound=null;watch=false;clearTimeout(timer);return;}
+  if(!c){bound=null;watch=false;clearTimeout(timer);root.replaceChildren();return;}
   const lang=document.documentElement.lang;
   if(bound===c&&c.linkChanged&&!dirty&&!c.linkUnsaved){
     values=[...c.linkSettings];c.linkChanged=false;mount(lang==='ru');

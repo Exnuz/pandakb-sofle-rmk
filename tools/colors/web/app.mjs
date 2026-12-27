@@ -203,7 +203,11 @@ function render() {
       if (position.matrix) {
         button.style.left = `${position.x / 224 * 94}%`; button.style.top = `${position.y / 64 * 78}%`;
         keys.append(button);
-      } else underglow.append(button);
+      } else {
+        button.style.left = `${position.x / 224 * 100}%`;
+        button.style.top = `${position.y / 70 * 100}%`;
+        underglow.append(button);
+      }
   }
   $('leds').append(keys, underglow);
   $('recent-colors').replaceChildren();
@@ -495,6 +499,31 @@ refreshLibrary();
 showPreferences();
 render();
 
+// Preserve drafts and focus ownership by keeping the same controls mounted.
+if(document.querySelectorAll){
+ const tabs=[...document.querySelectorAll('[role=tab]')];
+ function selectTab(next){
+  for(const tab of tabs){
+   const active=tab===next;
+   tab.tabIndex=active?0:-1;
+   tab.setAttribute('aria-selected',String(active));
+   $(tab.getAttribute('aria-controls')).hidden=!active;
+  }
+  $('save').hidden=!['tab-keys','tab-effects'].includes(next.id);
+  const sim=$('simulator').querySelector('details');
+  if(sim)sim.open=next.id==='tab-effects';
+  const link=$('link-panel');
+  if(link)link.open=next.id==='tab-link';
+ }
+ tabs.forEach((tab,i)=>{
+  tab.onclick=()=>selectTab(tab);
+  tab.onkeydown=e=>{
+   const index=({ArrowRight:(i+1)%tabs.length,ArrowLeft:(i+tabs.length-1)%tabs.length,Home:0,End:tabs.length-1})[e.key];
+   if(index===undefined)return;
+   e.preventDefault();selectTab(tabs[index]);tabs[index].focus();
+  };
+ });
+}
 $('editor-main').inert=false;
 
 $('language').onchange=()=>{try{localStorage.setItem('pandakb-colors:language',$('language').value);}catch{}applyLanguage($('language').value);presentLink?.(client,busy);};
