@@ -768,7 +768,7 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
                         render::Frame::draw_keyed(&model, &system, tick, cached).hardware()
                     } else {
                         let mut f = render::Frame::new();
-                        f.center("RC9.40", 36, 1);
+                        f.center("RC9.41", 36, 1);
                         f.center(if left { "LEFT" } else { "RIGHT" }, 52, 1);
                         f.hardware()
                     };

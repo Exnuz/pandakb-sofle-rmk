@@ -337,7 +337,6 @@ pub fn frame_key(left: bool, m: &Model, s: &SystemModel, tick: u64) -> FrameKey 
             usb: [false, s.diagnostics.usb[1]],
             mv: s.diagnostics.mv,
             right_rgb: s.diagnostics.right_rgb,
-            mode: s.diagnostics.mode,
             ..Default::default()
         };
     } else if screen == 2 {
@@ -526,7 +525,7 @@ impl Frame {
         self.text(t, x, y + 2, 1, !on);
     }
     fn header(&mut self, m: &Model, s: &SystemModel) {
-        // TRRS and 100% each occupy 15 pixels. Keep columns 15 and 16 clear.
+        // Keep both outer columns clear, even for TRRS alongside 100%.
         let route = if s.wired_active && !(s.key_route == 1 && s.split_connected) {
             "TRRS"
         } else if s.split_connected {
@@ -534,19 +533,26 @@ impl Frame {
         } else {
             "--"
         };
-        self.text(route, 0, 1, 1, true);
+        self.text(route, 1, 1, 1, true);
         if s.route_progress > 0 {
-            self.rect(0, 7, s.route_progress.min(16) as i16, 1, true);
+            self.rect(1, 7, s.route_progress.min(16) as i16, 1, true);
         }
         let mut text = heapless::String::<5>::new();
         if m.usb {
             text.push_str("USB").ok();
         } else if let Some(value) = m.battery {
-            write!(text, "{}%", value.min(100)).ok();
+            if value >= 100 {
+                // Narrow leading 1 leaves a gap after TRRS.
+                self.rect(18, 1, 1, 5, true);
+                self.px(17, 2, true);
+                text.push_str("00%").ok();
+            } else {
+                write!(text, "{}%", value).ok();
+            }
         } else {
             text.push_str("--").ok();
         }
-        self.text(&text, 32 - Self::text_width(&text, 1), 1, 1, true);
+        self.text(&text, 31 - Self::text_width(&text, 1), 1, 1, true);
     }
     fn pair(&mut self, label: &str, value: &str, y: i16) {
         debug_assert!(Self::text_width(label, 1) + Self::text_width(value, 1) < 32);
@@ -565,30 +571,11 @@ impl Frame {
     }
     fn compact(&mut self, m: &Model, s: &SystemModel) {
         let d = s.diagnostics;
-        // The two columns show the available transport and the configured policy.
-        let route = if s.wired_active {
-            "TRRS"
-        } else if s.split_connected {
-            "BLE"
-        } else {
-            "--"
-        };
-        let policy = match d.mode {
-            1 => "BT",
-            2 => "TR",
-            _ => "AU",
-        };
-        self.text(route, 1, 1, 1, true);
-        self.text("P:", 18, 1, 1, true);
-        self.text(policy, 24, 1, 1, true);
-        if s.route_progress > 0 {
-            self.rect(1, 7, s.route_progress.min(16) as i16, 1, true);
-        }
-        for y in [36, 66] {
+        for y in [39, 72] {
             self.rect(1, y, 30, 1, true);
         }
         for i in 0..2 {
-            let y = 11 + i as i16 * 30;
+            let y = 13 + i as i16 * 33;
             let online = i == 0 || s.split_connected || s.wired_active;
             let (side, usb, bat, rgb) = if i == 0 {
                 ("L", m.usb, m.battery, Some(m.brightness))
@@ -602,12 +589,12 @@ impl Frame {
             } else {
                 t.push_str("--").ok();
             }
-            for (row, label, value) in [(0, side, None), (8, "BAT", bat), (16, "RGB", rgb)] {
+            for (row, label, value) in [(0, side, None), (9, "BAT", bat), (18, "RGB", rgb)] {
                 if row != 0 {
                     t.clear();
                     if !online {
                         t.push_str("OFF").ok();
-                    } else if row == 8 && usb {
+                    } else if row == 9 && usb {
                         t.push_str("USB").ok();
                     } else if let Some(v) = value {
                         write!(t, "{}%", v.min(100)).ok();
@@ -720,7 +707,7 @@ impl Frame {
                         m.layer - 6
                     }
             };
-            self.tile(label, x, 68, [9, 10, 9][index], 13, on);
+            self.tile(label, x, 74, [9, 10, 9][index], 13, on);
         }
         // 30 usable columns = 15 + 1 gap + 14. Compact glyphs leave
         // a clear pixel on either side of the lettering inside each frame.
@@ -734,31 +721,17 @@ impl Frame {
             self.tile(
                 label,
                 1 + (index % 2) as i16 * 16,
-                82 + (index / 2) as i16 * 10,
+                88 + (index / 2) as i16 * 10,
                 15 - (index % 2) as i16,
                 9,
                 on,
             );
         }
-        self.tile("CAPS", 1, 102, 30, 9, m.leds & 2 != 0);
         if versions_differ(s) {
-            return;
+            self.tile("VER!", 1, 108, 30, 9, true);
+        } else {
+            self.tile("CAPS", 1, 108, 30, 9, m.leds & 2 != 0);
         }
-        self.center(
-            match m.layer {
-                0 => "BASE",
-                1 => "LOWER",
-                2 => "RAISE",
-                3 => "LAYER3",
-                4 => "LAYER4",
-                5 => "LAYER5",
-                6 => "NAV",
-                7 => "MOUSE",
-                _ => "LAYER?",
-            },
-            112,
-            1,
-        );
     }
     pub(crate) fn tile(&mut self, text: &str, x: i16, y: i16, width: i16, height: i16, on: bool) {
         self.rect(x, y, width, height, true);
@@ -998,9 +971,7 @@ impl Frame {
     pub fn draw_keyed(m: &Model, s: &SystemModel, tick: u64, key: &FrameKey) -> Self {
         let left = key.left;
         let mut f = Self::new();
-        if !(left && m.page == 0 && s.diagnostics.screen() == 1) {
-            f.header(m, s);
-        }
+        f.header(m, s);
         if m.page != 0 {
             f.menu(m, s, tick);
         } else if left {
@@ -1020,10 +991,13 @@ impl Frame {
             && versions_differ(s)
             && (left || ((s.split_connected || s.control_ready) && !statistics::award_active(s)))
         {
-            if left && s.diagnostics.screen() != 2 {
-                f.center("VER!", 112, 1);
-            } else {
-                f.badge("VER!", 105, true);
+            if !left || s.diagnostics.screen() == 2 {
+                if !left && s.stats.page == 0 {
+                    f.rect(0, 110, 32, 7, false);
+                    f.center("VER!", 111, 1);
+                } else {
+                    f.badge("VER!", 105, true);
+                }
             }
         }
         if !left && !s.split_connected && !s.control_ready {

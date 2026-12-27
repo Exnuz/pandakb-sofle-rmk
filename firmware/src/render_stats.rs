@@ -445,16 +445,16 @@ pub(super) fn draw(f: &mut Frame, m: &Model, s: &SystemModel) {
                     2 => "120S",
                     _ => "60S",
                 },
-                0,
+                1,
                 45,
                 1,
                 true,
             );
-            f.text("NOW", 32 - Frame::text_width("NOW", 1), 45, 1, true);
+            f.text("NOW", 31 - Frame::text_width("NOW", 1), 45, 1, true);
             if s.stats.graph_period != 2 {
                 f.rect(13, 47, 5, 1, true);
+                f.rect(17, 46, 1, 3, true);
             }
-            f.rect(17, 46, 1, 3, true);
             let values = bars(m.history);
             let maximum = values.iter().copied().max().unwrap_or(0);
             let scale = if s.stats.autoscale {
@@ -463,43 +463,45 @@ pub(super) fn draw(f: &mut Frame, m: &Model, s: &SystemModel) {
                 180
             };
             if s.stats.marker && s.stats.best != 0 {
-                let y = 86 - (s.stats.best.min(scale) * 34 / scale) as i16;
-                for x in (0..32).step_by(4) {
+                let y = 98 - (s.stats.best.min(scale) * 46 / scale) as i16;
+                for x in (2..31).step_by(4) {
                     f.rect(x, y, 1, 1, true);
                 }
             }
             for (i, value) in values.iter().enumerate() {
-                let height = ((*value as u16).min(scale) * 34 + scale / 2) / scale;
+                let height = ((*value as u16).min(scale) * 46 + scale / 2) / scale;
                 if height > 0 {
-                    f.rect(1 + i as i16 * 2, 86 - height as i16, 1, height as i16, true);
+                    f.rect(1 + i as i16 * 2, 98 - height as i16, 1, height as i16, true);
                 }
                 if *value as u16 > scale {
-                    f.rect(i as i16 * 2, 50, 3, 1, true);
+                    f.rect(1 + i as i16 * 2, 50, 2, 1, true);
                 }
             }
-            f.rect(0, 87, 32, 1, true);
+            f.rect(1, 99, 30, 1, true);
             text.clear();
             write!(
                 text,
-                "AVG {}{}",
+                "AVG{}{}{}",
+                if s.stats.avg > 999 { "" } else { " " },
                 s.stats.avg.min(999),
                 if s.stats.avg > 999 { "+" } else { "" }
             )
             .ok();
-            fit(f, &text, 94, 1);
+            fit(f, &text, 103, 1);
             text.clear();
             if s.stats.compare {
                 write!(text, "{:+}", m.wpm as i32 - s.stats.avg as i32).ok();
             } else {
                 write!(
                     text,
-                    "MAX {}{}",
+                    "MAX{}{}{}",
+                    if maximum == 255 { "" } else { " " },
                     maximum,
                     if maximum == 255 { "+" } else { "" }
                 )
                 .ok();
             }
-            fit(f, &text, 105, 1);
+            fit(f, &text, 111, 1);
         }
     }
 }
