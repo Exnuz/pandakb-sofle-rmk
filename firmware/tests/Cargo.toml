@@ -44,3 +44,7 @@ path="stats.rs"
 [[test]]
 name="dance97"
 path="dance97.rs"
+
+[[test]]
+name="input1013"
+path="input1013.rs"

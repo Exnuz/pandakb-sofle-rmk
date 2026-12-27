@@ -241,7 +241,7 @@ pub fn verify() {
     invalid[8] |= 128;
     assert!(!light::restore_profiles(&invalid));
     let mut invalid = bytes;
-    invalid[33] = (invalid[33] & !28) | 20;
+    invalid[33] = (invalid[33] & !28) | 28;
     assert!(!light::restore_profiles(&invalid));
     light::restore_legacy(3, 20, 0, 255, 128);
     light::snapshot_profiles(&mut bytes);

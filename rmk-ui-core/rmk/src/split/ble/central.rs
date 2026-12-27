@@ -286,8 +286,17 @@ pub(crate) async fn run_peripheral_session<
     matrix_config: PeripheralMatrixConfig,
 ) {
     trace!("SPLIT_MESSAGE_MAX_SIZE: {}", SPLIT_MESSAGE_MAX_SIZE);
+    let mut previously_connected = false;
     loop {
         let conn = conns.receive().await;
+        if previously_connected {
+            let _ = crate::panda_system::RECONNECTS.fetch_update(
+                core::sync::atomic::Ordering::Relaxed,
+                core::sync::atomic::Ordering::Relaxed,
+                |v| Some(v.saturating_add(1)),
+            );
+        }
+        previously_connected = true;
         #[cfg(feature = "host_lock")]
         let mut pressed =
             MatrixState::new(matrix_config.rows as usize, matrix_config.cols as usize);

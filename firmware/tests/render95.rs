@@ -1,4 +1,4 @@
-//! Standalone tests/preview of the actual RC9.9 renderer, without USB/BLE devices.
+//! Standalone tests/preview of the actual RC9.13 renderer, without USB/BLE devices.
 #![allow(dead_code)]
 pub mod panda_colors {
     pub static REVISION: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -448,18 +448,33 @@ fn export_actual_framebuffer_preview() {
     let mut examples: Vec<(&str, SystemModel, u8, u8, u8, u64)> = Vec::new();
     let base = settings();
     examples.push(("Home / speed", base, 0, 0, 0, 100));
+    for (event, label) in [
+        (1, "Caps"),
+        (2, "Layer"),
+        (3, "Brightness"),
+        (4, "Volume up"),
+        (5, "Volume down"),
+        (6, "Wake"),
+    ] {
+        let mut s = base;
+        s.stats.event = event;
+        s.stats.event_ms = 600;
+        examples.push((label, s, 0, if event == 1 { 2 } else { 0 }, 0, 600));
+    }
     for (gear, label) in [
         (1, "Glasses · L20"),
         (2, "Headset · L30"),
         (3, "Crown · L50"),
         (4, "Top hat · L100"),
+        (5, "Mic · L125"),
+        (6, "Flower · L150"),
     ] {
         examples.push((
             label,
             SystemModel {
                 stats: Stats {
                     gear,
-                    total: 999950,
+                    total: 1499950,
                     ..base.stats
                 },
                 ..base
@@ -591,11 +606,16 @@ fn export_actual_framebuffer_preview() {
         (4, "Hands / lifetime"),
         (5, "Combo / session"),
         (6, "Awards / earned"),
+        (7, "Fingers / session"),
     ] {
         examples.push((
             label,
             SystemModel {
-                stats: Stats { page, ..base.stats },
+                stats: Stats {
+                    page,
+                    fingers: [25, 57, 42, 99, 36, 32, 49, 60, 78, 94],
+                    ..base.stats
+                },
                 ..base
             },
             0,
@@ -647,7 +667,7 @@ fn export_actual_framebuffer_preview() {
         examples.push((label, s, 0, 0, page, 100));
     }
     let mut html = String::from(
-        "<!doctype html><meta charset='utf-8'><title>RC9.9 actual framebuffer preview</title><style>body{background:#121720;color:#e8f1fa;font:14px system-ui;margin:28px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}.card{background:#1d2633;border-radius:12px;padding:12px}.pair{display:flex;gap:22px;justify-content:center}svg{width:96px;height:384px;border:6px solid #060a10;image-rendering:pixelated}h2{font-size:14px}</style><h1>RC9.9 · actual Rust framebuffer</h1><p>Original approved panda layout. Fixed 0–180 WPM / 15 × 4-second bars. Logical 32×128 view; hardware rotation is tested separately. No hardware connected.</p><div class='grid'>",
+        "<!doctype html><meta charset='utf-8'><title>RC9.13 actual framebuffer preview</title><style>body{background:#121720;color:#e8f1fa;font:14px system-ui;margin:28px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}.card{background:#1d2633;border-radius:12px;padding:12px}.pair{display:flex;gap:22px;justify-content:center}svg{width:96px;height:384px;border:6px solid #060a10;image-rendering:pixelated}h2{font-size:14px}</style><h1>RC9.13 · actual Rust framebuffer</h1><p>Original approved panda layout. Fixed 0–180 WPM / 15 × 4-second bars. Logical 32×128 view; hardware rotation is tested separately. No hardware connected.</p><div class='grid'>",
     );
     for (label, s, mods, leds, page, tick) in examples {
         let mut m = model(&h);
@@ -819,4 +839,50 @@ fn pet_menu_unlock_label_is_part_of_cache_identity() {
         frame_key(true, &m, &s, 0),
         frame_key(true, &m, &unlocked, 0)
     );
+}
+
+#[test]
+fn preview_913_and_event_frames() {
+    let h = core::array::from_fn(|i| {
+        [16, 24, 33, 55, 74, 60, 30, 18, 26, 37, 48, 66, 92, 76, 54][i / 2]
+    });
+    let m = model(&h);
+    let mut s = settings();
+    s.stats.total = 1_499_950;
+    s.stats.fingers = [25, 57, 42, 99, 36, 32, 49, 60, 78, 94];
+    let mut frames = Vec::new();
+    for gear in 0..7 {
+        s.stats.gear = gear;
+        let frame = Frame::draw_with_system(true, &m, &s, 500);
+        assert!(!frames.contains(&frame.pixels));
+        frames.push(frame.pixels);
+    }
+    for page in 0..8 {
+        s.stats.page = page;
+        let frame = Frame::draw_with_system(false, &m, &s, 500);
+        assert!(!frames.contains(&frame.pixels));
+        frames.push(frame.pixels);
+    }
+    for event in 1..=6 {
+        s.stats.event = event;
+        s.stats.event_ms = 600;
+        let frame = Frame::draw_with_system(true, &m, &s, 500);
+        assert_ne!(frame.pixels, frames[6]);
+        frames.push(frame.pixels);
+    }
+    if let Ok(path) = std::env::var("SOFLE_WEB_FRAMES") {
+        use std::fmt::Write;
+        let mut module = String::from(
+            "// SPDX-License-Identifier: MIT\n// Generated by render95::preview_913_and_event_frames\nexport const frames=[\n",
+        );
+        for frame in frames {
+            module.push('"');
+            for b in frame {
+                write!(&mut module, "{b:02x}").unwrap();
+            }
+            module.push_str("\",\n");
+        }
+        module.push_str("];\n");
+        std::fs::write(path, module).unwrap();
+    }
 }

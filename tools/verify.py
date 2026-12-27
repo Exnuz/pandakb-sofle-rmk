@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def main():
     commands = [
         [sys.executable, 'tools/test_build_provenance.py'],
+        [sys.executable, 'tools/test_firmware_metrics.py'],
         [sys.executable, 'tools/test_package_candidates.py'],
         [sys.executable, 'rp2040/test_build.py'],
         [sys.executable, 'tools/test_dfu.py'],

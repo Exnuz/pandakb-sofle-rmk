@@ -287,6 +287,10 @@ pub struct Keyboard<'a> {
     /// Mouse state (report, acceleration, repeat counters, repeat deadlines)
     mouse: MouseState,
     gui_guard: crate::panda_input::GuiGuard,
+    dynamic_keys: crate::panda_input::DynamicKeys,
+    combo_release: bool,
+    resync_active: bool,
+    resync_sources: Vec<KeyboardEventPos, 64>,
 
     /// Internal media report buf
     media_report: MediaKeyboardReport,
@@ -333,6 +337,10 @@ impl<'a> Keyboard<'a> {
             overrides: crate::panda_override::State::default(),
             mouse: MouseState::new(),
             gui_guard: crate::panda_input::GuiGuard::default(),
+            dynamic_keys: crate::panda_input::DynamicKeys::default(),
+            combo_release: false,
+            resync_active: false,
+            resync_sources: Vec::new(),
             media_report: MediaKeyboardReport { usage_id: 0 },
             system_control_report: SystemControlReport { usage_id: 0 },
             last_key_code: HidKeyCode::No,
@@ -430,6 +438,23 @@ impl<'a> Keyboard<'a> {
     /// Process key changes at (row, col)
     pub async fn process_inner(&mut self, mut event: KeyboardEvent) {
         #[cfg(feature = "split")]
+        if !event.pressed {
+            if let Some(i) = self.resync_sources.iter().position(|pos| *pos == event.pos) {
+                event.resync = true;
+                self.resync_sources.swap_remove(i);
+            }
+        }
+        #[cfg(feature = "split")]
+        if event.resync {
+            if event.pressed && !self.resync_sources.contains(&event.pos) {
+                let _ = self.resync_sources.push(event.pos);
+            }
+            self.resync_active = true;
+            self.dispatch_input(event).await;
+            self.resync_active = false;
+            return;
+        }
+        #[cfg(feature = "split")]
         if event.wake_tap {
             use crate::panda_ui as ui;
             use core::sync::atomic::Ordering::Relaxed;
@@ -454,30 +479,58 @@ impl<'a> Keyboard<'a> {
         self.dispatch_input(event).await;
     }
 
+    fn dynamic_code(
+        &mut self,
+        event: KeyboardEvent,
+        kind: u32,
+        proposed: HidKeyCode,
+    ) -> Option<HidKeyCode> {
+        let source = match event.pos {
+            KeyboardEventPos::Key(p) => (u32::from(p.row) << 8) | u32::from(p.col),
+            KeyboardEventPos::RotaryEncoder(p) => {
+                0x10000 | (u32::from(p.id) << 2) | p.direction as u32
+            }
+        };
+        self.dynamic_keys
+            .resolve(source | (kind << 24), event.pressed, proposed as u8)
+            .map(HidKeyCode::from)
+    }
     async fn dispatch_input(&mut self, event: KeyboardEvent) {
         let activity_time = Instant::now().as_millis() as u32;
-        match event.pos {
-            KeyboardEventPos::Key(position) => {
-                crate::panda_stats::key(position.row, position.col, event.pressed, activity_time);
-                if event.pressed {
-                    crate::panda_lighting::key_pressed(position.row, position.col);
-                }
+        if self.resync_active {
+            if let KeyboardEventPos::Key(pos) = event.pos {
+                crate::panda_stats::resync_key(pos.row, pos.col, event.pressed, activity_time);
             }
-            KeyboardEventPos::RotaryEncoder(position) => {
-                use crate::input_device::rotary_encoder::Direction;
-                if position.direction != Direction::None {
-                    crate::panda_stats::encoder(
-                        position.id,
-                        position.direction == Direction::Clockwise,
+        }
+        if !self.resync_active {
+            match event.pos {
+                KeyboardEventPos::Key(position) => {
+                    crate::panda_stats::key(
+                        position.row,
+                        position.col,
                         event.pressed,
                         activity_time,
                     );
+                    if event.pressed {
+                        crate::panda_lighting::key_pressed(position.row, position.col);
+                    }
+                }
+                KeyboardEventPos::RotaryEncoder(position) => {
+                    use crate::input_device::rotary_encoder::Direction;
+                    if position.direction != Direction::None {
+                        crate::panda_stats::encoder(
+                            position.id,
+                            position.direction == Direction::Clockwise,
+                            event.pressed,
+                            activity_time,
+                        );
+                    }
                 }
             }
         }
         #[cfg(feature = "host_lock")]
         self.keymap.update_matrix_state(&event);
-        if crate::panda_ui::intercept(event).await == 1 {
+        if !self.resync_active && crate::panda_ui::intercept(event).await == 1 {
             // Menu and self-test input must wake the radio as well as the OLED.
             #[cfg(feature = "_ble")]
             report_activity();
@@ -1398,10 +1451,12 @@ impl<'a> Keyboard<'a> {
                 // - Return `(None, true)` on a partial release too (combo output still
                 //   held), which consumes the release event without sending anything.
                 if releasing_triggered_combo {
+                    self.combo_release = true;
                     for output in &combo_outputs {
                         self.process_key_action(output, event, true, event_time)
                             .await;
                     }
+                    self.combo_release = false;
                     return (None, true);
                 }
             }
@@ -1440,6 +1495,28 @@ impl<'a> Keyboard<'a> {
     }
 
     async fn process_key_action_normal(&mut self, action: Action, event: KeyboardEvent) {
+        let saved_resync = self.resync_active;
+        #[cfg(feature = "split")]
+        {
+            self.resync_active |= event.resync;
+        }
+        if self.resync_active
+            && matches!(
+                action,
+                Action::User(_)
+                    | Action::KeyboardControl(_)
+                    | Action::TriggerMacro(_)
+                    | Action::Light(_)
+                    | Action::LayerToggle(_)
+                    | Action::LayerToggleOnly(_)
+                    | Action::DefaultLayer(_)
+                    | Action::PersistentDefaultLayer(_)
+            )
+        {
+            self.resync_active = saved_resync;
+            return;
+        }
+
         publish_event_async(ActionEvent {
             action,
             keyboard_event: event,
@@ -1596,6 +1673,7 @@ impl<'a> Keyboard<'a> {
             }
             _ => warn!("Action variant not supported: {:?}", action),
         }
+        self.resync_active = saved_resync;
     }
 
     /// Tap action, send a key when the key is pressed, then release the key.
@@ -1735,15 +1813,18 @@ impl<'a> Keyboard<'a> {
                 } else {
                     HidKeyCode::Grave
                 };
-                self.process_hid_keycode(hid_keycode, event).await;
+                if let Some(code) = self.dynamic_code(event, 2, hid_keycode) {
+                    self.process_hid_keycode(code, event).await;
+                }
             }
             SpecialKey::Repeat => {
                 debug!(
                     "Repeat last key code: {:?} , {:?}",
                     self.last_key_code, event
                 );
-                let key = self.last_key_code;
-                self.process_action_key(key, event).await;
+                if let Some(key) = self.dynamic_code(event, 1, self.last_key_code) {
+                    self.process_action_key(key, event).await;
+                }
             }
             _ => warn!("SpecialKey variant not supported: {:?}", key),
         };
@@ -1805,7 +1886,10 @@ impl<'a> Keyboard<'a> {
                 "Repeat(Again) last key code: {:?} , {:?}",
                 self.last_key_code, event
             );
-            key = self.last_key_code;
+            let Some(bound) = self.dynamic_code(event, 0, self.last_key_code) else {
+                return;
+            };
+            key = bound;
         }
 
         // Pre-check
@@ -1866,6 +1950,20 @@ impl<'a> Keyboard<'a> {
 
     /// Process consumer control action. Consumer control keys are keys in hid consumer page, such as media keys.
     async fn process_action_consumer_control(&mut self, key: ConsumerKey, event: KeyboardEvent) {
+        if event.pressed
+            && !self.resync_active
+            && matches!(
+                key,
+                ConsumerKey::VolumeIncrement | ConsumerKey::VolumeDecrement
+            )
+        {
+            use core::sync::atomic::Ordering::Relaxed;
+            let up = u8::from(key == ConsumerKey::VolumeIncrement);
+            let _ = crate::panda_system::VOLUME_EVENT.fetch_update(Relaxed, Relaxed, |old| {
+                Some((old.wrapping_add(2) & !1) | up)
+            });
+        }
+
         self.media_report.usage_id = if event.pressed { key.into() } else { 0 };
 
         self.send_media_report().await;
@@ -1913,6 +2011,15 @@ impl<'a> Keyboard<'a> {
     }
 
     async fn process_user(&mut self, id: u8, event: KeyboardEvent) {
+        if self.resync_active {
+            return;
+        }
+        if id == 16 {
+            if event.pressed {
+                crate::panda_ui::command(id).await;
+            }
+            return;
+        }
         // Preserve the unused legacy EC11 hold command at ID 26.
         if (9..=33).contains(&id) && id != 26 {
             if !event.pressed {
@@ -2208,9 +2315,10 @@ impl<'a> Keyboard<'a> {
             .or_else(|| self.held_keycodes.iter().position(|&k| k == HidKeyCode::No));
 
         if let Some(slot) = slot {
-            if matches!(event.pos, crate::event::KeyboardEventPos::Key(_)) {
+            if !self.resync_active && matches!(event.pos, crate::event::KeyboardEventPos::Key(_)) {
+                let effective_mods = self.resolve_modifiers(true).into_bits();
                 let mods = self.gui_guard.visible(
-                    self.held_modifiers.into_bits(),
+                    effective_mods,
                     crate::panda_input::WIN_LOCK.load(core::sync::atomic::Ordering::Relaxed),
                 );
                 crate::panda_wpm::record(key as u8, mods);
@@ -2245,7 +2353,13 @@ impl<'a> Keyboard<'a> {
         });
 
         // Fall back to any slot holding the same keycode.
-        let slot = slot.or_else(|| self.held_keycodes.iter().position(|&k| k == key));
+        let slot = slot.or_else(|| {
+            if self.combo_release {
+                self.held_keycodes.iter().position(|&k| k == key)
+            } else {
+                None
+            }
+        });
 
         if let Some(index) = slot {
             self.held_keycodes[index] = HidKeyCode::No;

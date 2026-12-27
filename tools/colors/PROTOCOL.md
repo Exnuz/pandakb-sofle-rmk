@@ -88,3 +88,36 @@ against independent clients or local menu writes.
 Diagnostic exports include reported versions, sync state, roles, active slot,
 layer, revision and timing counters. They omit RGB preferences, palette data,
 key events, USB serial numbers and raw HID reports.
+
+
+## RC9.13 device-settings extension
+
+AC byte 14=01h additionally gates the following commands. Older extended
+firmware must not be probed for these commands. All writes below are explicit;
+B2/B4 are RAM-only. A timeout/rejection invalidates the session without retry.
+
+| Request | Successful reply / payload |
+| --- | --- |
+| `02 B1` | bytes 2–26: five `[mode,brightness,hue,saturation,speed]` slots; 27 active slot; 28–31 RGB revision |
+| `02 B2` | request bytes 2–27 have the B1 slot/active layout; complete padded echo |
+| `02 B3` | bytes 2–29 system settings; 30–31 system revision (u16 LE) |
+| `02 B4` | request bytes 2–29 system settings; complete padded echo |
+| `02 B5 sysRev[2] rgbRev[4]` | echo first 8 bytes only after revision-guarded Save all succeeds |
+
+B3/B4 system bytes are: power, OLED sleep, menu timeout, contrast, display enable,
+pet animation, gear, idle gesture rate, debounce, mouse speed, scroll speed,
+mouse acceleration, RGB animation, award duration, graph period, autoscale,
+record marker, comparison, page auto-return, page mask, then eight page indices.
+The client validates each bound, Speed-page mask bit 0 and the full 0–7 page
+permutation before a write. `extended.mjs` lists limits and named UI options.
+AD adds byte 23 LEFT battery, 24 RIGHT battery (255 unknown), 25 flash fault,
+26 reconnect count, 27 retry count. These bytes are interpreted only when the
+RC9.13 marker is present.
+
+Save all captures and validates its arguments, rereads B1/B3/AD, requires desired
+slots/system/active preferences to match and B1 RGB revision to equal AD, then
+checks all 8 AE hashes at that same revision. B5 receives both captured revisions.
+This covers changes to non-active RGB slots between B1 and AD as well as palette
+or system changes during verification. No unchecked palette is committed.
+An ordinary advanced RGB Save can also validate expected slots before B0. It
+leaves system preferences outside its durable-data acknowledgement.

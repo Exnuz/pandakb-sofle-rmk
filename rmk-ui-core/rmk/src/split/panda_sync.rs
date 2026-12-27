@@ -47,6 +47,7 @@ pub struct PaletteTx {
     acked: bool,
     sent_at: u32,
     retries: u8,
+    retry_floor: u32,
 }
 impl PaletteTx {
     pub const fn new() -> Self {
@@ -59,7 +60,14 @@ impl PaletteTx {
             acked: true,
             sent_at: 0,
             retries: 0,
+            retry_floor: 300,
         }
+    }
+    pub fn set_retry_floor(&mut self, value: u32) {
+        self.retry_floor = value.clamp(300, 2000);
+    }
+    pub fn retries(&self) -> u8 {
+        self.retries
     }
     pub fn enable_delta(&mut self, enabled: bool) {
         self.delta = enabled;
@@ -116,7 +124,9 @@ impl PaletteTx {
             return None;
         }
         if self.part == PARTS {
-            let wait = (300u32 << self.retries.min(3)).min(2000);
+            let wait = (300u32 << self.retries.min(3))
+                .min(2000)
+                .max(self.retry_floor);
             if now.wrapping_sub(self.sent_at) < wait {
                 return None;
             }
@@ -405,4 +415,71 @@ pub fn metadata_period_ms(now: u32, activity: u32, menu: bool) -> u32 {
 /// Hello must arrive promptly, before any newer online press, and negotiate the gate.
 pub fn wake_tap_allowed(at: u32, now: u32, revision: u32, current: u32, capable: bool) -> bool {
     capable && now.wrapping_sub(at) <= 500 && revision == current
+}
+
+/// A local LED sleep suppresses animation traffic, not the acknowledged baseline.
+pub fn palette_visible(
+    now: u32,
+    activity: u32,
+    brightness: u8,
+    power: u8,
+    timeout: u8,
+    usb: bool,
+    menu: bool,
+) -> bool {
+    if brightness == 0 {
+        return false;
+    }
+    if menu {
+        return true;
+    }
+    let limit = match timeout {
+        1 => 20000,
+        2 => 300000,
+        3 => u32::MAX,
+        _ => {
+            if power == 1 {
+                20000
+            } else if power == 0 && !usb {
+                60000
+            } else {
+                u32::MAX
+            }
+        }
+    };
+    limit == u32::MAX || now.wrapping_sub(activity) < limit
+}
+pub fn palette_retry_floor(power: u8, visible: bool) -> u32 {
+    if !visible {
+        2000
+    } else if power == 1 {
+        600
+    } else {
+        300
+    }
+}
+/// Only values visible on the selected RIGHT page invalidate its periodic snapshot.
+pub fn stats_visible_key(
+    page: u8,
+    award: u8,
+    value: u32,
+    fields: [u32; 14],
+    fingers: [u32; 10],
+) -> [u32; 18] {
+    let mut key = [0; 18];
+    key[0] = page as u32;
+    key[1] = award as u32;
+    key[2] = value;
+    match page {
+        0 => key[3] = fields[6],
+        1 => key[3..8].copy_from_slice(&[fields[0], fields[1], fields[2], fields[7], fields[8]]),
+        2 => key[3..7].copy_from_slice(&[fields[3], fields[4], fields[5], fields[6]]),
+        3 => key[3] = fields[3],
+        4 => key[3..5].copy_from_slice(&fields[9..11]),
+        5 => key[3..5].copy_from_slice(&fields[11..13]),
+        6 => key[3] = fields[13],
+        7 => key[3..13].copy_from_slice(&fingers),
+        _ => {}
+    }
+    key
 }

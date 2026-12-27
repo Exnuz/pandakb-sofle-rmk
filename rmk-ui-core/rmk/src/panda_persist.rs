@@ -17,6 +17,9 @@ type FlashError = <Flash as embedded_storage::nor_flash::ErrorType>::Error;
 static FLASH: embassy_sync::blocking_mutex::ThreadModeMutex<
     Mutex<embassy_sync::blocking_mutex::raw::NoopRawMutex, Option<Flash>>,
 > = embassy_sync::blocking_mutex::ThreadModeMutex::new(Mutex::new(None));
+// Single storage worker. A successful identical snapshot needs no flash reads.
+static LAST_RGB: embassy_sync::blocking_mutex::Mutex<crate::RawMutex, Cell<Option<u32>>> =
+    embassy_sync::blocking_mutex::Mutex::new(Cell::new(None));
 static READY: AtomicBool = AtomicBool::new(false);
 static GATE: Mutex<crate::RawMutex, ()> = Mutex::new(());
 static NEXT: AtomicU32 = AtomicU32::new(1);
@@ -28,6 +31,7 @@ static OVERRIDES: embassy_sync::blocking_mutex::Mutex<crate::RawMutex, Cell<[Rul
 static SAVED_SETTINGS: embassy_sync::blocking_mutex::Mutex<crate::RawMutex, Cell<[u8; 34]>> =
     embassy_sync::blocking_mutex::Mutex::new(Cell::new([0; 34]));
 enum SaveKind {
+    All(u16, u32),
     Checked(u32),
     Lighting,
     Settings,
@@ -112,19 +116,30 @@ fn restore(buf: &[u8; 4096]) {
         light::restore_legacy(buf[n], buf[n + 1], buf[n + 2], buf[n + 3], buf[n + 4]);
     }
 }
+async fn read_pair(f: &mut SharedFlash, base: u32, a: &mut Page, b: &mut Page, flag: u8) -> bool {
+    for _ in 0..2 {
+        if f.read(base, &mut a.0).await.is_ok()
+            && f.read(base + record::PAGE as u32, &mut b.0).await.is_ok()
+        {
+            return true;
+        }
+    }
+    crate::panda_system::FLASH_FAULT.fetch_or(flag, Relaxed);
+    false
+}
 pub async fn share(flash: Flash) -> SharedFlash {
     *FLASH.borrow().lock().await = Some(flash);
     let mut a = Page([255; 4096]);
     let mut b = Page([255; 4096]);
     let mut f = SharedFlash;
-    let _ = f.read(BASE, &mut a.0).await;
-    let _ = f.read(BASE + 4096, &mut b.0).await;
-    if let Some(page) = record::LIGHTING.latest(&a.0, &b.0) {
+    if read_pair(&mut f, BASE, &mut a, &mut b, 1).await
+        && let Some(page) = record::LIGHTING.latest(&a.0, &b.0)
+    {
         restore(page);
     }
-    let _ = f.read(OVERRIDE_BASE, &mut a.0).await;
-    let _ = f.read(OVERRIDE_BASE + record::PAGE as u32, &mut b.0).await;
-    if let Some(page) = OVERRIDE_FORMAT.latest(&a.0, &b.0) {
+    if read_pair(&mut f, OVERRIDE_BASE, &mut a, &mut b, 2).await
+        && let Some(page) = OVERRIDE_FORMAT.latest(&a.0, &b.0)
+    {
         OVERRIDES.lock(|table| {
             table.set(core::array::from_fn(|index| {
                 let start = 16 + index * RULE_BYTES;
@@ -147,6 +162,9 @@ pub async fn share(flash: Flash) -> SharedFlash {
 }
 pub async fn save() -> bool {
     request(SaveKind::Settings).await
+}
+pub async fn save_all(sys: u16, rgb: u32) -> bool {
+    request(SaveKind::All(sys, rgb)).await
 }
 pub async fn save_checked(revision: u32) -> bool {
     request(SaveKind::Checked(revision)).await
@@ -194,9 +212,32 @@ async fn request(kind: SaveKind) -> bool {
 
 pub(crate) async fn commit(request: SaveRequest) {
     let result = match request.kind {
-        SaveKind::Checked(r) => write_lighting(true, Some(r)).await,
-        SaveKind::Lighting => write_lighting(true, None).await,
-        SaveKind::Settings => write_lighting(false, None).await,
+        SaveKind::All(s, r) => {
+            let current = || {
+                crate::panda_system::SYS_REV.load(Relaxed) == s
+                    && colors::REVISION.load(Relaxed) == r
+            };
+            let ok = if current() && write_lighting(false, Some(r), Some(s)).await && current() {
+                crate::panda_prefs::commit_extra();
+                autosave_stats().await && current()
+            } else {
+                false
+            };
+            if ok {
+                crate::panda_system::mark_saved();
+            }
+            ok
+        }
+        SaveKind::Checked(r) => write_lighting(true, Some(r), None).await,
+        SaveKind::Lighting => write_lighting(true, None, None).await,
+        SaveKind::Settings => {
+            let sys = crate::panda_system::SYS_REV.load(Relaxed);
+            let saved = write_lighting(false, None, Some(sys)).await;
+            if saved {
+                crate::panda_prefs::commit_extra();
+            }
+            saved
+        }
         SaveKind::Stats => autosave_stats().await,
         SaveKind::Override { index, rule } => {
             let mut rules = with_overrides(|table| *table);
@@ -207,8 +248,23 @@ pub(crate) async fn commit(request: SaveRequest) {
     DONE.signal((request.id, result));
 }
 
-async fn write_lighting(rgb_only: bool, expected: Option<u32>) -> bool {
-    let current = || expected.is_none_or(|r| crate::panda_colors::REVISION.load(Relaxed) == r);
+async fn write_lighting(rgb_only: bool, expected: Option<u32>, system: Option<u16>) -> bool {
+    if crate::panda_system::FLASH_FAULT.load(Relaxed) & 1 != 0 {
+        return false;
+    }
+    let rev = colors::REVISION.load(Relaxed);
+    let current = || {
+        system.is_none_or(|s| crate::panda_system::SYS_REV.load(Relaxed) == s)
+            && expected.is_none_or(|r| crate::panda_colors::REVISION.load(Relaxed) == r)
+    };
+    if !current() {
+        return false;
+    }
+    if rgb_only && LAST_RGB.lock(|v| v.get() == Some(rev)) {
+        crate::panda_system::rgb_saved(rev);
+        return true;
+    }
+    LAST_RGB.lock(|v| v.set(None));
     let mut old = Page([255; 4096]);
     let mut buf = Page([255; 4096]);
     let saved = record::LIGHTING
@@ -225,6 +281,12 @@ async fn write_lighting(rgb_only: bool, expected: Option<u32>) -> bool {
             SAVED_SETTINGS.lock(|baseline| baseline.set(*tail));
         }
     }
+    if saved && colors::REVISION.load(Relaxed) == rev {
+        LAST_RGB.lock(|v| v.set(Some(rev)));
+    }
+    if saved && rgb_only {
+        crate::panda_system::rgb_saved(rev);
+    }
     saved && current()
 }
 
@@ -233,6 +295,9 @@ pub(crate) async fn clear_overrides() -> bool {
 }
 
 async fn write_overrides(rules: [Rule; COUNT]) -> bool {
+    if crate::panda_system::FLASH_FAULT.load(Relaxed) & 2 != 0 {
+        return false;
+    }
     if with_overrides(|current| *current == rules) {
         return true;
     }

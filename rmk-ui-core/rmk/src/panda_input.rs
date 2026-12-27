@@ -11,6 +11,32 @@ pub fn scale(unit: i8, gear: u8) -> i8 {
         _ => unit,
     }
 }
+/// Bind a dynamically chosen HID code to the originating press until key-up.
+#[derive(Default)]
+pub struct DynamicKeys {
+    slots: [Option<(u32, u8)>; 16],
+}
+impl DynamicKeys {
+    pub fn resolve(&mut self, source: u32, pressed: bool, proposed: u8) -> Option<u8> {
+        if let Some(i) = self
+            .slots
+            .iter()
+            .position(|v| v.is_some_and(|(key, _)| key == source))
+        {
+            let code = self.slots[i].unwrap().1;
+            if !pressed {
+                self.slots[i] = None;
+            }
+            return Some(code);
+        }
+        if !pressed {
+            return None;
+        }
+        let i = self.slots.iter().position(Option::is_none)?;
+        self.slots[i] = Some((source, proposed));
+        Some(proposed)
+    }
+}
 /// Reference counts for independent modifier/button owners. Unmatched releases cannot underflow.
 #[derive(Default)]
 pub struct MaskCounter {

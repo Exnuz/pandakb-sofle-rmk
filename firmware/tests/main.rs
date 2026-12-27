@@ -141,7 +141,14 @@ mod boot {
         crate::LOG.lock().unwrap().push("DFU".into());
     }
 }
+#[path = "../../rmk-ui-core/rmk/src/panda_prefs.rs"]
+mod panda_prefs;
 mod panda_stats {
+    pub fn set_duration(_: u8) {}
+    pub fn set_options(_: [u8; 16]) {}
+    pub fn set_page(value: u8) {
+        PAGE.store(value, Relaxed);
+    }
     use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
     pub static PAGE: AtomicU8 = AtomicU8::new(0);
     pub static SAVE_STATE: AtomicU8 = AtomicU8::new(0);
@@ -153,7 +160,10 @@ mod panda_stats {
         LEVEL_GEAR.load(Relaxed)
     }
     pub fn change_page(next: bool) {
-        PAGE.store((PAGE.load(Relaxed) + if next { 1 } else { 6 }) % 7, Relaxed);
+        PAGE.store(
+            super::panda_prefs::next_page(PAGE.load(Relaxed), next),
+            Relaxed,
+        );
     }
     pub fn snapshot(_: u32) -> Snapshot {
         Snapshot {

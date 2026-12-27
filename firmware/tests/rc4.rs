@@ -12,12 +12,14 @@ pub fn verify() {
         &[2, 0xac, b'P', b'C', b'O', b'L', 1, 2, 1, 8, 72, 1]
     );
     assert_eq!(capabilities_reply[12..14], [0x99, 1]);
-    assert!(capabilities_reply[14..].iter().all(|v| *v == 0));
+    assert_eq!(capabilities_reply[14], 1);
+    assert!(capabilities_reply[15..].iter().all(|v| *v == 0));
     assert!(panda_reply::matches(
         &capabilities_request,
         &capabilities_reply
     ));
     verify_extensions();
+    verify_settings();
     let mut unrelated = capabilities_reply;
     unrelated[1] = 0xa7;
     assert!(!panda_reply::matches(&capabilities_request, &unrelated));
@@ -168,4 +170,63 @@ pub fn vectors() {
         assert!(panda_colors::packet(&req, &mut reply));
         println!("{:?}", reply);
     }
+}
+
+fn verify_settings() {
+    use core::sync::atomic::Ordering::Relaxed;
+    let send = |req: [u8; 32]| {
+        let mut reply = [0; 32];
+        assert!(panda_colors::packet(&req, &mut reply));
+        assert!(panda_reply::matches(&req, &reply));
+        reply
+    };
+    let read = |cmd| {
+        let mut req = [0; 32];
+        req[..2].copy_from_slice(&[2, cmd]);
+        send(req)
+    };
+    let slots = read(0xb1);
+    let config = read(0xb3);
+    let mut set = config;
+    set[1] = 0xb4;
+    for (i, bad) in [(2, 3), (5, 0), (8, 7), (14, 3), (21, 0), (22, 7)] {
+        let mut req = set;
+        req[i] = bad;
+        assert_eq!(send(req)[0], 255);
+        assert_eq!(read(0xb3), config);
+    }
+    let mut change = set;
+    change[5] = 77;
+    change[15] = 2;
+    change[21] = 129;
+    change.swap(23, 29);
+    assert_eq!(send(change), change);
+    assert_eq!(read(0xb3)[2..30], change[2..30]);
+    assert_eq!(read(0xb1), slots);
+    assert_eq!(panda_prefs::next_page(0, true), 7);
+    assert_eq!(panda_prefs::next_page(7, false), 0);
+    let mut restore = slots;
+    restore[1] = 0xb2;
+    let mut wrong = restore;
+    wrong[23] = 101;
+    assert_eq!(send(wrong)[0], 255);
+    assert_eq!(read(0xb1), slots);
+    let mut new = restore;
+    new[27] = 4;
+    new[23] = 76;
+    new[22] = 5;
+    assert_eq!(send(new), new);
+    assert_eq!(read(0xad)[10], 76);
+    assert_eq!(read(0xb1)[2..28], new[2..28]);
+    assert_eq!(send(restore), restore);
+    assert_eq!(send(set), set);
+    panda_system::rgb_saved(panda_colors::REVISION.load(Relaxed));
+    assert!(panda_system::DIRTY.load(Relaxed));
+    panda_system::mark_saved();
+    panda_system::mark_rgb_dirty();
+    let rev = panda_colors::REVISION.load(Relaxed);
+    panda_system::rgb_saved(rev.wrapping_sub(1));
+    assert!(panda_system::DIRTY.load(Relaxed));
+    panda_system::rgb_saved(rev);
+    assert!(!panda_system::DIRTY.load(Relaxed));
 }

@@ -32,6 +32,8 @@ pub struct KeyboardEvent {
     /// Local-only marker. The split wire format for normal Key events stays unchanged.
     #[serde(skip)]
     pub(crate) wake_tap: bool,
+    #[serde(skip)]
+    pub(crate) resync: bool,
     pub pressed: bool,
     pub pos: KeyboardEventPos,
 }
@@ -42,6 +44,7 @@ impl KeyboardEvent {
             pressed,
             pos: KeyboardEventPos::Key(KeyPos { row, col }),
             wake_tap: false,
+            resync: false,
         }
     }
 
@@ -50,6 +53,7 @@ impl KeyboardEvent {
             pressed,
             pos: KeyboardEventPos::RotaryEncoder(RotaryEncoderPos { id, direction }),
             wake_tap: false,
+            resync: false,
         }
     }
 }

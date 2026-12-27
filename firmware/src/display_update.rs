@@ -183,6 +183,7 @@ pub struct History {
     average_values: [u16; 60],
     average_valid: [bool; 60],
     average_next: u8,
+    period: u8,
     average_last: Option<u64>,
     average_sum: u32,
     average_count: u8,
@@ -196,12 +197,26 @@ impl History {
             average_values: [0; 60],
             average_valid: [false; 60],
             average_next: 0,
+            period: 0,
             average_last: None,
             average_sum: 0,
             average_count: 0,
         }
     }
     pub fn update(&mut self, now: u64, wpm: u16) {
+        self.update_period(now, wpm, 0);
+    }
+    pub fn update_period(&mut self, now: u64, wpm: u16, period: u8) {
+        if self.period != period {
+            self.last = None;
+            self.samples.fill(0);
+            self.period = period;
+        }
+        let bucket = match period {
+            1 => 1000,
+            2 => 4000,
+            _ => 2000,
+        };
         self.update_average(now, wpm);
         let value = wpm.min(255) as u8;
         let Some(last) = self.last else {
@@ -209,12 +224,12 @@ impl History {
             self.peak = value;
             return;
         };
-        let steps = now.saturating_sub(last) / 2000;
+        let steps = now.saturating_sub(last) / bucket;
         if steps == 0 {
             self.peak = self.peak.max(value);
             return;
         }
-        self.last = Some(last + steps * 2000);
+        self.last = Some(last + steps * bucket);
         if steps >= 30 {
             self.samples.fill(0);
         } else {

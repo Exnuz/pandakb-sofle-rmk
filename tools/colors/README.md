@@ -177,3 +177,68 @@ USB/RIGHT delivery and flash persistence still require hardware checks.
 Импорт ничего не записывает в клавиатуру. Новые настройки режима доступны только
 при явно объявленной поддержке nRF; старые прошивки продолжают работать через
 полную проверку палитры. После сохранения проверьте результат выключением питания.
+
+
+## Local editor 0.5 / RC9.10–RC9.13
+
+Local code and mock tests cover these features; no new hardware compatibility
+or measured flash/RIGHT-delivery guarantee is implied.
+
+The editor stays inert until its board map and handlers are initialized. An
+explicit import/open/restore establishes palette intent even if its colors equal
+the initial defaults. Editing brightness before Connect preserves the brightness
+while reading the actual keyboard colors; Undo rebases those preference-only
+history entries onto the read palette. Preferences-only Preview and Save use that
+verified palette without A4, so selecting White does not silently select Per-key.
+Undo recalculates pending preferences against the live session. Invalid local
+RGB fields do not close a healthy USB session. Version 090Bh displays **9.11**.
+
+Connection backup now includes active RGB preferences when advertised, and all
+5 RGB slots plus supported system settings with the RC9.13 interface. **Detect
+USB platform** uses the supported VID/PID chooser and then verifies Vial UID,
+map and capabilities; it does not guess compatibility from a product name.
+Manual nRF connection can restrict the chooser to LEFT or RECEIVER. RIGHT is
+not a USB color editor endpoint. Changing detected platforms prompts before
+replacing local edits.
+
+With the separate RC9.13 capability marker, the device-settings panel provides:
+
+- Five independent RGB parameter slots and an explicit active slot. The eight
+  per-key color layers remain shared by those slots.
+- Named choices for power, OLED/menu sleep, animations, pet gear/gestures,
+  debounce, mouse/scroll behavior, awards and graph settings. Contrast and the
+  page bitmask remain numeric; the eight page-order selectors must form a full
+  permutation, and the Speed page must remain enabled.
+- Explicit **Preview device settings** writes RAM only and reads back slots and
+  system settings. Nothing is written by import, local editing or virtual previews.
+- **Save all settings + statistics** asks for confirmation, compares slots,
+  system preferences and active RGB preferences, checks every palette layer,
+  and uses a combined RGB/system revision guard. B5 failure is never retried.
+- **Export all supported settings** produces `pandakb-device-profile` v1 JSON:
+  eight palette layers, active RGB preferences, five slots and 28 system bytes.
+  Import validates the whole file before replacing local state. Vial layouts,
+  wireless bonds and typing statistics are excluded from this portable file.
+
+An ordinary RGB Save protects only verified RGB data and RGB slots; unsaved
+system preferences continue to trigger the leaving-page warning. Save all or
+an explicitly confirmed complete settings backup protects the corresponding
+system data too. The RAM diff is against the last cached read/verified snapshot,
+not a continuous hardware query. Updates affecting more than 144 of 576 layer/LED
+entries require confirmation before a RAM write.
+
+Reported diagnostics include LEFT/RIGHT/receiver versions, available battery
+percentages, flash-fault/reconnect/retry counters and RIGHT palette ACK state.
+Missing data is shown as unknown. These are firmware reports, not a physical
+LED/display test. RU/EN selection, virtual RGB/OLED previews and offline PWA
+support are separate presentation features; WebHID still requires a supported
+desktop browser and a real supported USB endpoint.
+
+RC9.13 RGB Save from this UI uses 12 exchanges when checking five RGB slots:
+AD, B1, B3, 8 × AE, B0. Save all uses B1, B3, AD, 8 × AE, B5 (also 12).
+These are protocol budgets, not measured response times.
+
+В редакторе 0.5 появились автоопределение USB-платформы, выбор LEFT/RECEIVER,
+резервная копия всех 5 RGB-слотов и поддерживаемых системных настроек. Сначала
+проверьте изменения через Preview; сохранение во flash всегда отдельное.
+Обычное RGB-сохранение не считает настройки питания/OLED сохранёнными.
+Полный JSON-профиль не содержит раскладку Vial, Bluetooth-привязки и статистику.

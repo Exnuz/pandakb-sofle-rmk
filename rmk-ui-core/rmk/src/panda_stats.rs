@@ -1,5 +1,5 @@
 //! LEFT-authoritative progress with a volatile RIGHT presentation mirror.
-pub use crate::panda_stats_model::{Progress, Snapshot, achievement_label, level};
+pub use crate::panda_stats_model::{Progress, Snapshot, achievement_label, level, set_duration};
 use crate::panda_stats_model::{State, age_snapshot};
 use core::{
     cell::{Cell, RefCell},
@@ -7,6 +7,7 @@ use core::{
 };
 use embassy_sync::{blocking_mutex::Mutex, signal::Signal};
 const EMPTY: Progress = Progress {
+    options: [0; 16],
     left_keys: 0,
     right_keys: 0,
     gesture_rate: 0,
@@ -49,6 +50,7 @@ pub fn set_primary(primary: bool) {
     PRIMARY.store(primary, Relaxed);
     if primary && LOADED.load(Relaxed) && !APPLIED.swap(true, Relaxed) {
         let progress = STORED.lock(|value| value.get());
+        crate::panda_prefs::restore_extra(progress.options);
         crate::panda_system::GESTURE_RATE.store(progress.gesture_rate, Relaxed);
         STATE.lock(|state| state.borrow_mut().restore(progress));
     }
@@ -89,6 +91,9 @@ pub fn tick(time: u32) {
     let idle = (55_000..=i32::MAX as u32).contains(&age) && IDLE_FLUSH.swap(false, Relaxed);
     due(time, idle);
 }
+pub fn resync_key(row: u8, col: u8, pressed: bool, time: u32) {
+    STATE.lock(|s| s.borrow_mut().resync_key(row, col, pressed, time));
+}
 pub fn key(row: u8, col: u8, pressed: bool, time: u32) {
     STATE.lock(|state| state.borrow_mut().key(row, col, pressed, time));
     if pressed {
@@ -108,8 +113,24 @@ pub fn record(usage: u8, mods: u8, time: u32) {
         changed(time);
     }
 }
+pub fn set_options(options: [u8; 16]) {
+    STATE.lock(|s| s.borrow_mut().progress.options = options);
+    changed(now());
+}
+pub fn current_page() -> u8 {
+    STATE.lock(|s| s.borrow().progress.page)
+}
+pub fn set_page(page: u8) {
+    STATE.lock(|state| {
+        let mut s = state.borrow_mut();
+        s.progress.page = page.min(7);
+        s.revision = s.revision.wrapping_add(1);
+    });
+    changed(now());
+}
 pub fn change_page(next: bool) {
-    STATE.lock(|state| state.borrow_mut().change_page(next));
+    let old = STATE.lock(|s| s.borrow().progress.page);
+    set_page(crate::panda_prefs::next_page(old, next));
     changed(now());
 }
 pub fn unlocked() -> u8 {
@@ -188,6 +209,7 @@ pub async fn restore<F: embedded_storage_async::nor_flash::ReadNorFlash>(flash: 
     STORED.lock(|stored| stored.set(progress));
     LOADED.store(true, Relaxed);
     if PRIMARY.load(Relaxed) && !APPLIED.swap(true, Relaxed) {
+        crate::panda_prefs::restore_extra(progress.options);
         crate::panda_system::GESTURE_RATE.store(progress.gesture_rate, Relaxed);
         STATE.lock(|state| state.borrow_mut().restore(progress));
     }

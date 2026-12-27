@@ -20,7 +20,7 @@ class ServerEntryPoint(unittest.TestCase):
             match = re.search(r'http://127\.0\.0\.1:(\d+)', line)
             self.assertIsNotNone(match, line)
             base = f'http://127.0.0.1:{match[1]}'
-            assets = ['index.html', 'app.mjs', 'protocol.mjs', 'drafts.mjs', 'legacy.mjs', 'style.css', 'board-map.json']
+            assets = ['index.html', 'app.mjs', 'protocol.mjs', 'drafts.mjs', 'legacy.mjs', 'style.css', 'board-map.json','offline.js','manifest.webmanifest','pwa.js','previews.mjs','i18n.mjs','extended.mjs','editor.mjs','oled.mjs']
             for name in assets:
                 with self.subTest(asset=name), urlopen(base + '/' + name, timeout=5) as response:
                     data = response.read()

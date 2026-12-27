@@ -1,6 +1,6 @@
 //! Shared local display preferences and the public menu schema.
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering::Relaxed};
-pub const VERSION: u16 = 0x0909;
+pub const VERSION: u16 = 0x090d;
 pub static DEBOUNCE: AtomicU8 = AtomicU8::new(0);
 pub fn debounce_ms(default: u16) -> u16 {
     match DEBOUNCE.load(Relaxed) {
@@ -12,10 +12,19 @@ pub fn debounce_ms(default: u16) -> u16 {
 }
 pub static RGB_TIMEOUT: AtomicU8 = AtomicU8::new(0);
 pub static GESTURE_RATE: AtomicU8 = AtomicU8::new(0);
+pub static VOLUME_EVENT: AtomicU8 = AtomicU8::new(0);
+pub static FLASH_FAULT: AtomicU8 = AtomicU8::new(0);
+pub static LEFT_BATTERY: AtomicU8 = AtomicU8::new(255);
+pub static RECONNECTS: AtomicU8 = AtomicU8::new(0);
+pub static RETRIES: AtomicU8 = AtomicU8::new(0);
+static SYSTEM_DIRTY: AtomicBool = AtomicBool::new(false);
+pub static SYS_REV: AtomicU16 = AtomicU16::new(0);
 pub static DIRTY: AtomicBool = AtomicBool::new(false);
 pub static SAVED: AtomicBool = AtomicBool::new(false);
 pub fn settings_revision() -> u32 {
-    crate::panda_colors::REVISION.load(Relaxed)
+    crate::panda_colors::REVISION
+        .load(Relaxed)
+        .wrapping_add(SYS_REV.load(Relaxed) as u32)
 }
 pub fn mark_saved_if(revision: u32) -> bool {
     if settings_revision() == revision {
@@ -26,11 +35,25 @@ pub fn mark_saved_if(revision: u32) -> bool {
     }
 }
 pub fn mark_dirty() {
+    SYS_REV.fetch_add(1, Relaxed);
+    SYSTEM_DIRTY.store(true, Relaxed);
+    DIRTY.store(true, Relaxed);
+    SAVED.store(false, Relaxed);
+}
+pub fn rgb_saved(rev: u32) {
+    if crate::panda_colors::REVISION.load(Relaxed) == rev {
+        let other = SYSTEM_DIRTY.load(Relaxed);
+        DIRTY.store(other, Relaxed);
+        SAVED.store(!other, Relaxed);
+    }
+}
+pub fn mark_rgb_dirty() {
     crate::panda_colors::invalidate();
     DIRTY.store(true, Relaxed);
     SAVED.store(false, Relaxed);
 }
 pub fn mark_saved() {
+    SYSTEM_DIRTY.store(false, Relaxed);
     DIRTY.store(false, Relaxed);
     SAVED.store(true, Relaxed);
 }
@@ -117,11 +140,14 @@ pub fn lines(page: u8) -> &'static [&'static str] {
         13 => &["AUTO", "SHORT", "LONG", "NEVER", "BACK"],
         14 => &["30S", "10S", "60S", "NEVER", "BACK"],
         15 => &["NORMAL", "SLOW", "STILL", "BACK"],
-        16 => &["PLAIN", "GLASSES", "HEADSET", "CROWN", "TOP HAT", "BACK"],
+        16 => &[
+            "PLAIN", "GLASSES", "HEADSET", "CROWN", "TOP HAT", "MIC", "FLOWER", "BACK",
+        ],
         17 => &["LINK", "LIGHT", "OLED", "POWER", "INPUT", "SYSTEM", "BACK"],
         18 => &["MOUSE", "SCROLL", "ACCEL", "WINLOCK", "DEBOUNCE", "BACK"],
         19 => &[
-            "SPEED", "SESSION", "TOTAL", "LEVEL", "HANDS", "COMBO", "AWARDS", "CLR XP", "BACK",
+            "SPEED", "SESSION", "TOTAL", "LEVEL", "HANDS", "COMBO", "AWARDS", "FINGERS", "CLR XP",
+            "BACK",
         ],
         20 | 21 | 28 => &["CANCEL", "CONFIRM"],
         22 => &["RIPPLE", "ZONE", "CAPS", "LOW BAT", "SLEEP", "BACK"],

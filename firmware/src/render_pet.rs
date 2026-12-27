@@ -3,6 +3,7 @@
 //! Original monochrome panda, translated from the approved RC9.5 pixel mockup.
 //! Integer ellipses avoid floating point and stored full-screen frame sequences.
 use super::{Frame, Model, SystemModel, animation_tick, gear_unlocked, level};
+use core::fmt::Write;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Pose {
@@ -22,6 +23,7 @@ pub(super) struct Pose {
     celebration: u8,
     gesture: u8,
     gesture_phase: u8,
+    signal_value: u8,
 }
 pub(super) fn pose(m: &Model, s: &SystemModel, tick: u64) -> Pose {
     let t = animation_tick(tick, s) / 100;
@@ -61,7 +63,14 @@ pub(super) fn pose(m: &Model, s: &SystemModel, tick: u64) -> Pose {
     let paws = s.stats.paws & 3;
     let mut gesture = 0;
     let mut gesture_phase = 0;
-    if s.stats.lost_ms < 2000 {
+    if (1..=6).contains(&s.stats.event) && s.stats.event_ms < 1600 {
+        gesture = 9 + s.stats.event;
+        gesture_phase = if still {
+            4
+        } else {
+            (s.stats.event_ms / 160) as u8
+        };
+    } else if s.stats.lost_ms < 2000 {
         gesture = 7;
         gesture_phase = if still {
             0
@@ -102,6 +111,17 @@ pub(super) fn pose(m: &Model, s: &SystemModel, tick: u64) -> Pose {
             gesture = 1
                 + ((s.stats.total / 137 ^ (s.stats.idle_ms / period).wrapping_mul(17)) % count)
                     as u8;
+            if level(s.stats.total) >= 10 {
+                gesture = match (s.stats.total / 137 ^ (s.stats.idle_ms / period).wrapping_mul(17))
+                    % 16
+                {
+                    12 => 16,
+                    13 => 17,
+                    14 => 18,
+                    15 => 19,
+                    _ => gesture,
+                };
+            }
             gesture_phase = ((age - 5000) / 200) as u8;
         }
     }
@@ -123,9 +143,13 @@ pub(super) fn pose(m: &Model, s: &SystemModel, tick: u64) -> Pose {
             },
         jump,
         hide,
-        ears,
-        sleep,
-        blink: sleep || t % 31 == 28 || gesture == 8 && gesture_phase % 4 == 0,
+        ears: ears || gesture == 10,
+        sleep: sleep && gesture != 15,
+        blink: (sleep && gesture != 15)
+            || t % 31 == 28
+            || gesture == 8 && gesture_phase % 4 == 0
+            || gesture == 16
+            || gesture == 15 && gesture_phase < 2,
         caps: m.leds & 2 != 0,
         surprised: s.stats.action == 2 && s.stats.action_ms < 400 || gesture == 7,
         look,
@@ -143,6 +167,13 @@ pub(super) fn pose(m: &Model, s: &SystemModel, tick: u64) -> Pose {
         },
         gesture,
         gesture_phase,
+        signal_value: if gesture == 11 {
+            m.layer
+        } else if gesture == 12 {
+            m.brightness
+        } else {
+            0
+        },
     }
 }
 const fn radius(w: i16, h: i16, dy: i16) -> u8 {
@@ -288,7 +319,7 @@ pub(super) fn draw(f: &mut Frame, p: Pose) {
             }
             f.rect(x - 2, ey - 2, 4, 1, true);
         }
-        2 => {
+        2 | 5 => {
             let ty = y - 14;
             f.rect(x - 7, ty, 15, 2, true);
             for sign in [-1, 1] {
@@ -301,6 +332,22 @@ pub(super) fn draw(f: &mut Frame, p: Pose) {
                 outline(f, a + 1, y - 4, 5, 10);
                 f.rect(a + 3, y - 2, 1, 6, true);
             }
+            if gear == 5 {
+                f.line(x + 12, y + 4, x + 7, y + 8);
+                f.rect(x + 4, y + 7, 5, 3, true);
+                f.rect(x + 5, y + 8, 3, 1, false);
+            }
+        }
+        6 => {
+            let fx = x + 8;
+            let fy = y - 13;
+            f.line(fx, fy + 2, fx - 3, fy + 8);
+            for (dx, dy) in [(-3, 0), (3, 0), (0, -3), (0, 3)] {
+                oval(f, fx + dx, fy + dy, 2, 2, true);
+            }
+            oval(f, fx, fy, 2, 2, true);
+            oval(f, fx, fy, 1, 1, false);
+            f.line(fx - 2, fy + 5, fx + 2, fy + 4);
         }
         3 | 4 => {
             let top = (y - 19).max(9);
@@ -362,8 +409,12 @@ pub(super) fn draw(f: &mut Frame, p: Pose) {
         let down = paws & (1 << i) != 0;
         let (px, py) = if down {
             (9 + i * 14, 51)
-        } else if matches!(p.gesture, 6 | 9) && i == 1 {
+        } else if matches!(p.gesture, 6 | 9 | 13 | 14) && i == 1 {
             (27, 39 + [-2, 0, 2, 0][p.gesture_phase as usize % 4])
+        } else if matches!(p.gesture, 15 | 18) {
+            (4 + i * 24, 25 + (p.gesture_phase as i16 % 3))
+        } else if p.gesture == 19 && i == 0 {
+            (4, y - 8 + (p.gesture_phase as i16 % 2) * 2)
         } else if p.gesture == 3 && i == 1 {
             (26, y - 7 + (p.gesture_phase as i16 % 2) * 2)
         } else if p.gesture == 2 {
@@ -382,6 +433,63 @@ pub(super) fn draw(f: &mut Frame, p: Pose) {
             f.rect(px - 6, 48, 1, 2, true);
             f.rect(px + 6, 48, 1, 2, true);
         }
+    }
+    match p.gesture {
+        10 => {
+            for dx in [0, 4, 8] {
+                f.line(12 + dx, 12, 12 + dx, 16);
+                f.px(12 + dx, 18, true);
+            }
+        }
+        11 => {
+            let mut text = heapless::String::<8>::new();
+            write!(text, "L{}", p.signal_value.min(7)).ok();
+            f.text(&text, 1, 10, 1, true);
+        }
+        12 => {
+            oval(f, 28, 15, 2, 2, true);
+            for (dx, dy) in [(0, -4), (0, 4), (-4, 0), (4, 0)] {
+                f.px(28 + dx, 15 + dy, true);
+            }
+            let mut text = heapless::String::<8>::new();
+            write!(text, "{}", p.signal_value.min(100)).ok();
+            f.text(&text, 1, 10, 1, true);
+        }
+        13 | 14 => {
+            f.rect(1, 13, 2, 5, true);
+            f.line(3, 13, 6, 10);
+            f.line(6, 10, 6, 20);
+            f.line(3, 17, 6, 20);
+            f.rect(8, 14, 5, 1, true);
+            if p.gesture == 13 {
+                f.rect(10, 12, 1, 5, true);
+            }
+        }
+        15 => {
+            for x in [2, 29] {
+                f.line(x, 10, x, 15);
+                f.px(x, 18, true);
+            }
+        }
+        16 => {
+            bitmap(
+                f,
+                &[0b101, 0b010, 0b101],
+                3,
+                27,
+                17 + (p.gesture_phase % 2) as i16,
+            );
+        }
+        17 => {
+            bitmap(
+                f,
+                &[0b01010, 0b11111, 0b11111, 0b01110, 0b00100],
+                5,
+                1,
+                12 + (p.gesture_phase % 2) as i16,
+            );
+        }
+        _ => {}
     }
     if p.gesture == 7 {
         f.text("?", 27, 12 + (p.gesture_phase % 2) as i16, 1, true);
@@ -405,7 +513,7 @@ pub(super) fn preview(f: &mut Frame, gear: u8, _tick: u64) {
         x: 16,
         y: 28,
         jump: 0,
-        gear: gear.min(4),
+        gear: gear.min(6),
         ..Pose::default()
     };
     let mut image = Frame::new();

@@ -16,6 +16,12 @@ impl Instant {
 mod journal;
 #[path = "../../rmk-ui-core/rmk/src/panda_stats.rs"]
 mod panda_stats;
+mod panda_prefs {
+    pub fn restore_extra(_: [u8; 16]) {}
+    pub fn next_page(page: u8, next: bool) -> u8 {
+        (page + if next { 1 } else { 7 }) % 8
+    }
+}
 mod panda_system {
     pub static GESTURE_RATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 }
@@ -134,6 +140,7 @@ fn progress(n: u32) -> Progress {
         left_keys: n,
         right_keys: 0,
         gesture_rate: 0,
+        options: [0; 16],
     }
 }
 #[test]
@@ -312,7 +319,7 @@ fn journal_roundtrip_crc_marker_and_version() {
     let p = progress(u32::MAX);
     let bytes = journal::encode(p, u32::MAX);
     assert_eq!(journal::decode(&bytes), Some((u32::MAX, p)));
-    for index in 0..44 {
+    for index in 0..60 {
         let mut broken = bytes;
         broken[index] ^= 1;
         assert_eq!(journal::decode(&broken), None, "{index}");
@@ -323,7 +330,7 @@ fn journal_roundtrip_crc_marker_and_version() {
 }
 #[test]
 fn journal_power_loss_at_every_initial_commit_byte() {
-    for cut in 0..4145 {
+    for cut in 0..=4160 {
         let mut flash = Flash::new();
         flash.budget = cut;
         let _ = block_on(journal::append(&mut flash, progress(1)));
@@ -487,7 +494,7 @@ fn progress_v1_migrates_without_inventing_hands() {
     s.restore(p);
     s.key(5, 2, true, 3);
     s.progress.gesture_rate = 3;
-    s.progress.page = 6;
+    s.progress.page = 7;
     let v = s.snapshot(4);
     assert_eq!(
         (v.left_keys, v.right_keys, v.physical),
@@ -500,7 +507,7 @@ fn progress_v1_migrates_without_inventing_hands() {
     s.change_page(true);
     assert_eq!(s.progress.page, 0);
     s.change_page(false);
-    assert_eq!(s.progress.page, 6);
+    assert_eq!(s.progress.page, 7);
     s.reset(10);
     assert_eq!(s.progress.gesture_rate, 3);
 }
@@ -549,4 +556,38 @@ fn three_part_pages_require_same_epoch_and_allow_reordering() {
         assert!(rx.core(1, Snapshot::default()).is_none());
         assert_eq!(rx.live(1, 42, 12, 0, 0, 0, 10).unwrap().0.combo, 0);
     }
+}
+
+#[test]
+fn finger_page_is_atomic_out_of_order_and_legacy_safe() {
+    let mut rx = RemoteRx::new();
+    rx.extended = true;
+    rx.fingers_supported = true;
+    let core = Snapshot {
+        page: 7,
+        ..Snapshot::default()
+    };
+    assert!(rx.fingers(1, 1, [6, 7, 8, 9, 10]).is_none());
+    assert!(rx.core(1, core).is_none());
+    assert!(rx.live(1, 1, 1, 0, 0, 0, 100).is_none());
+    let (v, _) = rx.fingers(1, 0, [1, 2, 3, 4, 5]).unwrap();
+    assert_eq!(v.fingers, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    assert!(rx.fingers(1, 0, [9; 5]).is_none());
+    assert!(rx.fingers(0, 0, [9; 5]).is_none());
+    let mut legacy = RemoteRx::new();
+    assert!(legacy.fingers(1, 0, [1; 5]).is_none());
+}
+
+#[test]
+fn progress_v2_migrates_all_previous_fields_without_options() {
+    let expected = progress(777);
+    let mut data = journal::encode(expected, 4);
+    data[8..12].copy_from_slice(&28u32.to_le_bytes());
+    data[29] = 2;
+    data[44..124].fill(255);
+    let mut covered = Vec::new();
+    covered.extend_from_slice(&data[4..12]);
+    covered.extend_from_slice(&data[16..44]);
+    data[12..16].copy_from_slice(&panda_record::crc(&covered).to_le_bytes());
+    assert_eq!(journal::decode(&data), Some((4, expected)));
 }

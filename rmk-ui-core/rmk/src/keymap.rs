@@ -11,7 +11,9 @@ use {
 };
 
 use crate::MACRO_SPACE_SIZE;
-use crate::config::{BehaviorConfig, Hand, MouseKeyConfig, OneShotModifiersConfig, PositionalConfig};
+use crate::config::{
+    BehaviorConfig, Hand, MouseKeyConfig, OneShotModifiersConfig, PositionalConfig,
+};
 use crate::event::{KeyboardEvent, KeyboardEventPos, LayerChangeEvent, publish_event};
 use crate::input_device::rotary_encoder::Direction;
 use crate::keyboard::combo::Combo;
@@ -22,7 +24,12 @@ use crate::matrix::MatrixState;
 pub(crate) const HOLD_BUFFER_SIZE: usize = 16;
 
 /// All allocated data needed to build a [`KeyMap`].
-pub struct KeymapData<const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_ENCODER: usize = 0> {
+pub struct KeymapData<
+    const ROW: usize,
+    const COL: usize,
+    const NUM_LAYER: usize,
+    const NUM_ENCODER: usize = 0,
+> {
     /// Per-layer key actions
     pub(crate) keymap: [[[KeyAction; COL]; ROW]; NUM_LAYER],
     /// Per-layer encoder actions
@@ -31,13 +38,17 @@ pub struct KeymapData<const ROW: usize, const COL: usize, const NUM_LAYER: usize
     layer_state: [bool; NUM_LAYER],
     /// Layer cache for key positions
     layer_cache: [[u8; COL]; ROW],
+    action_cache: [[KeyAction; COL]; ROW],
     /// Layer cache for encoder directions
     encoder_layer_cache: [[u8; 2]; NUM_ENCODER],
+    encoder_action_cache: [[KeyAction; 2]; NUM_ENCODER],
     /// VIA/Vial layout options; persisted via `LayoutConfig`
     pub(crate) layout_option: u32,
 }
 
-impl<const ROW: usize, const COL: usize, const NUM_LAYER: usize> KeymapData<ROW, COL, NUM_LAYER, 0> {
+impl<const ROW: usize, const COL: usize, const NUM_LAYER: usize>
+    KeymapData<ROW, COL, NUM_LAYER, 0>
+{
     /// Create keymap data for a keyboard without encoders.
     pub const fn new(keymap: [[[KeyAction; COL]; ROW]; NUM_LAYER]) -> Self {
         Self {
@@ -45,7 +56,9 @@ impl<const ROW: usize, const COL: usize, const NUM_LAYER: usize> KeymapData<ROW,
             encoder_map: [const { [] }; NUM_LAYER],
             layer_state: [false; NUM_LAYER],
             layer_cache: [[0; COL]; ROW],
+            action_cache: [[KeyAction::No; COL]; ROW],
             encoder_layer_cache: [],
+            encoder_action_cache: [],
             layout_option: 0,
         }
     }
@@ -64,7 +77,9 @@ impl<const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_ENCOD
             encoder_map,
             layer_state: [false; NUM_LAYER],
             layer_cache: [[0; COL]; ROW],
+            action_cache: [[KeyAction::No; COL]; ROW],
             encoder_layer_cache: [[0u8; 2]; NUM_ENCODER],
+            encoder_action_cache: [[KeyAction::No; 2]; NUM_ENCODER],
             layout_option: 0,
         }
     }
@@ -98,8 +113,10 @@ struct KeyMapInner<'a> {
     layer_state: &'a mut [bool],
     /// Layer cache for keys: row * col
     layer_cache: &'a mut [u8],
+    action_cache: &'a mut [KeyAction],
     /// Layer cache for encoders: num_encoder * 2
     encoder_layer_cache: &'a mut [u8],
+    encoder_action_cache: &'a mut [KeyAction],
     /// Behavior configuration
     behavior: &'a mut BehaviorConfig,
     /// Hand info: row * col (read-only)
@@ -169,7 +186,10 @@ impl KeyMapInner<'_> {
                 let col = key_pos.col as usize;
                 if row >= self.row || col >= self.col || layer_num >= self.num_layer {
                     // Positions may come from remote split peers; never panic on them.
-                    warn!("Key position ({}, {}) out of range on layer {}", row, col, layer_num);
+                    warn!(
+                        "Key position ({}, {}) out of range on layer {}",
+                        row, col, layer_num
+                    );
                     return KeyAction::No;
                 }
                 self.layers[self.layer_index(layer_num, row, col)]
@@ -198,7 +218,10 @@ impl KeyMapInner<'_> {
                 let row = key_pos.row as usize;
                 let col = key_pos.col as usize;
                 if row >= self.row || col >= self.col || layer_num >= self.num_layer {
-                    warn!("Key position ({}, {}) out of range on layer {}", row, col, layer_num);
+                    warn!(
+                        "Key position ({}, {}) out of range on layer {}",
+                        row, col, layer_num
+                    );
                     return;
                 }
                 let idx = self.layer_index(layer_num, row, col);
@@ -219,10 +242,32 @@ impl KeyMapInner<'_> {
         }
     }
 
+    fn action_cache_slot(&mut self, pos: KeyboardEventPos) -> Option<&mut KeyAction> {
+        match pos {
+            KeyboardEventPos::Key(pos)
+                if (pos.row as usize) < self.row && (pos.col as usize) < self.col =>
+            {
+                let i = self.cache_index(pos.row as usize, pos.col as usize);
+                self.action_cache.get_mut(i)
+            }
+            KeyboardEventPos::RotaryEncoder(pos)
+                if pos.direction != Direction::None && (pos.id as usize) < self.num_encoder =>
+            {
+                let i = self.encoder_cache_index(pos.id as usize, pos.direction as usize);
+                self.encoder_action_cache.get_mut(i)
+            }
+            _ => None,
+        }
+    }
     fn get_action_with_layer_cache(&mut self, event: KeyboardEvent) -> KeyAction {
         if !event.pressed {
-            let layer = self.pop_layer_from_cache(event.pos);
-            return self.get_action_at(event.pos, layer as usize);
+            return self
+                .action_cache_slot(event.pos)
+                .copied()
+                .unwrap_or(KeyAction::No);
+        }
+        if let Some(saved) = self.action_cache_slot(event.pos) {
+            *saved = KeyAction::No;
         }
 
         for layer_idx in (0..self.num_layer).rev() {
@@ -232,6 +277,9 @@ impl KeyMapInner<'_> {
                     continue;
                 }
                 self.save_layer_cache(event.pos, layer_idx as u8);
+                if let Some(saved) = self.action_cache_slot(event.pos) {
+                    *saved = action;
+                }
                 return action;
             }
             if layer_idx as u8 == self.behavior.default_layer {
@@ -264,7 +312,10 @@ impl KeyMapInner<'_> {
             }
             KeyboardEventPos::RotaryEncoder(encoder_pos) => {
                 if encoder_pos.direction != Direction::None {
-                    let ci = self.encoder_cache_index(encoder_pos.id as usize, encoder_pos.direction as usize);
+                    let ci = self.encoder_cache_index(
+                        encoder_pos.id as usize,
+                        encoder_pos.direction as usize,
+                    );
                     if let Some(cache) = self.encoder_layer_cache.get_mut(ci) {
                         let layer = *cache;
                         *cache = self.behavior.default_layer;
@@ -286,7 +337,10 @@ impl KeyMapInner<'_> {
             }
             KeyboardEventPos::RotaryEncoder(encoder_pos) => {
                 if encoder_pos.direction != Direction::None {
-                    let ci = self.encoder_cache_index(encoder_pos.id as usize, encoder_pos.direction as usize);
+                    let ci = self.encoder_cache_index(
+                        encoder_pos.id as usize,
+                        encoder_pos.direction as usize,
+                    );
                     if let Some(cache) = self.encoder_layer_cache.get_mut(ci) {
                         *cache = layer_num;
                     }
@@ -362,12 +416,21 @@ impl<'a> KeyMap<'a> {
     ///
     /// This is the shared construction logic used by both `new` and `new_from_storage`.
     /// Uses `as_flattened_mut()` / `as_flattened()` (Rust 1.85+, no unsafe).
-    fn build<const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_ENCODER: usize>(
+    fn build<
+        const ROW: usize,
+        const COL: usize,
+        const NUM_LAYER: usize,
+        const NUM_ENCODER: usize,
+    >(
         data: &'a mut KeymapData<ROW, COL, NUM_LAYER, NUM_ENCODER>,
         behavior: &'a mut BehaviorConfig,
         positional_config: &'a PositionalConfig<ROW, COL>,
     ) -> Self {
-        let layers = data.keymap.as_mut_slice().as_flattened_mut().as_flattened_mut();
+        let layers = data
+            .keymap
+            .as_mut_slice()
+            .as_flattened_mut()
+            .as_flattened_mut();
         let encoders = if NUM_ENCODER > 0 {
             Some(data.encoder_map.as_mut_slice().as_flattened_mut())
         } else {
@@ -375,6 +438,8 @@ impl<'a> KeyMap<'a> {
         };
         let layer_state = &mut data.layer_state;
         let layer_cache = data.layer_cache.as_mut_slice().as_flattened_mut();
+        let action_cache = data.action_cache.as_mut_slice().as_flattened_mut();
+        let encoder_action_cache = data.encoder_action_cache.as_mut_slice().as_flattened_mut();
         let encoder_layer_cache = data.encoder_layer_cache.as_mut_slice().as_flattened_mut();
         let hand = positional_config.hand.as_slice().as_flattened();
 
@@ -388,6 +453,8 @@ impl<'a> KeyMap<'a> {
                 encoders,
                 layer_state,
                 layer_cache,
+                action_cache,
+                encoder_action_cache,
                 encoder_layer_cache,
                 behavior,
                 hand,
@@ -400,7 +467,12 @@ impl<'a> KeyMap<'a> {
     }
 
     /// Generic constructor — const generics stop here.
-    pub async fn new<const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_ENCODER: usize>(
+    pub async fn new<
+        const ROW: usize,
+        const COL: usize,
+        const NUM_LAYER: usize,
+        const NUM_ENCODER: usize,
+    >(
         data: &'a mut KeymapData<ROW, COL, NUM_LAYER, NUM_ENCODER>,
         behavior: &'a mut BehaviorConfig,
         positional_config: &'a PositionalConfig<ROW, COL>,
@@ -458,17 +530,23 @@ impl<'a> KeyMap<'a> {
         self.inner.borrow_mut().get_action_with_layer_cache(event)
     }
 
-    #[cfg(all(feature="panda_usb",feature="_nrf_ble",feature="storage"))]
+    #[cfg(all(feature = "panda_usb", feature = "_nrf_ble", feature = "storage"))]
     pub(crate) fn source_layer(&self, pos: KeyboardEventPos) -> u8 {
         let inner = self.inner.borrow();
         let layer = match pos {
-            KeyboardEventPos::Key(key) => inner.layer_cache.get(inner.cache_index(key.row as usize, key.col as usize)),
+            KeyboardEventPos::Key(key) => inner
+                .layer_cache
+                .get(inner.cache_index(key.row as usize, key.col as usize)),
             KeyboardEventPos::RotaryEncoder(encoder) if encoder.direction != Direction::None => {
-                inner.encoder_layer_cache.get(inner.encoder_cache_index(encoder.id as usize, encoder.direction as usize))
+                inner
+                    .encoder_layer_cache
+                    .get(inner.encoder_cache_index(encoder.id as usize, encoder.direction as usize))
             }
             _ => None,
         };
-        layer.copied().unwrap_or_else(|| inner.get_activated_layer())
+        layer
+            .copied()
+            .unwrap_or_else(|| inner.get_activated_layer())
     }
 
     pub(crate) fn get_action_at(&self, pos: KeyboardEventPos, layer: usize) -> KeyAction {
@@ -541,7 +619,8 @@ impl<'a> KeyMap<'a> {
 
     pub(crate) fn auto_mouse_layer_configs(
         &self,
-    ) -> heapless::Vec<crate::config::AutoMouseLayerConfig, { crate::AUTO_MOUSE_LAYER_MAX_NUM }> {
+    ) -> heapless::Vec<crate::config::AutoMouseLayerConfig, { crate::AUTO_MOUSE_LAYER_MAX_NUM }>
+    {
         self.inner.borrow().behavior.auto_mouse_layer.clone()
     }
 
@@ -687,8 +766,18 @@ impl<'a> KeyMap<'a> {
         self.inner.borrow().behavior.morse.morses.get(idx).cloned()
     }
 
-    pub(crate) fn with_morse_mut<R>(&self, idx: usize, f: impl FnOnce(&mut Morse) -> R) -> Option<R> {
-        self.inner.borrow_mut().behavior.morse.morses.get_mut(idx).map(f)
+    pub(crate) fn with_morse_mut<R>(
+        &self,
+        idx: usize,
+        f: impl FnOnce(&mut Morse) -> R,
+    ) -> Option<R> {
+        self.inner
+            .borrow_mut()
+            .behavior
+            .morse
+            .morses
+            .get_mut(idx)
+            .map(f)
     }
 
     pub(crate) fn with_forks<R>(&self, f: impl FnOnce(&[Fork]) -> R) -> R {
@@ -712,10 +801,17 @@ impl<'a> KeyMap<'a> {
     }
 
     pub(crate) fn get_macro_sequence_start(&self, idx: u8) -> Option<usize> {
-        MacroOperation::get_macro_sequence_start(&self.inner.borrow().behavior.keyboard_macros.macro_sequences, idx)
+        MacroOperation::get_macro_sequence_start(
+            &self.inner.borrow().behavior.keyboard_macros.macro_sequences,
+            idx,
+        )
     }
 
-    pub(crate) fn get_next_macro_operation(&self, start: usize, offset: usize) -> (MacroOperation, usize) {
+    pub(crate) fn get_next_macro_operation(
+        &self,
+        start: usize,
+        offset: usize,
+    ) -> (MacroOperation, usize) {
         MacroOperation::get_next_macro_operation(
             &self.inner.borrow().behavior.keyboard_macros.macro_sequences,
             start,
@@ -759,7 +855,12 @@ impl<'a> KeyMap<'a> {
         })
     }
 
-    pub(crate) fn set_encoder_clockwise(&self, layer: usize, id: usize, action: KeyAction) -> Option<EncoderAction> {
+    pub(crate) fn set_encoder_clockwise(
+        &self,
+        layer: usize,
+        id: usize,
+        action: KeyAction,
+    ) -> Option<EncoderAction> {
         let mut inner = self.inner.borrow_mut();
         let idx = inner.encoder_index(layer, id);
         if let Some(encoders) = &mut inner.encoders
@@ -821,7 +922,11 @@ impl<'a> KeyMap<'a> {
     }
 
     pub(crate) fn reset_macro_buffer(&self) {
-        self.inner.borrow_mut().behavior.keyboard_macros.macro_sequences = [0; MACRO_SPACE_SIZE];
+        self.inner
+            .borrow_mut()
+            .behavior
+            .keyboard_macros
+            .macro_sequences = [0; MACRO_SPACE_SIZE];
     }
 
     pub(crate) fn get_macro_sequences(&self) -> [u8; MACRO_SPACE_SIZE] {
@@ -952,20 +1057,35 @@ mod test {
         let keymap = KeyMap::build(&mut data, &mut behavior, &positional);
 
         // Positive control: a valid position resolves normally.
-        assert_eq!(keymap.get_action_at(KeyboardEventPos::key_pos(0, 0), 0), k!(A));
+        assert_eq!(
+            keymap.get_action_at(KeyboardEventPos::key_pos(0, 0), 0),
+            k!(A)
+        );
 
         // Out-of-range col and layer read as No instead of panicking.
-        assert_eq!(keymap.get_action_at(KeyboardEventPos::key_pos(1, 0), 0), KeyAction::No);
-        assert_eq!(keymap.get_action_at(KeyboardEventPos::key_pos(0, 0), 2), KeyAction::No);
+        assert_eq!(
+            keymap.get_action_at(KeyboardEventPos::key_pos(1, 0), 0),
+            KeyAction::No
+        );
+        assert_eq!(
+            keymap.get_action_at(KeyboardEventPos::key_pos(0, 0), 2),
+            KeyAction::No
+        );
 
         // Out-of-range row: the flat index would wrap into layer 1's [0][0],
         // which holds B. The bounds check must return No, not the wrapped action.
-        assert_eq!(keymap.get_action_at(KeyboardEventPos::key_pos(0, 1), 0), KeyAction::No);
+        assert_eq!(
+            keymap.get_action_at(KeyboardEventPos::key_pos(0, 1), 0),
+            KeyAction::No
+        );
 
         // Out-of-range writes are dropped without panicking or corrupting
         // the wrapped slot.
         keymap.set_action_at(KeyboardEventPos::key_pos(0, 1), 0, k!(C));
-        assert_eq!(keymap.get_action_at(KeyboardEventPos::key_pos(0, 0), 1), k!(B));
+        assert_eq!(
+            keymap.get_action_at(KeyboardEventPos::key_pos(0, 0), 1),
+            k!(B)
+        );
     }
 
     #[test]
@@ -1003,5 +1123,20 @@ mod test {
             keymap.get_action_with_layer_cache(KeyboardEvent::key(0, 0, false)),
             k!(A)
         );
+    }
+    #[test]
+    fn live_remap_preserves_pressed_action_on_release() {
+        use crate::config::{BehaviorConfig, PositionalConfig};
+        let mut data = KeymapData::<1, 1, 1>::new([[[k!(LCtrl)]]]);
+        let mut behavior = BehaviorConfig::default();
+        let positional = PositionalConfig::<1, 1>::default();
+        let map = KeyMap::build(&mut data, &mut behavior, &positional);
+        let down = KeyboardEvent::key(0, 0, true);
+        let up = KeyboardEvent::key(0, 0, false);
+        let original = map.get_action_with_layer_cache(down);
+        map.set_action_at(down.pos, 0, k!(A));
+        assert_eq!(map.get_action_with_layer_cache(up), original);
+        assert_eq!(map.get_action_with_layer_cache(up), original);
+        assert_eq!(map.get_action_with_layer_cache(down), k!(A));
     }
 }

@@ -131,9 +131,24 @@ fn phase_tick(now: u32, left: bool) -> u32 {
 }
 fn system_model(page: u8, eco: bool, now: u32, avg: u16) -> render::SystemModel {
     let v = rmk::panda_stats::snapshot(now);
+    let opts = rmk::panda_prefs::extra();
+    let duration = [3500u32, 1500, 6000, 0][opts[1] as usize];
+    let award = if v.award_ms as u32 >= duration {
+        0
+    } else {
+        v.award
+    };
+    let age = (v.award_ms as u32 * 3500 / duration.max(1)).min(3500) as u16;
     render::SystemModel {
         stats: render::Stats {
             link_ms: 0,
+            event: 0,
+            event_ms: u16::MAX,
+            fingers: v.fingers,
+            graph_period: opts[2],
+            autoscale: opts[3] != 0,
+            marker: opts[4] != 0,
+            compare: opts[5] != 0,
             session_best: v.session_best,
             left_keys: v.left_keys,
             right_keys: v.right_keys,
@@ -144,7 +159,7 @@ fn system_model(page: u8, eco: bool, now: u32, avg: u16) -> render::SystemModel 
             charging: false,
             charge_ms: u32::MAX,
             lost_ms: u32::MAX,
-            record_ms: if v.award == 3 {
+            record_ms: if award == 3 {
                 v.award_ms as u32
             } else {
                 u32::MAX
@@ -161,8 +176,8 @@ fn system_model(page: u8, eco: bool, now: u32, avg: u16) -> render::SystemModel 
             action: v.action,
             action_ms: v.action_ms,
             idle_ms: v.idle_ms,
-            award: v.award,
-            award_ms: v.award_ms,
+            award,
+            award_ms: age,
             award_value: v.award_value,
             page: v.page,
             gear: system::GEAR.load(Relaxed),
@@ -279,11 +294,26 @@ async fn rgb_task(mut spi: spim::Spim<'static>) {
         plan.brightness = (plan.brightness as u16 * fade.factor(now, connected) as u16 / 100) as u8;
         let mode = if testing { 3 } else { state::RGB.load(Relaxed) };
         let layer = state::LAYER.load(Relaxed);
-        let tick = if matches!(mode, 8 | 9) {
+        let rgb_anim = rmk::panda_prefs::extra()[0];
+        let tick = if mode == 6 && rgb_anim == 2 {
+            255 * 4 * (80 - rmk::panda_lighting::SPEED.load(Relaxed) as u64 * 75 / 255)
+        } else if matches!(mode, 8 | 9) {
             phase_tick(now, left) as u64
         } else {
-            display_update::animation_tick(phase_tick(now, left), plan.animation, plan.eco)
+            display_update::animation_tick(phase_tick(now, left), rgb_anim, plan.eco)
         };
+        if (mode == 4 || plan.brightness == 0)
+            && previous.as_ref() == Some(&[[0; 3]; 36])
+            && !testing
+        {
+            previous_key = None;
+            let _ = embassy_time::with_deadline(
+                started + Duration::from_millis(250),
+                rmk::panda_lighting::RGB_WAKE.wait(),
+            )
+            .await;
+            continue;
+        }
         let key = display_update::RgbKey::new(
             mode,
             plan.brightness,
@@ -299,7 +329,7 @@ async fn rgb_task(mut spi: spim::Spim<'static>) {
         let blend_step = blend.step(
             now,
             layer,
-            mode == 1 && plan.brightness != 0 && plan.animation != 2,
+            mode == 1 && plan.brightness != 0 && rgb_anim != 2,
             previous.as_ref(),
         );
         let ripple = if mode == 9 && plan.brightness > 0 {
@@ -340,7 +370,7 @@ async fn rgb_task(mut spi: spim::Spim<'static>) {
         let interval = transition::rgb_interval_ms(
             mode,
             plan.brightness,
-            plan.animation,
+            rgb_anim,
             plan.eco,
             now.wrapping_sub(activity),
             testing
@@ -348,6 +378,15 @@ async fn rgb_task(mut spi: spim::Spim<'static>) {
                 || (!connected && plan.brightness > 0)
                 || ripple.1.is_some(),
         );
+        let interval = if matches!(mode, 0 | 1 | 3 | 5)
+            && interval == 100
+            && now.wrapping_sub(activity) > 5000
+            && !rmk::panda_lighting::LOW_BATTERY.load(Relaxed)
+        {
+            250
+        } else {
+            interval
+        };
         let _ = embassy_time::with_deadline(
             started + Duration::from_millis(interval),
             rmk::panda_lighting::RGB_WAKE.wait(),
@@ -366,6 +405,12 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
     let mut initialized = false;
     let mut previous = [0xFFu8; 512];
     let mut history = display_update::History::new();
+    let mut event = 0;
+    let mut event_at = 0u32;
+    let mut last = None;
+    let mut previous_page = 0;
+    let mut page_at = 0u32;
+    let mut was_asleep = false;
     let mut smooth = display_update::SmoothWpm::new();
     let mut previous_key = None;
     let mut connected = false;
@@ -409,7 +454,7 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
             0
         };
         if !left {
-            history.update(uptime, wpm);
+            history.update_period(uptime, wpm, rmk::panda_prefs::extra()[2]);
         }
         let shown = if left {
             wpm
@@ -435,6 +480,45 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
             brightness: state::BRIGHT.load(Relaxed),
             history: &live_history,
         };
+        if left {
+            system::LEFT_BATTERY.store(battery.unwrap_or(255), Relaxed);
+            let current = (
+                model.leds & 2,
+                model.layer,
+                model.brightness,
+                system::VOLUME_EVENT.load(Relaxed),
+            );
+            if let Some((caps, layer, bright, vol)) = last {
+                let next = if was_asleep && plan.awake {
+                    6
+                } else if current.3 != vol {
+                    if current.3 & 1 != 0 { 4 } else { 5 }
+                } else if current.0 != caps {
+                    1
+                } else if current.1 != layer {
+                    2
+                } else if current.2 != bright {
+                    3
+                } else {
+                    0
+                };
+                if next != 0 {
+                    event = next;
+                    event_at = now;
+                }
+            }
+            was_asleep = !plan.awake;
+            last = Some(current);
+            let p = rmk::panda_stats::current_page();
+            if previous_page != p {
+                previous_page = p;
+                page_at = now;
+            }
+            let limit = [0, 10000, 30000, 60000][rmk::panda_prefs::extra()[6] as usize];
+            if p != 0 && limit != 0 && now.wrapping_sub(page_at) >= limit {
+                rmk::panda_stats::set_page(0);
+            }
+        }
         let link_ms = wave.age(now, left && !splash && link == 2);
         if connected && link != 2 {
             lost_at = Some(now);
@@ -486,6 +570,12 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
                 history.average(),
             );
             system.stats.link_ms = link_ms;
+            if event != 0 && now.wrapping_sub(event_at) < 2000 {
+                system.stats.event = event;
+                system.stats.event_ms = now.wrapping_sub(event_at) as u16;
+            } else {
+                event = 0;
+            }
             system.stats.charging = charging;
             system.stats.charge_ms = power_at.map_or(u32::MAX, |at| now.wrapping_sub(at));
             system.stats.lost_ms = lost_at.map_or(u32::MAX, |at| now.wrapping_sub(at));
@@ -500,7 +590,7 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
             if previous_key != Some(key) || !initialized {
                 let frame = if splash {
                     let mut f = render::Frame::new();
-                    f.center("RC9.9", 36, 1);
+                    f.center("RC9.13", 36, 1);
                     f.center(if left { "LEFT" } else { "RIGHT" }, 52, 1);
                     f.hardware()
                 } else {
@@ -522,6 +612,13 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
             started
                 + Duration::from_millis(if !plan.awake {
                     250
+                } else if !active
+                    && page == 0
+                    && now.wrapping_sub(system::LAST_ACTIVITY.load(Relaxed)) >= 60000
+                    && event == 0
+                    && link != 1
+                {
+                    200
                 } else if plan.eco && !active {
                     100
                 } else {

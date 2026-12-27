@@ -118,7 +118,7 @@ fn show(page: u8, restore: Option<u8>) {
         25 => light::ZONE.load(Relaxed),
         26 => sys::RGB_TIMEOUT.load(Relaxed),
         27 => sys::DEBOUNCE.load(Relaxed),
-        19 => crate::panda_stats::snapshot(now()).page.min(6),
+        19 => crate::panda_stats::snapshot(now()).page.min(7),
         30 => sys::GESTURE_RATE.load(Relaxed),
         _ => 0,
     };
@@ -142,7 +142,7 @@ fn back() {
         4 => (1, 6),
         16 | 30 => (9, 5),
         19 | 21 | 29 => (5, 7),
-        20 => (19, 7),
+        20 => (19, 8),
         22 => (2, 11),
         23 | 24 | 27 => (18, 0),
         25 | 26 => (22, 1),
@@ -183,6 +183,15 @@ fn settings_fingerprint() -> [u8; 24] {
         0,
     ]
 }
+fn track_changes(before: [u8; 24]) {
+    let after = settings_fingerprint();
+    if before[6..14] != after[6..14] || before[15..19] != after[15..19] {
+        sys::mark_dirty();
+    }
+    if before[14] != after[14] || before[20..23] != after[20..23] {
+        sys::mark_rgb_dirty();
+    }
+}
 pub fn menu_current_mask(page: u8) -> u16 {
     let choice = match page {
         1 => {
@@ -209,7 +218,7 @@ pub fn menu_current_mask(page: u8) -> u16 {
         14 => sys::MENU_TIMEOUT.load(Relaxed),
         15 => sys::ANIMATION.load(Relaxed),
         16 => sys::GEAR.load(Relaxed),
-        19 => crate::panda_stats::snapshot(now()).page.min(6),
+        19 => crate::panda_stats::snapshot(now()).page.min(7),
         23 => crate::panda_input::GEAR.load(Relaxed),
         24 => crate::panda_input::SCROLL.load(Relaxed),
         25 => light::ZONE.load(Relaxed),
@@ -245,14 +254,15 @@ pub fn menu_current_mask(page: u8) -> u16 {
 }
 pub fn menu_line(page: u8, index: u8) -> &'static str {
     match (page, index) {
-        (19, 7) => match crate::panda_stats::SAVE_STATE.load(Relaxed) {
+        (19, i @ 0..=7) if crate::panda_prefs::extra()[7] & (1 << i) == 0 => "HIDDEN",
+        (19, 8) => match crate::panda_stats::SAVE_STATE.load(Relaxed) {
             1 => "WAIT",
             3 => "FAILED",
             _ => "CLR XP",
         },
-        (16, i @ 1..=4) if i > crate::panda_stats::unlocked() => {
-            ["", "LVL 20", "LVL 30", "LVL 50", "LVL 100"][i as usize]
-        }
+        (16, i @ 1..=6) if i > crate::panda_stats::unlocked() => [
+            "", "LVL 20", "LVL 30", "LVL 50", "LVL 100", "LVL 125", "LVL 150",
+        ][i as usize],
         (18, 2) => {
             if crate::panda_input::ACCEL.load(Relaxed) {
                 "ACC ON"
@@ -327,9 +337,7 @@ pub async fn command(id: u8) {
         }
         _ => {}
     }
-    if before != settings_fingerprint() {
-        sys::mark_dirty();
-    }
+    track_changes(before);
 }
 
 pub fn rotate(next: bool) {
@@ -338,12 +346,14 @@ pub fn rotate(next: bool) {
     sys::SAVE_STATE.store(0, Relaxed);
     if page == 3 {
         light::adjust_brightness(next);
-        sys::mark_dirty();
         return;
     }
     if page == 12 {
+        let old = sys::CONTRAST.load(Relaxed);
         contrast(next);
-        sys::mark_dirty();
+        if old != sys::CONTRAST.load(Relaxed) {
+            sys::mark_dirty();
+        }
         return;
     }
     let count = sys::lines(page).len() as u8;
@@ -498,7 +508,7 @@ pub async fn select() {
             back();
         }
         16 => {
-            if choice == 5 {
+            if choice == 7 {
                 back();
             } else if choice <= crate::panda_stats::unlocked() {
                 sys::GEAR.store(choice, Relaxed);
@@ -523,14 +533,13 @@ pub async fn select() {
             _ => back(),
         },
         19 => match choice {
-            0..=6 => {
-                let current = crate::panda_stats::snapshot(now()).page.min(6);
-                for _ in 0..((choice + 7 - current) % 7) {
-                    crate::panda_stats::change_page(true);
+            0..=7 => {
+                if crate::panda_prefs::extra()[7] & (1 << choice) != 0 {
+                    crate::panda_stats::set_page(choice);
+                    open(0);
                 }
-                open(0);
             }
-            7 => match crate::panda_stats::SAVE_STATE.load(Relaxed) {
+            8 => match crate::panda_stats::SAVE_STATE.load(Relaxed) {
                 1 => {}
                 3 => {
                     crate::panda_persist::save_stats().await;
@@ -605,9 +614,7 @@ pub async fn select() {
         }
         _ => back(),
     }
-    if before != settings_fingerprint() {
-        sys::mark_dirty();
-    }
+    track_changes(before);
 }
 /// Keep releases on the same path as their presses, even across a timeout.
 /// A key already held before test mode must still release on the host.

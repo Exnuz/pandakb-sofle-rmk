@@ -546,3 +546,54 @@ test('Save with expected preferences rejects menu changes before saving and guar
   else{await assert.rejects(colors.save(project,expected),/preferences changed|revision changed/);assert.equal(device.persisted,0);assert.ok(device.requests.every(r=>![0xb0,0xa6].includes(r[1])));}
  }
 });
+
+
+test('preferences-only saving uses identified palette without A4 and preserves the selected effect',async()=>{
+ const device=new ExtendedDevice(),colors=new Colors(new Transport(device),'rmk');await colors.identify();device.requests.length=0;const prefs={mode:3,brightness:70,hue:0,saturation:255,speed:128,zone:0,flags:0,timeout:0};await colors.previewPreferences(prefs);await colors.save(newProject('rmk'),prefs);
+ assert.equal(device.prefs[0],3);assert.equal(device.persisted,1);assert.ok(device.requests.every(r=>r[1]!==0xa4));
+});
+
+
+const systemDefaults=[0,0,0,128,1,0,0,0,0,1,1,1,0,0,0,0,1,1,0,255,0,1,2,3,4,5,6,7];
+class AdvancedDevice extends ExtendedDevice{
+ constructor(){super();this.slotData=Array.from({length:5},()=>[8,20,0,255,128]);this.active=0;this.system=[...systemDefaults];this.sysRevision=11;}
+ async sendReport(id,request){const command=request[1];if(![0xac,0xb1,0xb2,0xb3,0xb4,0xb5].includes(command))return super.sendReport(id,request);this.requests.push(Array.from(request));const r=request.slice(),v=new DataView(r.buffer);
+ if(command===0xac)r.set([2,0xac,80,67,79,76,1,2,1,8,72,1,0x99,1,1]);
+ if(command===0xb1){r.set(this.slotData.flat(),2);r[27]=this.active;v.setUint32(28,this.revision,true);}
+ if(command===0xb2){this.slotData=Array.from({length:5},(_,i)=>Array.from(request.slice(2+5*i,7+5*i)));this.active=request[27];this.prefs.splice(0,5,...this.slotData[this.active]);this.revision++;}
+ if(command===0xb3){r.set(this.system,2);v.setUint16(30,this.sysRevision,true);}
+ if(command===0xb4){this.system=Array.from(request.slice(2,30));this.sysRevision++;}
+ if(command===0xb5){if(v.getUint16(2,true)!==this.sysRevision||v.getUint32(4,true)!==this.revision||this.rejectCommit)r[0]=255;else this.persisted++;}
+ this.emit(r);}
+}
+test('advanced all-slot/system interface is read-only on identify, bounded on preview and revision guarded on Save all',async()=>{
+ const device=new AdvancedDevice(),colors=new Colors(new Transport(device),'rmk');await colors.identify();assert.equal(colors.capability.advanced,1);assert.deepEqual(colors.systemSnapshot,systemDefaults);assert.ok(device.requests.every(r=>![0xb2,0xb4,0xb5].includes(r[1])));
+ const slots=structuredClone(colors.slotsSnapshot),system=[...colors.systemSnapshot];slots.slots[4]=[3,77,12,23,34];system[0]=1;system[3]=42;const prefs=structuredClone(colors.statusSnapshot.preferences);await colors.previewExtensions(slots,system,prefs);assert.deepEqual(device.slotData[4],[3,77,12,23,34]);assert.equal(device.persisted,0);device.requests.length=0;await colors.saveAll(newProject('rmk'),prefs,slots,system);assert.equal(device.persisted,1);assert.equal(device.requests.at(-1)[1],0xb5);assert.ok(device.requests.every(r=>![0xa4,0xa6,0xb2,0xb4].includes(r[1])));
+ device.rejectCommit=true;await assert.rejects(colors.saveAll(newProject('rmk'),prefs,slots,system));assert.equal(device.persisted,1);
+});
+test('advanced invalid permutations and slot bounds are rejected before writes',async()=>{
+ const device=new AdvancedDevice(),colors=new Colors(new Transport(device),'rmk');await colors.identify();const system=[...systemDefaults];system[27]=6;device.requests.length=0;await assert.rejects(colors.previewExtensions(colors.slotsSnapshot,system),/permutation/);assert.equal(device.requests.length,0);
+ const slots=structuredClone(colors.slotsSnapshot);slots.slots[2][1]=101;await assert.rejects(colors.previewExtensions(slots,systemDefaults),/slot/);assert.equal(device.requests.length,0);
+});
+
+
+test('Save all rejects unverified palette bytes and setting changes before any B5',async()=>{
+ for(const field of ['palette','system','slots']){
+ const device=new AdvancedDevice(),colors=new Colors(new Transport(device),'rmk');await colors.identify();const project=newProject('rmk'),slots=structuredClone(colors.slotsSnapshot),system=[...colors.systemSnapshot],prefs=structuredClone(colors.statusSnapshot.preferences);
+ if(field==='palette')device.project.layers[7][71].flags=1;if(field==='system'){device.system[0]=1;device.sysRevision++;}if(field==='slots'){device.slotData[4][1]=77;device.revision++;}
+ device.requests.length=0;await assert.rejects(colors.saveAll(project,prefs,slots,system));assert.ok(device.requests.every(r=>r[1]!==0xb5));assert.equal(device.persisted,0);
+ }
+});
+
+
+test('Save all rejects a non-active slot changed between B1 and AD',async()=>{
+ const device=new AdvancedDevice(),colors=new Colors(new Transport(device),'rmk');await colors.identify();const project=newProject('rmk'),slots=structuredClone(colors.slotsSnapshot),system=[...colors.systemSnapshot],prefs=structuredClone(colors.statusSnapshot.preferences);const send=device.sendReport.bind(device);device.sendReport=async(id,request)=>{await send(id,request);if(request[1]===0xb1){device.slotData[4][1]=77;device.revision++;}};device.requests.length=0;await assert.rejects(colors.saveAll(project,prefs,slots,system),/Settings changed/);assert.ok(device.requests.every(r=>r[1]!==0xb5));
+});
+test('Save verifies selected slots even without expected active preferences',async()=>{
+ const device=new AdvancedDevice(),colors=new Colors(new Transport(device),'rmk');
+ await colors.identify();
+ const project=newProject('rmk');
+ await colors.apply(project);
+ await colors.save(project,undefined,colors.slotsSnapshot);
+ assert.ok(device.requests.some(r=>r[1]===0xb0));
+});

@@ -14,6 +14,13 @@ mod statistics;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stats {
+    pub event: u8,
+    pub event_ms: u16,
+    pub fingers: [u32; 10],
+    pub graph_period: u8,
+    pub autoscale: bool,
+    pub marker: bool,
+    pub compare: bool,
     pub left_keys: u32,
     pub right_keys: u32,
     pub gesture_rate: u8,
@@ -47,6 +54,13 @@ pub struct Stats {
 impl Default for Stats {
     fn default() -> Self {
         Self {
+            event: 0,
+            event_ms: u16::MAX,
+            fingers: [0; 10],
+            graph_period: 0,
+            autoscale: false,
+            marker: false,
+            compare: false,
             left_keys: Default::default(),
             right_keys: Default::default(),
             gesture_rate: Default::default(),
@@ -89,6 +103,8 @@ pub fn gear_unlocked(gear: u8, total: u32) -> bool {
         2 => level(total) >= 30,
         3 => level(total) >= 50,
         4 => level(total) >= 100,
+        5 => level(total) >= 125,
+        6 => level(total) >= 150,
         _ => false,
     }
 }
@@ -247,11 +263,27 @@ pub fn frame_key(left: bool, m: &Model, s: &SystemModel, tick: u64) -> FrameKey 
     let selected = items.get(m.selection as usize).copied().unwrap_or("");
     let mut significant = *s;
     significant.stats = Stats::default();
+    if m.page == 0 {
+        // Menu state and remote battery readings do not change the home screen.
+        significant.current = 0;
+        significant.saved = false;
+        significant.dirty = false;
+        significant.right_battery = None;
+        significant.journal = [0; 2];
+        significant.test_count = 0;
+        significant.test_row = 255;
+        significant.test_col = 255;
+        significant.test_encoder = 255;
+        significant.contrast = 0;
+        significant.power = 0;
+        significant.timeout = 0;
+        significant.menu_timeout = 0;
+    }
     if m.page == 16 {
         significant.stats.total = s.stats.total;
     }
     let award = m.page == 0 && !left && statistics::award_active(s);
-    let speed = m.page == 0 && !left && !award && s.stats.page.min(6) == 0;
+    let speed = m.page == 0 && !left && !award && s.stats.page.min(7) == 0;
     if m.page == 0 && !left {
         if award {
             significant.stats.award = s.stats.award;
@@ -259,9 +291,19 @@ pub fn frame_key(left: bool, m: &Model, s: &SystemModel, tick: u64) -> FrameKey 
             significant.stats.total = s.stats.total;
             significant.stats.gear = s.stats.gear;
         } else {
-            significant.stats.page = s.stats.page.min(6);
-            match s.stats.page.min(6) {
-                0 => significant.stats.avg = s.stats.avg,
+            significant.stats.page = s.stats.page.min(7);
+            match s.stats.page.min(7) {
+                0 => {
+                    significant.stats.avg = s.stats.avg;
+                    significant.stats.graph_period = s.stats.graph_period;
+                    significant.stats.autoscale = s.stats.autoscale;
+                    significant.stats.marker = s.stats.marker;
+                    significant.stats.compare = s.stats.compare;
+                    if s.stats.marker {
+                        significant.stats.best = s.stats.best;
+                    }
+                }
+                7 => significant.stats.fingers = s.stats.fingers,
                 1 => {
                     significant.stats.session_best = s.stats.session_best;
                     significant.stats.session_physical = s.stats.session_physical;
@@ -586,19 +628,19 @@ impl Frame {
         self.rect(2, 24, 28, 1, true);
         match m.page {
             16 => {
-                let selected = m.selection.min(5);
-                if selected < 5 {
+                let selected = m.selection.min(7);
+                if selected < 7 {
                     companion::preview(self, selected, tick);
                 }
                 self.center(super::system::lines(16)[selected as usize], 78, 1);
-                if selected < 5 && !gear_unlocked(selected, s.stats.total) {
+                if selected < 7 && !gear_unlocked(selected, s.stats.total) {
                     let mut text = heapless::String::<12>::new();
-                    let needed = [0, 20, 30, 50, 100][selected as usize];
+                    let needed = [0, 20, 30, 50, 100, 125, 150][selected as usize];
                     write!(text, "LVL {}", needed).ok();
                     self.center(&text, 94, 1);
                 } else if s.current & (1 << selected) != 0 {
                     self.center("WORN", 94, 1);
-                } else if selected < 5 {
+                } else if selected < 7 {
                     self.center("SELECT", 94, 1);
                 }
                 self.center("TURN", 108, 1);

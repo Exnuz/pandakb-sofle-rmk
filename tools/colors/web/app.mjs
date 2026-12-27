@@ -3,12 +3,15 @@
 import { profiles, newProject, validateProject, Transport, Colors } from './protocol.mjs';
 import { Drafts, DraftConflict } from './drafts.mjs';
 import { ProjectLibrary, copySelection, pasteSelection, mirrorSelection, gradientSelection, profileBundle, validateBundle, validatePreferences } from './editor.mjs';
+import {systemFields,systemOptions,pageNames,validateSlots,validateSystem,deviceBundle,validateDeviceBundle,paletteDiff} from './extended.mjs';
+import {applyLanguage} from './i18n.mjs';
+import {simulate} from './previews.mjs';
 import { LEGACY_FORMAT, inspectLegacy, convertLegacy } from './legacy.mjs';
 const $ = id => document.getElementById(id);
 let project = newProject('qmk'), backup, client, busy = false, history = [], future = [], modified = false;
-let projectRevision = 0, appliedRevision = null;
+let projectRevision = 0, appliedRevision = null, paletteChosen=false, backupPreferences;
 let protectedSnapshot = JSON.stringify(project), draftAvailable = false, draftStatus = '';
-let pendingExportSnapshot = null, pendingExportPreferences = null;
+let pendingExportSnapshot = null, pendingExportPreferences = null, pendingExportExtensions=null;
 let protectedPreferences, preferencesPending=false, preferencesEdited=false;
 let lastDiagnostics;
 let openingDevice, connectionGeneration = 0;
@@ -17,6 +20,8 @@ const pausedDrafts = new Set();
 const library = new ProjectLibrary();
 let clipboard = [], recentColors = [], preferences = {mode:8,brightness:20,hue:0,saturation:255,speed:128,zone:0,flags:0,timeout:0};
 protectedPreferences=JSON.stringify(preferences);
+let extensions, protectedExtensions, extensionsPending=false, backupExtensions;
+let autoDetect=false;
 let libraryStatus = '';
 function refreshLibrary() {
   const previous = $('project-list').value; $('project-list').replaceChildren();
@@ -32,7 +37,7 @@ function rememberColor(value){recentColors=[value,...recentColors.filter(c=>c!==
 
 const selected = new Set();
 const message = text => { $('status').textContent = text; };
-const unprotected = () => JSON.stringify(project) !== protectedSnapshot || JSON.stringify(preferences)!==protectedPreferences;
+const unprotected = () => JSON.stringify(project) !== protectedSnapshot || JSON.stringify(preferences)!==protectedPreferences || JSON.stringify(extensions)!==protectedExtensions;
 const confirmReplacement = text => !unprotected() || globalThis.confirm(text);
 function refreshDraft() {
   try {
@@ -62,6 +67,16 @@ const board = await fetch('./board-map.json').then(response => {
 if (board.id !== profiles.qmk.map || board.leds.length !== 72) throw new Error('Unsupported board map');
 for (let i = 0; i < 8; i++) { $('layer').add(new Option(String(i), String(i))); $('copy-target').add(new Option(String(i), String(i))); }
 $('copy-target').value = '1';
+for(let i=0;i<5;i++){ $('slot-active').add(new Option(String(i),String(i)));$('slot-edit').add(new Option(String(i),String(i)));}
+for(let i=0;i<28;i++){
+ const labels=i>=20?pageNames:systemOptions[i];const label=document.createElement('label'),input=document.createElement(labels?'select':'input');if(labels)labels.forEach((text,n)=>input.add(new Option(text,String(n))));else input.type='number';input.id=`sys-${i}`;input.min=String(i<20 ? (systemFields[i][2]??0):0);input.max=String(i<20 ? systemFields[i][1]:7);
+ label.textContent=i<20 ? systemFields[i][0] : `Page order ${i-20}`;label.append(input);$('system-fields').append(label);
+ input.onchange=()=>localAction(()=>{if(!extensions)return;const next=structuredClone(extensions);next.system=Array.from({length:28},(_,j)=>Number($(`sys-${j}`).value));validateSystem(next.system);edit(project,preferences,next);});
+}
+function showExtensions(){if(!extensions)return;$('slot-active').value=String(extensions.slots.active);const slot=extensions.slots.slots[Number($('slot-edit').value)||0];['mode','brightness','hue','saturation','speed'].forEach((key,i)=>$(`slot-${key}`).value=String(slot[i]));extensions.system.forEach((v,i)=>$(`sys-${i}`).value=String(v));}
+$('slot-edit').onchange=showExtensions;
+for(const key of ['mode','brightness','hue','saturation','speed'])$(`slot-${key}`).onchange=()=>localAction(()=>{if(!extensions)return;const next=structuredClone(extensions);const index=Number($('slot-edit').value);next.slots.slots[index]=['mode','brightness','hue','saturation','speed'].map(k=>Number($(`slot-${k}`).value));validateSlots(next.slots);const prefs={...preferences};if(index===next.slots.active)['mode','brightness','hue','saturation','speed'].forEach((key,i)=>prefs[key]=next.slots.slots[index][i]);edit(project,prefs,next);});
+$('slot-active').onchange=()=>localAction(()=>{if(!extensions)return;const next=structuredClone(extensions);next.slots.active=Number($('slot-active').value);const prefs={...preferences};['mode','brightness','hue','saturation','speed'].forEach((key,i)=>prefs[key]=next.slots.slots[next.slots.active][i]);edit(project,prefs,next);});
 const flagIds = ['flag-num', 'flag-caps', 'flag-scroll', 'flag-blink'];
 const hex = rgb => `#${rgb.map(n => n.toString(16).padStart(2, '0')).join('')}`;
 function renderFields() {
@@ -88,6 +103,7 @@ function renderDiagnostics() {
   const rows = [`${client ? 'Current' : 'Last disconnected'} session · profile ${diagnostic.platform} · identity ${diagnostic.verified ? 'verified' : 'unverified'}`];
   if (diagnostic.usbEndpointRole || diagnostic.colorTargetRole) rows.push(`USB endpoint: ${diagnostic.usbEndpointRole ?? 'unknown'} · color target: ${diagnostic.colorTargetRole ?? 'unknown'}`);
   if (diagnostic.capability) rows.push(`Color protocol capability version ${diagnostic.capability.version} · ${diagnostic.capability.layers} layers × ${diagnostic.capability.ledsPerLayer} LEDs (this does not identify a firmware build)`);
+  if(diagnostic.firmwareStatus){const s=diagnostic.firmwareStatus;rows.push(`Batteries LEFT ${s.batteries?.left===255?'unknown':s.batteries?.left??'unknown'}% / RIGHT ${s.batteries?.right===255?'unknown':s.batteries?.right??'unknown'}% / flash fault ${s.flashFault??'unknown'} / reconnects ${s.reconnects??'unknown'} / retries ${s.retries??'unknown'}`);}
   if (operation) rows.push(`Last: ${operation.name} · ${operation.status} · ${operation.verification} · ${Math.round(operation.elapsedMs)} ms · ${operation.changedBlocks} changed blocks`);
   if (transport) rows.push(`USB requests ${transport.requests} · replies ${transport.successes} · ignored ${transport.ignoredReplies} · timeouts ${transport.timeouts} · rejected ${transport.rejections} · send errors ${transport.sendErrors}`,
     `Round trip median ${transport.rttMedianMs == null ? 'no samples' : `${Number(transport.rttMedianMs).toFixed(1)} ms`} · p95 ${transport.rttP95Ms == null ? 'no samples' : `${Number(transport.rttP95Ms).toFixed(1)} ms`}`);
@@ -134,23 +150,34 @@ function render() {
   for(const key of Object.keys(preferences))$(`pref-${key}`).disabled=busy||project.platform==='qmk'||(!!client&&!extended);
   $('preview-preferences').disabled=busy||!extended;$('refresh-status').disabled=busy||!extended;
   const status=client?.statusSnapshot;
-  const version=v=>v ? `${v>>8}.${(v&255).toString(16).toUpperCase()}` : 'not reported';
+  const version=v=>v ? `${v>>8}.${v&255}` : 'not reported';
   $('firmware-status').textContent=status ? `LEFT ${version(status.versions.left)} / RIGHT ${version(status.versions.right)} / RECEIVER ${version(status.versions.receiver)} / RIGHT ${['offline','waiting for palette','palette acknowledged','not applicable'][status.rightSync]} / RGB slot ${status.profile} / layer ${status.activeLayer}` : client ? 'Firmware does not report extended version/RIGHT status. Palette editing remains supported.' : 'Firmware status unavailable offline.';
 
   $('apply').disabled = busy || !client;
   $('preview').disabled = busy || !client;
-  $('save').disabled = busy || !client || appliedRevision !== projectRevision || (preferencesPending && !!client.capability?.extended);
+  $('save').disabled = busy || !client || appliedRevision !== projectRevision || (preferencesPending && !!client.capability?.extended) || (!!client?.capability?.advanced&&!!extensions&&JSON.stringify(extensions.slots)!==JSON.stringify(client.slotsSnapshot));
   $('restore-draft').disabled = busy || !draftAvailable;
   $('confirm-export').disabled = busy || pendingExportSnapshot === null || pendingExportSnapshot !== JSON.stringify(project);
   $('draft-status').textContent = draftStatus;
   $('export-status').textContent = unprotected() ? 'Changes have no confirmed downloaded backup or keyboard Save.' : 'No changes awaiting a confirmed backup or keyboard Save.';
+  const advanced=!!client?.capability?.advanced;
+  for(const id of ['slot-active','slot-edit','slot-mode','slot-brightness','slot-hue','slot-saturation','slot-speed',...Array.from({length:28},(_,i)=>`sys-${i}`)])$(id).disabled=busy||!extensions||(!!client&&!advanced);
+  $('preview-device').disabled=busy||!advanced||!extensions;$('save-all').disabled=busy||!advanced||!extensions||extensionsPending||preferencesPending||appliedRevision!==projectRevision;$('export-device').disabled=busy||!extensions;
+  $('device-settings-status').textContent=extensionsPending?'Local device settings are not previewed in RAM.':extensions?'Device settings loaded. Export a file before replacing them.':'Connect RC9.13 firmware or import a device profile to load these fields.';
+  $('detect').disabled=busy||!!client;$('endpoint').disabled=busy||!!client;
+  const diff=paletteDiff(project,client?.snapshot);$('ram-diff').textContent=diff?`${diff.leds}/576 LED entries differ from the last read/verified RAM snapshot (${diff.fields} fields). This is a cached comparison.`:'Connect to compare this project with verified RAM.';
+  simulate(project,Number($('layer').value),preferences);
   renderDiagnostics();
 }
-function edit(next,nextPreferences=preferences) {
+function edit(next,nextPreferences=preferences,nextExtensions=extensions) {
   const paletteChanged=JSON.stringify(next)!==JSON.stringify(project),prefsChanged=JSON.stringify(nextPreferences)!==JSON.stringify(preferences);
-  if(!paletteChanged&&!prefsChanged)return;
-  future=[];history.push({project:structuredClone(project),preferences:structuredClone(preferences),preferencesPending,preferencesEdited});if(history.length>30)history.shift();
+  if(prefsChanged&&nextExtensions){nextExtensions=structuredClone(nextExtensions);nextExtensions.slots.slots[nextExtensions.slots.active]=['mode','brightness','hue','saturation','speed'].map(key=>nextPreferences[key]);}
+  const extChanged=JSON.stringify(nextExtensions)!==JSON.stringify(extensions);
+  if(!paletteChanged&&!prefsChanged&&!extChanged)return;
+  future=[];history.push({project:structuredClone(project),preferences:structuredClone(preferences),preferencesPending,preferencesEdited,paletteChosen,extensions:structuredClone(extensions),extensionsPending});if(history.length>30)history.shift();
   const wasApplied=appliedRevision===projectRevision;
+  if(paletteChanged)paletteChosen=true;
+  extensions=structuredClone(nextExtensions);if(extChanged){extensionsPending=true;showExtensions();}
   project=next;preferences=structuredClone(nextPreferences);if(prefsChanged){preferencesPending=true;preferencesEdited=true;showPreferences();}
   projectRevision++;modified=true;appliedRevision=paletteChanged?null:wasApplied?projectRevision:null;pendingExportSnapshot=null;pendingExportPreferences=null;
   if(paletteChanged)autosaveDraft();render();message('Project modified locally. Preview or Apply to update the keyboard.');
@@ -180,8 +207,9 @@ async function operation(action, disconnectOnError = true) {
 $('platform').onchange = () => {
   const platform = $('platform').value;
   if (busy || client || !confirmReplacement('Switch firmware profile? Current changes have no confirmed downloaded backup or keyboard Save. A local draft may be recoverable in this browser, but is not a portable backup.')) { $('platform').value = project.platform; return; }
+  extensions=undefined;protectedExtensions=undefined;extensionsPending=false;backupExtensions=undefined;
   preferences={mode:8,brightness:20,hue:0,saturation:255,speed:128,zone:0,flags:0,timeout:0};preferencesPending=false;preferencesEdited=false;protectedPreferences=JSON.stringify(preferences);showPreferences();
-  project = newProject(platform); projectRevision++; history = []; future=[]; selected.clear(); modified = false; appliedRevision = null; backup = undefined;
+  project = newProject(platform); projectRevision++; paletteChosen=false; history = []; future=[]; selected.clear(); modified = false; appliedRevision = null; backup = undefined;backupPreferences=undefined;
   pendingExportSnapshot = null;
   lastDiagnostics = undefined;
   protectedSnapshot = JSON.stringify(project); $('layer').value = '0'; refreshDraft(); refreshLibrary(); render(); message('New offline project for the selected firmware. Use Restore local draft to recover edits for this profile.');
@@ -209,8 +237,8 @@ $('paint-flags').onclick = () => {
 };
 for (const id of flagIds) $(id).onchange = () => { $(id).indeterminate = false; };
 function travel(from,to,label){
-  if(busy||!from.length)return;to.push({project:structuredClone(project),preferences:structuredClone(preferences),preferencesPending,preferencesEdited});if(to.length>30)to.shift();
-  const next=from.pop(),paletteChanged=JSON.stringify(next.project)!==JSON.stringify(project);project=next.project;preferences=next.preferences;preferencesPending=next.preferencesPending;preferencesEdited=next.preferencesEdited;showPreferences();
+  if(busy||!from.length)return;to.push({project:structuredClone(project),preferences:structuredClone(preferences),preferencesPending,preferencesEdited,paletteChosen,extensions:structuredClone(extensions),extensionsPending});if(to.length>30)to.shift();
+  const next=from.pop(),paletteChanged=JSON.stringify(next.project)!==JSON.stringify(project);project=next.project;preferences=next.preferences;extensions=next.extensions;extensionsPending=!!extensions && (client?.capability?.advanced ? JSON.stringify(extensions.slots)!==JSON.stringify(client.slotsSnapshot)||JSON.stringify(extensions.system)!==JSON.stringify(client.systemSnapshot) : next.extensionsPending);showExtensions();paletteChosen=next.paletteChosen;preferencesEdited=next.preferencesEdited;preferencesPending=!!client?.capability?.extended ? JSON.stringify(preferences)!==JSON.stringify(client.statusSnapshot?.preferences) : next.preferencesPending;showPreferences();
   projectRevision++;modified=true;appliedRevision=null;pendingExportSnapshot=null;pendingExportPreferences=null;if(paletteChanged)autosaveDraft();render();message(`${label} restored locally.`);
 }
 $('undo').onclick=()=>travel(history,future,'Previous project');
@@ -221,7 +249,7 @@ $('paste-leds').onclick=()=>localAction(()=>edit(pasteSelection(project,Number($
 $('mirror-leds').onclick=()=>localAction(()=>edit(mirrorSelection(project,Number($('layer').value),selected)));
 $('gradient').onclick=()=>localAction(()=>{const start=readColor('color'),end=readColor('gradient-end');rememberColor(hex(start));rememberColor(hex(end));edit(gradientSelection(project,Number($('layer').value),selected,start,end,board,$('gradient-axis').value));});
 $('project-save').onclick=()=>localAction(()=>{const name=$('project-name').value.trim();const existing=library.list(project.platform).some(entry=>entry.name===name);if(existing&&!globalThis.confirm('Replace this named project in browser storage? The exported files are unchanged.'))return;library.save(name,project,preferences);refreshLibrary();$('project-list').value=name;render();message('Named project saved in this browser. Export a file for a portable backup.');});
-$('project-open').onclick=()=>localAction(()=>{const entry=library.list(project.platform).find(entry=>entry.name===$('project-list').value);if(!entry)throw new Error('Choose a saved project.');if(!confirmReplacement('Open this saved project and replace current changes? Undo remains available.'))return;edit(entry.project,entry.preferences??preferences);$('project-name').value=entry.name;});
+$('project-open').onclick=()=>localAction(()=>{const entry=library.list(project.platform).find(entry=>entry.name===$('project-list').value);if(!entry)throw new Error('Choose a saved project.');if(!confirmReplacement('Open this saved project and replace current changes? Undo remains available.'))return;paletteChosen=true;edit(entry.project,entry.preferences??preferences);$('project-name').value=entry.name;});
 $('project-delete').onclick=()=>localAction(()=>{const name=$('project-list').value;if(!name)return;if(!globalThis.confirm(`Delete saved project ${name} from this browser? The working project stays open.`))return;library.remove(project.platform,name);refreshLibrary();render();});
 globalThis.addEventListener?.('keydown',event=>{if(busy||event.altKey||(!event.ctrlKey&&!event.metaKey)||event.target?.isContentEditable||['INPUT','TEXTAREA','SELECT'].includes(event.target?.tagName))return;const key=event.key?.toLowerCase();if(key==='z'||key==='y'){event.preventDefault();if(key==='y'||event.shiftKey)$('redo').onclick();else $('undo').onclick();}});
 $('copy-layer').onclick = () => {
@@ -242,9 +270,9 @@ $('export').onclick = () => {
 };
 $('confirm-export').onclick = () => {
   if (busy || pendingExportSnapshot === null || pendingExportSnapshot !== JSON.stringify(project)) return;
-  protectedSnapshot = pendingExportSnapshot; if(pendingExportPreferences!==null&&pendingExportPreferences===JSON.stringify(preferences))protectedPreferences=pendingExportPreferences; pendingExportPreferences=null; pendingExportSnapshot = null; render(); message('Downloaded backup confirmed for this project. Keep the file in a safe location.');
+  protectedSnapshot = pendingExportSnapshot; if(pendingExportPreferences!==null&&pendingExportPreferences===JSON.stringify(preferences))protectedPreferences=pendingExportPreferences;if(pendingExportExtensions!==null&&pendingExportExtensions===JSON.stringify(extensions))protectedExtensions=pendingExportExtensions;pendingExportExtensions=null; pendingExportPreferences=null; pendingExportSnapshot = null; render(); message('Downloaded backup confirmed for this project. Keep the file in a safe location.');
 };
-$('backup').onclick = () => download(backup, `keyboard-${backup.platform}-connection-backup.json`);
+$('backup').onclick = () => download(backupExtensions ? deviceBundle(backup,backupPreferences,backupExtensions.slots,backupExtensions.system) : backupPreferences ? profileBundle(backup,backupPreferences) : backup, `keyboard-${backup.platform}-connection-backup.json`);
 $('export-report').onclick = () => {
   if (busy) return;
   renderDiagnostics(); if (!lastDiagnostics) return;
@@ -255,33 +283,41 @@ $('import').onclick = () => { $('file').value = ''; $('file').click(); };
 $('file').onchange = () => operation(async () => {
   if (!$('file').files[0]) return;
   const value = JSON.parse(await $('file').files[0].text());
-  if(value?.format==='pandakb-rgb-profile'){
+  if(value?.format==='pandakb-device-profile'){
+    const bundle=validateDeviceBundle(value,project.platform);if(!confirmReplacement('Import all supported settings locally? This includes 5 RGB slots and system/power preferences, but no Vial layout, statistics or pairing.'))return;
+    paletteChosen=true;edit(bundle.project,bundle.preferences,{slots:bundle.slots,system:bundle.system});message('Device profile imported locally. Preview and verify each intended section before Save all.');
+  } else if(value?.format==='pandakb-rgb-profile'){
     const bundle=validateBundle(value,project.platform);
     if(!confirmReplacement('Import this RGB profile? It replaces the palette and local active RGB preferences; no Vial layout or other RGB slots are included. No USB write occurs until you explicitly apply or preview.'))return;
-    edit(bundle.project,bundle.preferences);message(project.platform==='qmk'?'RGB profile imported locally. QMK supports palette operations only; imported RGB preferences are local metadata and will not be written.':'RGB profile imported locally. Apply colors, then Preview preferences on extended firmware to choose its active effect.');
+    paletteChosen=true;edit(bundle.project,bundle.preferences);message(project.platform==='qmk'?'RGB profile imported locally. QMK supports palette operations only; imported RGB preferences are local metadata and will not be written.':'RGB profile imported locally. Apply colors, then Preview preferences on extended firmware to choose its active effect.');
   } else if (value?.format === LEGACY_FORMAT) {
     const inspected = inspectLegacy(value, project.platform);
     if (!globalThis.confirm(`Import the old color file into ${profiles[project.platform].name}?\n\n${inspected.warnings.join('\n')}\n\n${unprotected() ? 'This replaces changes without a confirmed downloaded backup or keyboard Save. ' : ''}Continue only if this file uses the Panda Sofle RGB 72-LED ordering. This edits the local project only; no keyboard settings are changed.`)) return;
-    edit(convertLegacy(value, project.platform, { confirmedMap: true }).project);
+    paletteChosen=true;edit(convertLegacy(value, project.platform, { confirmedMap: true }).project);
     message('Legacy palette converted locally. Check every layer and export a new project file before applying.');
   } else {
     const next = validateProject(value, project.platform);
     if (JSON.stringify(next) !== JSON.stringify(project) && !confirmReplacement('Replace the current project with this imported file? Current changes have no confirmed downloaded backup or keyboard Save. This import only edits the local project; Undo is available.')) return;
-    edit(next);
+    paletteChosen=true;edit(next);
   }
 }, false);
 $('restore-draft').onclick = () => operation(async () => {
   const saved = drafts.load(project.platform);
   if (!saved) { refreshDraft(); return; }
   if (!confirmReplacement('Restore the saved local draft? Current changes have no confirmed downloaded backup or keyboard Save. Undo can restore the current project.')) return;
-  drafts.adopt(saved.project); pausedDrafts.delete(project.platform); selected.clear(); edit(saved.project); message('Local draft restored. No keyboard settings were changed. Undo restores the previous project.');
+  drafts.adopt(saved.project); paletteChosen=true; pausedDrafts.delete(project.platform); selected.clear(); edit(saved.project); message('Local draft restored. No keyboard settings were changed. Undo restores the previous project.');
 }, false);
 $('connect').onclick = () => operation(async () => {
   if (!navigator.hid) throw new Error('WebHID unavailable. Open this page in desktop Chrome or Edge on localhost.');
   const profile = profiles[project.platform];
-  const devices = await navigator.hid.requestDevice({ filters: profile.pids.map(productId => ({ vendorId: profile.vid, productId, usagePage: 0xff60, usage: 0x61 })) });
+  const useAuto=autoDetect;autoDetect=false;
+  const endpoint=$('endpoint').value;
+  const filters=useAuto?Object.values(profiles).flatMap(p=>p.pids.map(productId=>({vendorId:p.vid,productId,usagePage:0xff60,usage:0x61}))):profile.pids.filter(pid=>project.platform!=='rmk'||endpoint==='any'||!endpoint||pid===(endpoint==='receiver'?0x5351:0x5350)).map(productId => ({ vendorId: profile.vid, productId, usagePage: 0xff60, usage: 0x61 }));
+  const devices = await navigator.hid.requestDevice({filters});
   if (!devices.length) return;
-  const device = devices[0], generation = ++connectionGeneration;
+  const device = devices[0];
+  if(useAuto){const detected=Object.keys(profiles).find(key=>profiles[key].vid===device.vendorId&&profiles[key].pids.includes(device.productId));if(!detected)throw new Error('Unsupported USB identity.');if(detected!==project.platform){if(!confirmReplacement('Detected another firmware platform. Switch to it and read the keyboard? Local changes can be exported first.'))return;project=newProject(detected);$('platform').value=detected;preferences={mode:8,brightness:20,hue:0,saturation:255,speed:128,zone:0,flags:0,timeout:0};preferencesEdited=false;preferencesPending=false;protectedPreferences=JSON.stringify(preferences);showPreferences();extensions=undefined;protectedExtensions=undefined;extensionsPending=false;paletteChosen=false;history=[];future=[];projectRevision++;appliedRevision=null;protectedSnapshot=JSON.stringify(project);refreshDraft();refreshLibrary();}}
+  const generation = ++connectionGeneration;
   openingDevice = device;
   let candidate;
   const requireCurrentConnection = () => {
@@ -292,39 +328,53 @@ $('connect').onclick = () => operation(async () => {
     candidate = new Colors(new Transport(device), project.platform);
     message('Checking keyboard identity and reading all layers…');
     const snapshot = await candidate.identify(); requireCurrentConnection();
-    backup = snapshot; client = candidate;
+    backupExtensions=candidate.capability?.advanced?{slots:structuredClone(candidate.slotsSnapshot),system:[...candidate.systemSnapshot]}:undefined;
+    if(backupExtensions&&!extensions){extensions=structuredClone(backupExtensions);protectedExtensions=JSON.stringify(extensions);extensionsPending=false;showExtensions();}
+    backup = snapshot; backupPreferences=candidate.statusSnapshot ? structuredClone(candidate.statusSnapshot.preferences) : undefined;client = candidate;
     if(candidate.statusSnapshot&&!preferencesEdited){preferences=structuredClone(candidate.statusSnapshot.preferences);protectedPreferences=JSON.stringify(preferences);showPreferences();}
     // Keep an edited offline project. An untouched project adopts the keyboard snapshot.
-    if (!modified) { project = structuredClone(backup); projectRevision++; protectedSnapshot = JSON.stringify(project); pendingExportSnapshot = null; }
+    if (!paletteChosen) { for(const entry of [...history,...future])if(!entry.paletteChosen)entry.project=structuredClone(backup);project = structuredClone(backup); projectRevision++; protectedSnapshot = JSON.stringify(project); pendingExportSnapshot = null; }
     appliedRevision = null; message('Connected. Export the connection backup before applying this project.');
   } catch (error) {
     if (candidate) lastDiagnostics = candidate.getDiagnostics?.();
     await device.close().catch(() => {}); throw error;
   } finally { if (openingDevice === device) openingDevice = undefined; }
 });
+$('detect').onclick=()=>{autoDetect=true;return $('connect').onclick();};
 $('disconnect').onclick = () => operation(async () => { lastDiagnostics = client.getDiagnostics?.(); await client.transport.device.close(); client = undefined; appliedRevision = null; message('Disconnected. Project remains available offline.'); });
 function sendProject(method) { return operation(async () => {
   const session = client, revision = projectRevision, snapshot = structuredClone(project);
+  const diff=paletteDiff(snapshot,session.snapshot);if(diff?.leds>144&&!globalThis.confirm(`This will change ${diff.leds}/576 LED entries across the palette. Continue with the RAM update?`))return;
   appliedRevision = null;
   message(method === 'preview' ? 'Previewing and checking changed blocks…' : 'Applying and reading back all palettes…');
   await session[method](snapshot, (n, total) => message(`${method === 'preview' ? 'Previewing' : 'Applying'} layer ${n}/${total}…`));
   if (client !== session || projectRevision !== revision) throw new Error(`Project or connection changed during ${method === 'preview' ? 'Preview' : 'Apply'}. Reconnect and verify again.`);
-  if(!preferencesPending){preferences={...preferences,mode:8};showPreferences();}
+  if(!preferencesPending){preferences={...preferences,mode:8};if(extensions){extensions=structuredClone(extensions);extensions.slots.slots[extensions.slots.active][0]=8;showExtensions();}showPreferences();}
   appliedRevision = revision; message(method === 'preview' ? 'Preview checked the changed blocks. Save verifies the complete palette before storing it.' : 'Complete live palette verified. Save verifies it again before storing it.');
 }); }
 for(const key of Object.keys(preferences))$(`pref-${key}`).onchange=()=>localAction(()=>edit(project,readPreferences()));
-$('preview-preferences').onclick=()=>operation(async()=>{const next=readPreferences();const session=client;const status=await session.previewPreferences(next);if(client!==session)throw new Error('Connection changed during RGB preview.');preferences=structuredClone(status.preferences);preferencesPending=false;showPreferences();message('RGB preferences previewed in RAM. Save persists them with the current colors.');});
+$('preview-preferences').onclick=()=>{
+ let next;try{next=readPreferences();}catch(error){message(error.message);return;}
+ return operation(async()=>{const session=client;const status=await session.previewPreferences(next);if(client!==session)throw new Error('Connection changed during RGB preview.');preferences=structuredClone(status.preferences);preferencesPending=false;
+ if(session.capability?.advanced&&JSON.stringify(extensions?.slots)===JSON.stringify(session.slotsSnapshot)&&JSON.stringify(extensions?.system)===JSON.stringify(session.systemSnapshot))extensionsPending=false;
+ if(JSON.stringify(project)===JSON.stringify(session.snapshot))appliedRevision=projectRevision;
+ showPreferences();message('RGB preferences previewed against the verified RAM palette without switching effects. Save verifies and persists both.');});
+};
 $('refresh-status').onclick=()=>operation(async()=>{await client.refreshStatus();message('Firmware status refreshed.');});
 $('export-profile').onclick=()=>localAction(()=>{const bundle=profileBundle(project,readPreferences());pendingExportSnapshot=null;pendingExportPreferences=null;download(bundle,`keyboard-${project.platform}-rgb-profile.json`);pendingExportSnapshot=JSON.stringify(project);pendingExportPreferences=JSON.stringify(preferences);render();message('RGB profile download started. Confirm downloaded backup after checking the file. Vial layouts and other RGB slots are excluded.');});
+$('preview-device').onclick=()=>operation(async()=>{const session=client;const actual=await session.previewExtensions(extensions.slots,extensions.system,preferences);if(client!==session)throw new Error('Connection changed.');extensions={slots:actual.slots,system:actual.system};extensionsPending=false;preferences=structuredClone(actual.status.preferences);preferencesPending=false;preferencesEdited=true;showPreferences();showExtensions();if(JSON.stringify(project)===JSON.stringify(session.snapshot))appliedRevision=projectRevision;message('Device settings previewed and read back in RAM. Save all is a separate action.');});
+$('save-all').onclick=()=>{if(busy||!client?.capability?.advanced||!extensions)return;if(!globalThis.confirm('Save ALL current RGB slots, colors, system/power settings and current typing statistics to flash? This excludes Vial layout and Bluetooth bonds.'))return;return operation(async()=>{if(extensionsPending||preferencesPending||appliedRevision!==projectRevision)throw new Error('Preview and verify all edited sections first.');const session=client;await session.saveAll(project,preferences,extensions.slots,extensions.system);if(client!==session)throw new Error('Connection changed.');protectedSnapshot=JSON.stringify(project);protectedPreferences=JSON.stringify(preferences);protectedExtensions=JSON.stringify(extensions);pendingExportSnapshot=null;message('All supported settings acknowledged. Verify after power cycling.');});};
+$('export-device').onclick=()=>localAction(()=>{if(!extensions)return;download(deviceBundle(project,preferences,extensions.slots,extensions.system),`keyboard-${project.platform}-all-settings.json`);pendingExportSnapshot=JSON.stringify(project);pendingExportPreferences=JSON.stringify(preferences);pendingExportExtensions=JSON.stringify(extensions);render();message('All-settings backup download started. Confirm downloaded backup after checking the file. It excludes Vial layout, statistics and pairing.');});
 $('apply').onclick = () => sendProject('apply');
 $('preview').onclick = () => sendProject('preview');
 $('save').onclick = () => operation(async () => {
   if (preferencesPending && client?.capability?.extended) throw new Error('Preview the edited RGB preferences before saving.');
   if (appliedRevision !== projectRevision) throw new Error('Apply and verify this project revision before saving.');
   const session = client, revision = projectRevision, snapshot = structuredClone(project);
-  message('Verifying every layer and saving…'); await session.save(snapshot,structuredClone(preferences));
+  message('Verifying every layer and saving…'); await session.save(snapshot,structuredClone(preferences),session.capability?.advanced?extensions?.slots:undefined);
   if (client !== session || projectRevision !== revision) throw new Error('Project or connection changed during Save. Reconnect and verify again.');
-  protectedSnapshot = JSON.stringify(snapshot); if(!preferencesPending)protectedPreferences=JSON.stringify(preferences);pendingExportPreferences=null; pendingExportSnapshot = null; message('Firmware acknowledged Save. Confirm persistence after a power cycle.');
+  if(client.capability?.advanced&&extensions&&client.slotsSnapshot){let old={};try{old=JSON.parse(protectedExtensions??'{}');}catch{}protectedExtensions=JSON.stringify({slots:structuredClone(client.slotsSnapshot),system:old.system});}
+  protectedSnapshot = JSON.stringify(snapshot); if(client.capability?.extended&&!preferencesPending)protectedPreferences=JSON.stringify(preferences);pendingExportPreferences=null; pendingExportSnapshot = null; message('Firmware acknowledged Save. Confirm persistence after a power cycle.');
 });
 navigator.hid?.addEventListener('disconnect', event => {
   if (openingDevice === event.device) {
@@ -338,3 +388,8 @@ refreshDraft();
 refreshLibrary();
 showPreferences();
 render();
+
+$('editor-main').inert=false;
+
+$('language').onchange=()=>{try{localStorage.setItem('pandakb-colors:language',$('language').value);}catch{}applyLanguage($('language').value);};
+try{const lang=localStorage.getItem('pandakb-colors:language');$('language').value=lang==='ru'?'ru':'en';}catch{$('language').value='en';}applyLanguage($('language').value);

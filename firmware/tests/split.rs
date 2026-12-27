@@ -387,3 +387,76 @@ fn lost_delta_recovers_by_full_generation() {
         }
     }
 }
+
+#[test]
+fn sleeping_palette_stops_blink_traffic_and_retry_cost_is_adaptive() {
+    assert!(!sync::palette_visible(100, 0, 0, 0, 3, true, false));
+    assert!(!sync::palette_visible(60001, 0, 20, 0, 0, false, false));
+    assert!(sync::palette_visible(60001, 60000, 20, 0, 0, false, false));
+    assert!(sync::palette_visible(99999, 0, 20, 1, 1, false, true));
+    assert_eq!(sync::palette_retry_floor(0, true), 300);
+    assert_eq!(sync::palette_retry_floor(1, true), 600);
+    assert_eq!(sync::palette_retry_floor(0, false), 2000);
+}
+#[test]
+fn stats_key_ignores_hidden_changes_but_tracks_visible_best_and_fingers() {
+    let f = [0; 14];
+    let a = sync::stats_visible_key(0, 0, 0, f, [0; 10]);
+    let mut changed = f;
+    changed[0] = 99;
+    assert_eq!(a, sync::stats_visible_key(0, 0, 0, changed, [5; 10]));
+    changed[6] = 100;
+    assert_ne!(a, sync::stats_visible_key(0, 0, 0, changed, [0; 10]));
+    let a = sync::stats_visible_key(7, 0, 0, f, [0; 10]);
+    assert_ne!(a, sync::stats_visible_key(7, 0, 0, f, [1; 10]));
+}
+#[test]
+fn retry_floor_does_not_send_an_idle_retry_early() {
+    let mut tx = sync::PaletteTx::new();
+    tx.set_retry_floor(2000);
+    tx.update(palette(1));
+    parts(&mut tx, 0);
+    assert!(tx.next(1999).is_none());
+    assert!(tx.next(2000).is_some());
+    assert_eq!(tx.retries(), 1);
+}
+
+#[test]
+fn burst_rgb_frames_coalesce_under_delayed_ack_without_losing_latest() {
+    let mut tx = sync::PaletteTx::new();
+    let mut ack: Option<(u32, u16, u32)> = None;
+    let mut packets = 0;
+    let mut desired = palette(0);
+    for now in 0..1000u32 {
+        desired = palette((now % 251) as u8);
+        tx.offer(desired);
+        while let Some((generation, part, _)) = tx.next(now) {
+            packets += 1;
+            if part & 3 == 3 {
+                ack = Some((now + 20, generation, sync::checksum(&desired)));
+            }
+        }
+        if let Some((_at, generation, hash)) = ack.filter(|a| now >= a.0) {
+            assert!(tx.acknowledge(generation, hash));
+            ack = None;
+        }
+    }
+    // Let the final in-flight immutable palette finish, then offer the retained latest.
+    if let Some((_, generation, hash)) = ack {
+        assert!(tx.acknowledge(generation, hash));
+    }
+    tx.offer(desired);
+    let mut last = None;
+    while let Some((generation, _, _)) = tx.next(1100) {
+        last = Some(generation);
+        packets += 1;
+    }
+    if let Some(generation) = last {
+        assert!(tx.acknowledge(generation, sync::checksum(&desired)));
+    }
+    assert!(tx.matches(&desired) && tx.confirmed());
+    assert!(
+        packets < 220,
+        "coalesced packets {packets}, not4000 full-frame packets"
+    );
+}

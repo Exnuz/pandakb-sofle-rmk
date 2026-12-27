@@ -117,6 +117,8 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
         #[cfg(feature = "_ble")]
         let mut resync_pending = true;
         #[cfg(feature = "_ble")]
+        let mut first_write: Option<embassy_time::Instant> = None;
+        #[cfg(feature = "_ble")]
         let mut pending_wake: Option<(u8, u32, u32)> = None;
         let mut remote_palette = crate::panda_colors::RemotePalette::default();
         let mut palette_rx = super::panda_sync::PaletteRx::new();
@@ -143,6 +145,7 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                 };
                 crate::select_biased_with_feature! {
                     e = next_key.fuse() => SplitMessage::Key(e),
+                    with_feature("_ble"): _ = async {if resync_pending {if let Some(at)=first_write {embassy_time::Timer::at(at+embassy_time::Duration::from_millis(100)).await;return;}}core::future::pending::<()>().await}.fuse() => SplitMessage::PandaHello{version:0,capabilities:0},
                     ack = async {
                         match pending_ack {
                             Some(message) => message,
@@ -164,8 +167,15 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                 Either::Second(m) => match m {
                     // Process split messages from the central
                     Ok(split_message) => {
+                        let mut hello_replied = false;
                         #[cfg(feature = "_ble")]
-                        if resync_pending {
+                        if resync_pending
+                            && (matches!(split_message, SplitMessage::PandaHello { .. })
+                                || first_write.is_some_and(|at| {
+                                    embassy_time::Instant::now().duration_since(at).as_millis()
+                                        >= 100
+                                }))
+                        {
                             resync_pending = false;
 
                             let (held, tap, revision) =
@@ -177,14 +187,32 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                                     revision,
                                 )
                             });
+                            let fresh = matches!(split_message,SplitMessage::PandaHello{version,..} if version>=0x090d);
+                            if fresh {
+                                if self
+                                    .send(&SplitMessage::PandaHello {
+                                        version: crate::panda_system::VERSION,
+                                        capabilities: super::panda_sync::CAPABILITIES,
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                hello_replied = true;
+                            }
                             for id in 0..60u8 {
                                 if held & (1u64 << id) != 0 {
                                     if self
-                                        .send(&SplitMessage::Key(KeyboardEvent::key(
-                                            id / 6,
-                                            id % 6,
-                                            true,
-                                        )))
+                                        .send(&if fresh {
+                                            SplitMessage::PandaResyncHold { id }
+                                        } else {
+                                            SplitMessage::Key(KeyboardEvent::key(
+                                                id / 6,
+                                                id % 6,
+                                                true,
+                                            ))
+                                        })
                                         .await
                                         .is_err()
                                     {
@@ -193,11 +221,16 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                                 }
                             }
                         }
+                        #[cfg(feature = "_ble")]
+                        if resync_pending && first_write.is_none() {
+                            first_write = Some(embassy_time::Instant::now());
+                        }
                         match split_message {
                             SplitMessage::PandaHello {
                                 capabilities,
                                 version,
                             } => {
+                                stats_rx.fingers_supported = version >= 0x090d;
                                 stats_rx.extended = version >= 0x0909
                                     && capabilities & super::panda_sync::STATS_CAPABILITY != 0;
                                 palette_rx.enable_delta(
@@ -205,13 +238,14 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                                 );
                                 modern = capabilities & super::panda_sync::BASE_CAPABILITIES
                                     == super::panda_sync::BASE_CAPABILITIES;
-                                if self
-                                    .send(&SplitMessage::PandaHello {
-                                        version: crate::panda_system::VERSION,
-                                        capabilities: super::panda_sync::CAPABILITIES,
-                                    })
-                                    .await
-                                    .is_err()
+                                if !hello_replied
+                                    && self
+                                        .send(&SplitMessage::PandaHello {
+                                            version: crate::panda_system::VERSION,
+                                            capabilities: super::panda_sync::CAPABILITIES,
+                                        })
+                                        .await
+                                        .is_err()
                                 {
                                     break;
                                 }
@@ -273,6 +307,20 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                                 light::ZONE.store(zone.min(2), Relaxed);
                                 light::CAPS_INDICATOR.store(flags & 1 != 0, Relaxed);
                                 light::LOW_BATTERY.store(flags & 2 != 0, Relaxed);
+                            }
+                            SplitMessage::PandaRightPreferences { flags } if modern => {
+                                crate::panda_prefs::receive_right(flags)
+                            }
+                            SplitMessage::PandaStatsFingers {
+                                epoch,
+                                part,
+                                counts,
+                            } if modern => {
+                                if let Some((snapshot, time)) =
+                                    stats_rx.fingers(epoch, part, counts)
+                                {
+                                    crate::panda_stats::receive(snapshot, time);
+                                }
                             }
                             SplitMessage::PandaStatsCore {
                                 epoch,
@@ -560,6 +608,34 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                     }
                 },
                 Either::First(e) => {
+                    #[cfg(feature = "_ble")]
+                    if resync_pending
+                        && matches!(
+                            e,
+                            SplitMessage::PandaHello {
+                                version: 0,
+                                capabilities: 0
+                            }
+                        )
+                    {
+                        resync_pending = false;
+                        let (held, _, _) = super::ble::peripheral::reconnect_snapshot().await;
+                        for id in 0..60u8 {
+                            if held & (1u64 << id) != 0
+                                && self
+                                    .send(&SplitMessage::Key(KeyboardEvent::key(
+                                        id / 6,
+                                        id % 6,
+                                        true,
+                                    )))
+                                    .await
+                                    .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        continue;
+                    }
                     #[cfg(feature = "_ble")]
                     if matches!(e,SplitMessage::Key(key) if key.pressed) {
                         pending_wake = None;

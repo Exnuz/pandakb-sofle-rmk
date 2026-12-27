@@ -41,6 +41,12 @@ impl<'a> VialService<'a> {
         if let Some(reset)=crate::panda_maintenance::packet(1,&report.output_data,&mut report.input_data){
             if reset {crate::boot::jump_to_bootloader();}return;
         }
+        if report.output_data[..2]==[2,0xb5] {
+            let sys=u16::from_le_bytes(report.output_data[2..4].try_into().unwrap());
+            let rgb=u32::from_le_bytes(report.output_data[4..8].try_into().unwrap());
+            if !crate::panda_persist::save_all(sys,rgb).await{report.input_data[0]=255;}
+            return;
+        }
         if report.output_data[..2] == [2, 0xb0] {
             let revision = u32::from_le_bytes(report.output_data[2..6].try_into().unwrap());
             if !crate::panda_persist::save_checked(revision).await {

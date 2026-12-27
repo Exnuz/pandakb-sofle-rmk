@@ -86,13 +86,23 @@ pub fn packet(req: &[u8; 32], reply: &mut [u8; 32]) -> bool {
     if req[0] == 2 && req[1] == 0xac {
         reply.fill(0);
         reply[..12].copy_from_slice(&[2, 0xac, b'P', b'C', b'O', b'L', 1, 2, 1, 8, 72, 1]);
-        reply[12..14].copy_from_slice(&[0x99, 1]);
+        reply[12..15].copy_from_slice(&[0x99, 1, 1]);
         return true;
     }
-    if req[0] == 2 && matches!(req[1], 0xad..=0xb0) {
+    if req[0] == 2 && matches!(req[1], 0xad..=0xb5) {
         *reply = *req;
         let revision = REVISION.load(Relaxed);
         match req[1] {
+            0xb1 => {
+                reply[2..28].copy_from_slice(&light::export_slots());
+                reply[28..32].copy_from_slice(&revision.to_le_bytes());
+            }
+            0xb2 if light::import_slots(&req[2..28]) => {}
+            0xb3 => {
+                reply[2..30].copy_from_slice(&crate::panda_prefs::export());
+                reply[30..32].copy_from_slice(&sys::SYS_REV.load(Relaxed).to_le_bytes());
+            }
+            0xb4 if crate::panda_prefs::apply(&req[2..30]) => {}
             0xad => {
                 reply[2..].fill(0);
                 let right = sys::RIGHT_VERSION.load(Relaxed);
@@ -116,6 +126,13 @@ pub fn packet(req: &[u8; 32], reply: &mut [u8; 32]) -> bool {
                 reply[17] = light::PROFILE.load(Relaxed);
                 reply[18] = layer;
                 reply[19..23].copy_from_slice(&revision.to_le_bytes());
+                reply[23..28].copy_from_slice(&[
+                    sys::LEFT_BATTERY.load(Relaxed),
+                    sys::RIGHT_BATTERY.load(Relaxed),
+                    sys::FLASH_FAULT.load(Relaxed),
+                    sys::RECONNECTS.load(Relaxed),
+                    sys::RETRIES.load(Relaxed),
+                ]);
             }
             0xae if req[2] < 8 => {
                 reply[3..].fill(0);
@@ -133,7 +150,7 @@ pub fn packet(req: &[u8; 32], reply: &mut [u8; 32]) -> bool {
                     light::CAPS_INDICATOR.store(req[8] & 1 != 0, Relaxed);
                     light::LOW_BATTERY.store(req[8] & 2 != 0, Relaxed);
                     sys::RGB_TIMEOUT.store(req[9], Relaxed);
-                    sys::mark_dirty();
+                    sys::mark_rgb_dirty();
                     light::wake();
                 }
             }
@@ -179,7 +196,7 @@ pub fn packet(req: &[u8; 32], reply: &mut [u8; 32]) -> bool {
         }
     }
     if changed {
-        sys::mark_dirty();
+        sys::mark_rgb_dirty();
         crate::panda_lighting::wake();
     }
     true

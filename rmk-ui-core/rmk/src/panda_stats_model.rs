@@ -2,9 +2,20 @@
 pub const LEVEL_KEYS: u32 = 10_000;
 pub const PAW_MS: u32 = 180;
 pub const AWARD_MS: u32 = 3500;
+static DURATION: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(AWARD_MS);
+pub fn set_duration(mode: u8) {
+    DURATION.store(
+        [3500, 1500, 6000, 0][mode.min(3) as usize],
+        core::sync::atomic::Ordering::Relaxed,
+    );
+}
+fn duration() -> u32 {
+    DURATION.load(core::sync::atomic::Ordering::Relaxed)
+}
 pub const ACTIVE_MS: u32 = 5000;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Progress {
+    pub options: [u8; 16],
     pub left_keys: u32,
     pub right_keys: u32,
     pub gesture_rate: u8,
@@ -17,6 +28,7 @@ pub struct Progress {
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
+    pub fingers: [u32; 10],
     pub left_keys: u32,
     pub right_keys: u32,
     pub gesture_rate: u8,
@@ -50,7 +62,7 @@ pub fn level(total: u32) -> u32 {
     1 + total / LEVEL_KEYS
 }
 pub fn unlocked(total: u32) -> u8 {
-    [20, 30, 50, 100]
+    [20, 30, 50, 100, 125, 150]
         .iter()
         .filter(|threshold| level(total) >= **threshold)
         .count() as u8
@@ -82,6 +94,7 @@ struct Award {
     value: u32,
 }
 pub struct State {
+    pub fingers: [u32; 10],
     pub session_best: u16,
     pub combo: u32,
     pub combo_best: u32,
@@ -115,7 +128,9 @@ pub struct State {
 impl State {
     pub const fn new() -> Self {
         Self {
+            fingers: [0; 10],
             progress: Progress {
+                options: [0; 16],
                 left_keys: 0,
                 right_keys: 0,
                 gesture_rate: 0,
@@ -163,7 +178,8 @@ impl State {
             lifetime_secs: progress.lifetime_secs.saturating_add(self.active_secs),
             best: progress.best.max(self.progress.best),
             achievements: progress.achievements | self.progress.achievements,
-            page: progress.page.min(6),
+            options: progress.options,
+            page: progress.page.min(7),
             left_keys: progress.left_keys.saturating_add(self.progress.left_keys),
             right_keys: progress.right_keys.saturating_add(self.progress.right_keys),
             gesture_rate: progress.gesture_rate.min(3),
@@ -173,13 +189,18 @@ impl State {
     }
     pub fn reset(&mut self, now: u32) {
         let revision = self.revision.wrapping_add(1);
+        let options = self.progress.options;
         let rate = self.progress.gesture_rate;
         *self = Self::new();
+        self.progress.options = options;
         self.progress.gesture_rate = rate;
         self.last_tick = now;
         self.revision = revision;
     }
     fn notify(&mut self, kind: u8, value: u32, now: u32) {
+        if duration() == 0 {
+            return;
+        }
         self.revision = self.revision.wrapping_add(1);
         if self.award.kind == 0 {
             self.award = Award { kind, value };
@@ -289,7 +310,7 @@ impl State {
                 }
             }
         }
-        if self.award.kind != 0 && now.wrapping_sub(self.award_at) >= AWARD_MS {
+        if self.award.kind != 0 && now.wrapping_sub(self.award_at) >= duration() {
             self.revision = self.revision.wrapping_add(1);
             self.award = Award { kind: 0, value: 0 };
             if self.queue_len != 0 {
@@ -302,6 +323,19 @@ impl State {
             }
         }
         self.achievements(now);
+    }
+    pub fn resync_key(&mut self, row: u8, col: u8, pressed: bool, time: u32) {
+        if row >= 10 || col >= 6 {
+            return;
+        }
+        self.advance(time);
+        let bit = 1u64 << (row * 6 + col);
+        if pressed {
+            self.held |= bit;
+        } else {
+            self.held &= !bit;
+        }
+        self.revision = self.revision.wrapping_add(1);
     }
     pub fn key(&mut self, row: u8, col: u8, pressed: bool, now: u32) {
         let now = self.ordered(now);
@@ -320,6 +354,14 @@ impl State {
                 self.progress.physical = self.progress.physical.saturating_add(1);
                 self.session_physical = self.session_physical.saturating_add(1);
                 let side = usize::from(row >= 5);
+                // Matrix columns run from the outer edge towards the thumb on both halves.
+                let finger = if row % 5 == 4 {
+                    4
+                } else {
+                    [0, 0, 1, 2, 3, 3][col as usize]
+                };
+                let count = &mut self.fingers[side * 5 + finger];
+                *count = count.saturating_add(1);
                 let count = if side == 0 {
                     &mut self.progress.left_keys
                 } else {
@@ -386,9 +428,9 @@ impl State {
     }
     pub fn change_page(&mut self, next: bool) {
         self.progress.page = if next {
-            (self.progress.page + 1) % 7
+            (self.progress.page + 1) % 8
         } else {
-            (self.progress.page + 6) % 7
+            (self.progress.page + 7) % 8
         };
         self.revision = self.revision.wrapping_add(1);
     }
@@ -421,6 +463,7 @@ impl State {
         };
         let award = self.award.kind;
         Snapshot {
+            fingers: self.fingers,
             left_keys: self.progress.left_keys,
             right_keys: self.progress.right_keys,
             gesture_rate: self.progress.gesture_rate,
@@ -485,7 +528,7 @@ pub fn age_snapshot(mut snapshot: Snapshot, elapsed: u32) -> Snapshot {
     }
     if snapshot.award != 0 {
         let age = (snapshot.award_ms as u32).saturating_add(elapsed);
-        if age >= AWARD_MS {
+        if age >= duration() {
             snapshot.award = 0;
             snapshot.award_value = 0;
             snapshot.award_ms = 0;
@@ -499,6 +542,7 @@ pub fn age_snapshot(mut snapshot: Snapshot, elapsed: u32) -> Snapshot {
 /// Atomic page-dependent progress mirror. Incomplete/stale generations never apply.
 pub struct RemoteRx {
     pub extended: bool,
+    pub fingers_supported: bool,
     epoch: Option<u16>,
     mask: u8,
     snapshot: Snapshot,
@@ -508,9 +552,11 @@ impl RemoteRx {
     pub const fn new() -> Self {
         Self {
             extended: false,
+            fingers_supported: false,
             epoch: None,
             mask: 0,
             snapshot: Snapshot {
+                fingers: [0; 10],
                 left_keys: 0,
                 right_keys: 0,
                 gesture_rate: 0,
@@ -573,7 +619,13 @@ impl RemoteRx {
         self.snapshot.lifetime_secs = value.lifetime_secs;
         self.snapshot.best = value.best;
         self.snapshot.achievements = value.achievements;
-        self.snapshot.page = value.page.min(if self.extended { 6 } else { 3 });
+        self.snapshot.page = value.page.min(if self.fingers_supported {
+            7
+        } else if self.extended {
+            6
+        } else {
+            3
+        });
         self.snapshot.level = level(value.total);
         self.snapshot.xp = value.total % LEVEL_KEYS;
         self.mask |= 1;
@@ -594,7 +646,7 @@ impl RemoteRx {
         }
         self.snapshot.physical = physical;
         self.snapshot.session_physical = session_physical;
-        self.snapshot.award = if (1..=4).contains(&award) && (age as u32) < AWARD_MS {
+        self.snapshot.award = if (1..=4).contains(&award) && (age as u32) < duration() {
             award
         } else {
             0
@@ -629,8 +681,25 @@ impl RemoteRx {
         self.mask |= 4;
         self.complete()
     }
+    pub fn fingers(&mut self, epoch: u16, part: u8, counts: [u32; 5]) -> Option<(Snapshot, u32)> {
+        if !self.fingers_supported
+            || part > 1
+            || !self.begin(epoch)
+            || (self.mask & 1 != 0 && self.snapshot.page != 7)
+        {
+            return None;
+        }
+        let bit = 8 << part;
+        if self.mask & bit != 0 {
+            return None;
+        }
+        self.snapshot.fingers[part as usize * 5..part as usize * 5 + 5].copy_from_slice(&counts);
+        self.mask |= bit;
+        self.complete()
+    }
     fn complete(&self) -> Option<(Snapshot, u32)> {
         (self.mask & 3 == 3
+            && (!self.fingers_supported || self.snapshot.page != 7 || self.mask & 24 == 24)
             && (!self.extended || !matches!(self.snapshot.page, 1 | 4 | 5) || self.mask & 4 != 0))
             .then_some((self.snapshot, self.received))
     }

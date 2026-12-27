@@ -201,7 +201,7 @@ pub fn verify() {
         ),
         (9, 2, 6)
     );
-    for selected in 0..7 {
+    for selected in 0..8 {
         root();
         pick(5);
         pick(7);
@@ -213,12 +213,12 @@ pub fn verify() {
     root();
     pick(5);
     pick(7);
-    pick(7);
+    pick(8);
     assert_eq!(page(), 20);
     pick(0);
     assert_eq!(sys::GEAR.load(Relaxed), 2);
-    assert_eq!((page(), menu::SELECTION.load(Relaxed)), (19, 7));
-    pick(7);
+    assert_eq!((page(), menu::SELECTION.load(Relaxed)), (19, 8));
+    pick(8);
     pick(1);
     assert_eq!(sys::GEAR.load(Relaxed), 0);
     root();
@@ -312,7 +312,7 @@ pub fn verify() {
     assert_eq!(panda_wpm::take(), 6);
     assert_eq!(panda_wpm::take(), 0);
     println!(
-        "PASS RC9.9: paired encoders, menu & pairing guard, 60-key test isolation, RGB profiles, time wrap, Vial IDs and text-only WPM"
+        "PASS RC9.13: paired encoders, menu & pairing guard, 60-key test isolation, RGB profiles, time wrap, Vial IDs and text-only WPM"
     );
 }
 

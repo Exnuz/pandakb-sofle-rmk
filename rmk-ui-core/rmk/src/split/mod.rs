@@ -176,8 +176,28 @@ pub(crate) enum SplitMessage {
         award_ms: u16,
     },
     /// A bounded reconnect-only tap; negotiated and gated by the central.
-    PandaWakeTap { id:u8 },
-    PandaStatsExtra { epoch:u16, left_keys:u32, right_keys:u32, combo:u32, combo_best:u32, session_best:u16 },
+    PandaWakeTap {
+        id: u8,
+    },
+    PandaStatsExtra {
+        epoch: u16,
+        left_keys: u32,
+        right_keys: u32,
+        combo: u32,
+        combo_best: u32,
+        session_best: u16,
+    },
+    PandaResyncHold {
+        id: u8,
+    },
+    PandaStatsFingers {
+        epoch: u16,
+        part: u8,
+        counts: [u32; 5],
+    },
+    PandaRightPreferences {
+        flags: u16,
+    },
 }
 
 // -----------------------------------------------------------------------

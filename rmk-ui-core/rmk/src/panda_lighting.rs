@@ -103,6 +103,49 @@ fn install_profile(bytes: [u8; 6]) {
     SAT.store(bytes[4], Relaxed);
     SPEED.store(bytes[5], Relaxed);
 }
+pub fn export_slots() -> [u8; 26] {
+    let mut out = [0; 26];
+    let selected = PROFILE.load(Relaxed);
+    for (i, p) in PROFILES.iter().enumerate() {
+        let v = if i as u8 == selected {
+            capture_profile()
+        } else {
+            p.read()
+        };
+        out[i * 5] = v[0] & 15;
+        out[i * 5 + 1..i * 5 + 5].copy_from_slice(&v[2..]);
+    }
+    out[25] = selected;
+    out
+}
+pub fn import_slots(data: &[u8]) -> bool {
+    if data.len() != 26
+        || data[25] >= 5
+        || data[..25]
+            .chunks_exact(5)
+            .any(|p| p[0] >= MODE_COUNT || p[1] > 100)
+    {
+        return false;
+    }
+    if data == export_slots() {
+        return true;
+    }
+    PROFILES[PROFILE.load(Relaxed) as usize].write(capture_profile());
+    for (p, v) in PROFILES.iter().zip(data[..25].chunks_exact(5)) {
+        let mut slot = p.read();
+        if slot[0] & 15 != v[0] {
+            slot[0] = v[0] | (non_off(slot[0] & 15) << 4);
+            slot[1] = 0x3f;
+        }
+        slot[2..].copy_from_slice(&v[1..]);
+        p.write(slot);
+    }
+    PROFILE.store(data[25], Relaxed);
+    install_profile(PROFILES[data[25] as usize].read());
+    crate::panda_system::mark_rgb_dirty();
+    wake();
+    true
+}
 fn valid_profile(bytes: &[u8]) -> bool {
     let on = bytes[0] >> 4;
     let before = bytes[1] & 15;
@@ -127,7 +170,7 @@ pub fn profile(index: u8) -> bool {
     }
     PROFILE.store(index, Relaxed);
     if old != index {
-        crate::panda_system::mark_dirty();
+        crate::panda_system::mark_rgb_dirty();
     }
     wake();
     true
@@ -166,7 +209,7 @@ pub fn snapshot_profiles(out: &mut [u8; PROFILE_STATE_BYTES]) {
         | ((crate::panda_input::SCROLL.load(Relaxed).min(2) >> 1) << 7);
     out[32] = system::CONTRAST.load(Relaxed);
     out[33] = system::MENU_TIMEOUT.load(Relaxed).min(3)
-        | (system::GEAR.load(Relaxed).min(4) << 2)
+        | (system::GEAR.load(Relaxed).min(6) << 2)
         | (crate::panda_input::GEAR.load(Relaxed).min(2) << 5)
         | ((crate::panda_input::SCROLL.load(Relaxed).min(2) & 1) << 7);
 }
@@ -187,7 +230,7 @@ pub fn restore_profiles(bytes: &[u8; PROFILE_STATE_BYTES]) -> bool {
         }
     }
     if (modern
-        && ((((bytes[2] >> 7) & 1) | (((bytes[8] >> 7) & 1) << 1)) > 2 || (bytes[33] >> 2) & 7 > 4))
+        && ((((bytes[2] >> 7) & 1) | (((bytes[8] >> 7) & 1) << 1)) > 2 || (bytes[33] >> 2) & 7 > 6))
         || !clean[..30].chunks_exact(6).all(valid_profile)
         || bytes[31] & 3 > 2
         || (bytes[31] >> 5) & 3 > 2
@@ -304,7 +347,7 @@ pub fn adjust_brightness(increase: bool) {
             .unwrap_or(0)
     };
     if next != value {
-        crate::panda_system::mark_dirty();
+        crate::panda_system::mark_rgb_dirty();
     }
     BRIGHT.store(next, Relaxed);
     wake();
@@ -363,7 +406,7 @@ pub fn set_mode(mode: u8) {
     let mode = mode.min(MODE_COUNT - 1);
     let old = RGB.swap(mode, Relaxed);
     if mode != old {
-        crate::panda_system::mark_dirty();
+        crate::panda_system::mark_rgb_dirty();
     }
     // OFF/ON and Vial's repeated GUIDE writes (e.g. brightness edits) are
     // transparent to the effect that GUIDE temporarily replaced.
@@ -464,7 +507,7 @@ pub fn action(a: LightAction) {
         _ => {}
     }
     if before != capture_profile() {
-        crate::panda_system::mark_dirty();
+        crate::panda_system::mark_rgb_dirty();
     }
 }
 /// Handle the exact 32-byte packets used by Vial 0.7.5. Unsupported writes return 0xff.
@@ -528,7 +571,7 @@ pub fn packet(request: &[u8; 32], reply: &mut [u8; 32]) {
             }
             BRIGHT.store(((request[7] as u16 * 100 + 127) / 255) as u8, Relaxed);
             if before != capture_profile() {
-                crate::panda_system::mark_dirty();
+                crate::panda_system::mark_rgb_dirty();
             }
         }
         // Persistence is handled by the dedicated asynchronous Save path; never

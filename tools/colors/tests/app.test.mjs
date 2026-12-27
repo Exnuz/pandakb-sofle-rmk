@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { Colors, newProject } from '../web/protocol.mjs';
+import {deviceBundle} from '../web/extended.mjs';
 import {profileBundle} from '../web/editor.mjs';
 import { draftKey } from '../web/drafts.mjs';
 
@@ -23,6 +24,8 @@ async function createApp(t, initial = newProject('qmk'), applying, options = {})
   const board = JSON.parse(await readFile(new URL('../web/board-map.json', import.meta.url), 'utf8'));
   class Element {
     constructor() { this.children = []; this.attributes = {}; this.style = {}; this.value = ''; this.checked = false; this.indeterminate = false; }
+    set id(value){this._id=value;elements.set(value,this);}
+    get id(){return this._id;}
     append(...children) { this.children.push(...children); }
     replaceChildren(...children) { this.children = children; }
     setAttribute(key, value) { this.attributes[key] = value; }
@@ -33,12 +36,13 @@ async function createApp(t, initial = newProject('qmk'), applying, options = {})
   }
   const elements = new Map(Array.from(html.matchAll(/\bid="([^"]+)"/g), m => [m[1], new Element()]));
   elements.get('color').value = '#123456'; elements.get('blink').value = '#000000'; elements.get('platform').value = 'qmk';
-  const downloads = [];
+  const downloads = [],blobs=[];
+  const originalCreateURL=URL.createObjectURL;URL.createObjectURL=blob=>{blobs.push(blob);return originalCreateURL(blob);};t.after(()=>URL.createObjectURL=originalCreateURL);
   globalThis.document = { getElementById: id => elements.get(id), createElement: tag => { const element = new Element(); if (tag === 'a') downloads.push(element); return element; } };
   globalThis.Option = class { constructor(text, value) { this.value = value; } };
   globalThis.fetch = async () => ({ ok: true, json: async () => board });
   const calls = { applied: [], previewed: [], saved: [], closed: 0, identifying: 0, opening: 0 };
-  const device = { open: async () => { calls.opening++; await options.opening?.promise; }, close: async () => { calls.closed++; } };
+  const device = {vendorId:options.detectPlatform==='rmk'?0x4c4b:0xfc32,productId:options.detectPlatform==='rmk'?0x5351:0x0287, open: async () => { calls.opening++; await options.opening?.promise; }, close: async () => { calls.closed++; } };
   const listeners = new Map();
   const storage = options.storage ?? new MemoryStorage(), dialogs = { answer: true, messages: [] };
   Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true });
@@ -48,10 +52,12 @@ async function createApp(t, initial = newProject('qmk'), applying, options = {})
     requestDevice: async () => [device],
     addEventListener: (name, callback) => listeners.set(name, callback),
   } }, configurable: true });
-  const previous = Object.fromEntries(['identify', 'apply', 'preview', 'save', 'getDiagnostics', 'previewPreferences', 'refreshStatus'].map(name => [name, Colors.prototype[name]]));
-  Colors.prototype.identify = async function() { calls.identifying++; await options.identifying?.promise; if(options.extended){this.capability={extended:1};this.statusSnapshot={versions:{left:0x0909,right:0x0908,receiver:0},rightSync:2,profile:0,activeLayer:0,preferences:{mode:8,brightness:20,hue:0,saturation:255,speed:128,zone:0,flags:0,timeout:0}};}return structuredClone(initial); };
+  const previous = Object.fromEntries(['identify', 'apply', 'preview', 'save', 'getDiagnostics', 'previewPreferences', 'refreshStatus', 'previewExtensions', 'saveAll'].map(name => [name, Colors.prototype[name]]));
+  Colors.prototype.identify = async function() { calls.identifying++; await options.identifying?.promise; if(options.extended){this.capability={extended:1,...(options.advanced?{advanced:1}:{})};this.statusSnapshot={versions:{left:0x0909,right:0x0908,receiver:0},rightSync:2,profile:0,activeLayer:0,preferences:{mode:8,brightness:20,hue:0,saturation:255,speed:128,zone:0,flags:0,timeout:0}};}if(options.advanced){this.slotsSnapshot={slots:Array.from({length:5},()=>[8,20,0,255,128]),active:0};this.systemSnapshot=[0,0,0,128,1,0,0,0,0,1,1,1,0,0,0,0,1,1,0,255,0,1,2,3,4,5,6,7];}this.snapshot=structuredClone(initial);return structuredClone(initial); };
   Colors.prototype.previewPreferences=async function(prefs){calls.preferences=structuredClone(prefs);this.statusSnapshot.preferences=structuredClone(prefs);return structuredClone(this.statusSnapshot);};
   Colors.prototype.refreshStatus=async function(){return structuredClone(this.statusSnapshot);};
+  Colors.prototype.previewExtensions=async function(slots,system,prefs){calls.extensions={slots:structuredClone(slots),system:[...system]};this.slotsSnapshot=structuredClone(slots);this.systemSnapshot=[...system];this.statusSnapshot.preferences=structuredClone(prefs);return{...calls.extensions,status:structuredClone(this.statusSnapshot)};};
+  Colors.prototype.saveAll=async function(...args){calls.all=args.map(v=>structuredClone(v));};
   Colors.prototype.apply = async value => { calls.applied.push(structuredClone(value)); await applying?.promise; };
   Colors.prototype.preview = async value => { calls.previewed.push(structuredClone(value)); await applying?.promise; };
   Colors.prototype.save = async value => { calls.saved.push(structuredClone(value)); };
@@ -61,7 +67,7 @@ async function createApp(t, initial = newProject('qmk'), applying, options = {})
     transport: { requests: 4, successes: 4, ignoredReplies: 1, timeouts: 0, rejections: 0, sendErrors: 0, rttMedianMs: 2, rttP95Ms: 4 } });
   t.after(() => Object.assign(Colors.prototype, previous));
   await import(`../web/app.mjs?test=${instance++}`);
-  return { elements, board, calls, device, listeners, storage, dialogs, downloads };
+  return { elements, board, calls, device, listeners, storage, dialogs, downloads, blobs };
 }
 
 test('real app entry renders board mapping and edits offline without HID', async t => {
@@ -498,4 +504,36 @@ test('legacy QMK can save palettes after profile import without falsely protecti
  const value=profileBundle(newProject('qmk'),preferences);elements.get('file').files=[{text:async()=>JSON.stringify(value)}];await elements.get('file').onchange();
  await elements.get('connect').onclick();await elements.get('preview').onclick();assert.equal(elements.get('save').disabled,false);assert.equal(elements.get('preview-preferences').disabled,true);assert.equal(elements.get('pref-mode').disabled,true);
  await elements.get('save').onclick();assert.equal(calls.saved.length,1);let warned=false;listeners.get('beforeunload')({preventDefault(){warned=true;}});assert.equal(warned,true);
+});
+
+
+test('brightness-only offline edit reads the actual keyboard palette and Undo remains preference-only',async t=>{
+ const initial=newProject('rmk');initial.layers[0][7].rgb=[99,88,77];const {elements,calls}=await createApp(t,initial,undefined,{extended:true});elements.get('platform').value='rmk';elements.get('platform').onchange();
+ elements.get('pref-brightness').value='70';elements.get('pref-brightness').onchange();await elements.get('connect').onclick();assert.equal(elements.get('leds').children[0].children[0].style.backgroundColor,'rgb(99,88,77)');
+ await elements.get('preview-preferences').onclick();assert.equal(elements.get('save').disabled,false);assert.equal(calls.previewed.length,0);assert.equal(calls.applied.length,0);
+ elements.get('undo').onclick();assert.equal(elements.get('leds').children[0].children[0].style.backgroundColor,'rgb(99,88,77)');await elements.get('preview').onclick();assert.equal(elements.get('save').disabled,true);
+});
+test('explicit no-op import retains project intent, local validation never closes USB and backup captures preferences',async t=>{
+ const initial=newProject('rmk');initial.layers[0][7].rgb=[99,88,77];const {elements,calls,blobs}=await createApp(t,initial,undefined,{extended:true});elements.get('platform').value='rmk';elements.get('platform').onchange();elements.get('file').files=[{text:async()=>JSON.stringify(newProject('rmk'))}];await elements.get('file').onchange();await elements.get('connect').onclick();
+ assert.equal(elements.get('leds').children[0].children[0].style.backgroundColor,'rgb(32,32,32)');elements.get('pref-brightness').value='101';elements.get('pref-brightness').onchange();await elements.get('preview-preferences').onclick();assert.equal(calls.closed,0);assert.equal(calls.preferences,undefined);
+ elements.get('backup').onclick();const saved=JSON.parse(await blobs.at(-1).text());assert.equal(saved.format,'pandakb-rgb-profile');assert.deepEqual(saved.project,initial);assert.equal(saved.preferences.brightness,20);assert.equal(elements.get('editor-main').inert,false);
+});
+
+
+test('USB autodetect selects supported RMK receiver without another chooser and device profile stays local until preview',async t=>{
+ const {elements,calls,blobs}=await createApp(t,newProject('rmk'),undefined,{extended:true,advanced:true,detectPlatform:'rmk'});await elements.get('detect').onclick();assert.equal(elements.get('platform').value,'rmk');assert.equal(calls.opening,1);assert.equal(elements.get('preview-device').disabled,false);
+ elements.get('backup').onclick();const backup=JSON.parse(await blobs.at(-1).text());assert.equal(backup.format,'pandakb-device-profile');assert.equal(backup.slots.slots.length,5);assert.equal(backup.system.length,28);
+ elements.get('sys-0').value='1';elements.get('sys-0').onchange();assert.equal(calls.extensions,undefined);assert.equal(elements.get('save-all').disabled,true);
+ await elements.get('preview-device').onclick();assert.equal(calls.extensions.system[0],1);assert.equal(elements.get('save-all').disabled,false);await elements.get('save-all').onclick();assert.equal(calls.all.length,4);
+ assert.equal(elements.get('ram-diff').textContent.includes('0/576'),true);
+});
+
+
+test('RGB Save protects only RGB data; system edits retain the dirty guard until Save all',async t=>{
+ const {elements,listeners}=await createApp(t,newProject('rmk'),undefined,{extended:true,advanced:true});elements.get('platform').value='rmk';elements.get('platform').onchange();await elements.get('connect').onclick();elements.get('sys-0').value='1';elements.get('sys-0').onchange();await elements.get('preview-device').onclick();await elements.get('save').onclick();
+ let warned=false;listeners.get('beforeunload')({preventDefault(){warned=true;}});assert.equal(warned,true);await elements.get('save-all').onclick();warned=false;listeners.get('beforeunload')({preventDefault(){warned=true;}});assert.equal(warned,false);
+});
+test('mass palette RAM updates require confirmation and decimal firmware versions display correctly',async t=>{
+ const {elements,calls,dialogs}=await createApp(t,newProject('rmk'),undefined,{extended:true});elements.get('platform').value='rmk';elements.get('platform').onchange();const identify=Colors.prototype.identify;Colors.prototype.identify=async function(){const p=await identify.call(this);this.statusSnapshot.versions.left=0x090b;return p;};await elements.get('connect').onclick();assert.match(elements.get('firmware-status').textContent,/LEFT 9.11/);
+ const p=newProject('rmk');p.layers.forEach(layer=>layer.forEach(led=>led.rgb=[1,2,3]));elements.get('file').files=[{text:async()=>JSON.stringify(p)}];await elements.get('file').onchange();dialogs.answer=false;await elements.get('preview').onclick();assert.equal(calls.previewed.length,0);assert.match(dialogs.messages.at(-1),/576\/576/);
 });

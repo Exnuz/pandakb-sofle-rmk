@@ -59,6 +59,8 @@ fn unlocked_gear(s: &SystemModel) -> u8 {
         2 | 30 => 2,
         3 | 50 => 3,
         4 | 100 => 4,
+        5 | 125 => 5,
+        6 | 150 => 6,
         _ => s.stats.gear,
     }
 }
@@ -232,6 +234,8 @@ fn award(f: &mut Frame, s: &SystemModel) {
                     2 => "HEADSET",
                     3 => "CROWN",
                     4 => "TOP HAT",
+                    5 => "MIC",
+                    6 => "FLOWER",
                     _ => "GEAR",
                 },
                 72,
@@ -281,7 +285,22 @@ pub(super) fn draw(f: &mut Frame, m: &Model, s: &SystemModel) {
         award(f, s);
         return;
     }
-    match s.stats.page.min(6) {
+    match s.stats.page.min(7) {
+        7 => {
+            f.badge("FINGERS", 12, true);
+            f.center("L / R", 25, 1);
+            let max = s.stats.fingers.iter().copied().max().unwrap_or(1).max(1);
+            for (i, label) in ["P", "R", "M", "I", "T"].iter().enumerate() {
+                let y = 36 + i as i16 * 14;
+                f.center(label, y, 1);
+                let len = |n: u32| ((n as u64 * 12).div_ceil(max as u64)) as i16;
+                let l = len(s.stats.fingers[i]);
+                let r = len(s.stats.fingers[5 + i]);
+                f.rect(12 - l, y, l, 5, true);
+                f.rect(20, y, r, 5, true);
+            }
+            f.center("SESSION", 106, 1);
+        }
         1 | 2 => {
             let all = s.stats.page == 2;
             f.badge(if all { "TOTAL" } else { "SESSION" }, 12, true);
@@ -420,13 +439,35 @@ pub(super) fn draw(f: &mut Frame, m: &Model, s: &SystemModel) {
             let mut text = heapless::String::<16>::new();
             write!(text, "{:02}", m.wpm.min(999)).ok();
             fit(f, &text, 20, 4);
-            f.text("60S", 0, 45, 1, true);
+            f.text(
+                match s.stats.graph_period {
+                    1 => "30S",
+                    2 => "120S",
+                    _ => "60S",
+                },
+                0,
+                45,
+                1,
+                true,
+            );
             f.text("NOW", 32 - Frame::text_width("NOW", 1), 45, 1, true);
-            f.rect(13, 47, 5, 1, true);
+            if s.stats.graph_period != 2 {
+                f.rect(13, 47, 5, 1, true);
+            }
             f.rect(17, 46, 1, 3, true);
             let values = bars(m.history);
             let maximum = values.iter().copied().max().unwrap_or(0);
-            let scale = 180;
+            let scale = if s.stats.autoscale {
+                (maximum as u16).max(30).div_ceil(30) * 30
+            } else {
+                180
+            };
+            if s.stats.marker && s.stats.best != 0 {
+                let y = 86 - (s.stats.best.min(scale) * 34 / scale) as i16;
+                for x in (0..32).step_by(4) {
+                    f.rect(x, y, 1, 1, true);
+                }
+            }
             for (i, value) in values.iter().enumerate() {
                 let height = ((*value as u16).min(scale) * 34 + scale / 2) / scale;
                 if height > 0 {
@@ -447,13 +488,17 @@ pub(super) fn draw(f: &mut Frame, m: &Model, s: &SystemModel) {
             .ok();
             fit(f, &text, 94, 1);
             text.clear();
-            write!(
-                text,
-                "MAX {}{}",
-                maximum,
-                if maximum == 255 { "+" } else { "" }
-            )
-            .ok();
+            if s.stats.compare {
+                write!(text, "{:+}", m.wpm as i32 - s.stats.avg as i32).ok();
+            } else {
+                write!(
+                    text,
+                    "MAX {}{}",
+                    maximum,
+                    if maximum == 255 { "+" } else { "" }
+                )
+                .ok();
+            }
             fit(f, &text, 105, 1);
         }
     }

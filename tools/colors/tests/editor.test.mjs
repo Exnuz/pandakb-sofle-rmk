@@ -1,3 +1,4 @@
+import {deviceBundle,validateDeviceBundle,paletteDiff} from '../web/extended.mjs';
 // SPDX-License-Identifier: MIT
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -26,4 +27,11 @@ test('project library separates platforms, validates before writes and preserves
 test('full RGB profile validates portable boundaries independently from Vial',()=>{
  const prefs={mode:8,brightness:77,hue:123,saturation:19,speed:255,zone:2,flags:3,timeout:3};const b=profileBundle(newProject('rmk'),prefs);
  assert.deepEqual(validateBundle(JSON.parse(JSON.stringify(b)),'rmk'),b);assert.throws(()=>validateBundle(b,'qmk'),/Incompatible/);b.preferences.brightness=101;assert.throws(()=>validateBundle(b,'rmk'),/brightness/);
+});
+
+
+test('device settings profile validates five slots, power/page schema and independent cached RAM diff',()=>{
+ const p=newProject('rmk'),prefs={mode:8,brightness:20,hue:0,saturation:255,speed:128,zone:0,flags:0,timeout:0};const slots={slots:Array.from({length:5},()=>[8,20,0,255,128]),active:0};const system=[0,0,0,128,1,0,0,0,0,1,1,1,0,0,0,0,1,1,0,255,0,1,2,3,4,5,6,7];
+ const value=deviceBundle(p,prefs,slots,system);assert.deepEqual(validateDeviceBundle(value,'rmk'),value);assert.throws(()=>validateDeviceBundle(value,'qmk'),/Incompatible/);value.system[27]=6;assert.throws(()=>validateDeviceBundle(value,'rmk'),/permutation/);
+ const ram=structuredClone(p);ram.layers[0][7].rgb=[1,2,3];ram.layers[0][7].flags=1;assert.deepEqual(paletteDiff(p,ram),{leds:1,fields:2});assert.equal(paletteDiff(p,null),null);
 });
