@@ -1,4 +1,4 @@
-//! Standalone tests/preview of the actual RC9.43 renderer, without USB/BLE devices.
+//! Standalone tests/preview of the actual RC9.44 renderer, without USB/BLE devices.
 #![allow(dead_code, unexpected_cfgs)]
 extern crate self as embassy_time;
 pub struct Instant;
@@ -820,7 +820,7 @@ fn export_actual_framebuffer_preview() {
         examples.push((label, s, 0, 0, page, 100));
     }
     let mut html = String::from(
-        "<!doctype html><meta charset='utf-8'><title>RC9.43 actual framebuffer preview</title><style>body{background:#121720;color:#e8f1fa;font:14px system-ui;margin:28px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}.card{background:#1d2633;border-radius:12px;padding:12px}.pair{display:flex;gap:22px;justify-content:center}svg{width:96px;height:384px;border:6px solid #060a10;image-rendering:pixelated}h2{font-size:14px}</style><h1>RC9.43 · actual Rust framebuffer</h1><p>Top left shows the key path between halves (TRRS, BLE, or --). Bottom shows the host. HOST? means RIGHT awaits fresh status. Q is wire quality. MS is round-trip time in milliseconds. TR and BT count presses delivered by each path, ER counts errors. Default graph shows 15 × 4-second bars. Logical 32×128 view; hardware rotation is tested separately. No hardware connected.</p><div class='grid'>",
+        "<!doctype html><meta charset='utf-8'><title>RC9.44 actual framebuffer preview</title><style>body{background:#121720;color:#e8f1fa;font:14px system-ui;margin:28px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}.card{background:#1d2633;border-radius:12px;padding:12px}.pair{display:flex;gap:22px;justify-content:center}svg{width:96px;height:384px;border:6px solid #060a10;image-rendering:pixelated}h2{font-size:14px}</style><h1>RC9.44 · actual Rust framebuffer</h1><p>Top left shows the key path between halves (TRRS, BLE, or --). Bottom shows the host. HOST? means RIGHT awaits fresh status. Q is wire quality. MS is round-trip time in milliseconds. TR and BT count presses delivered by each path, ER counts errors. Default graph shows 15 × 4-second bars. Logical 32×128 view; hardware rotation is tested separately. No hardware connected.</p><div class='grid'>",
     );
     for (label, screen, event, page) in [
         ("Panda · cable connected", 0, 7, 0),
@@ -1630,6 +1630,35 @@ fn layer_fade_duration_handles_zero_and_timer_wrap() {
     }
 }
 
+#[path = "../../rmk-ui-core/rmk/src/panda_wpm.rs"]
+mod panda_wpm;
+
+#[test]
+fn overview_shows_combined_typing_in_digits_and_chart() {
+    let mut rate = panda_wpm::Estimator::new();
+    let mut history = display_update::History::new();
+    let mut s = settings();
+    s.diagnostics = sample_diagnostics(1);
+    for _ in 0..8 { rate.sample(0); }
+    // A and J from opposite halves enter the same HID text stream.
+    for (i, usage) in [13, 4, 13].into_iter().enumerate() {
+        panda_wpm::record(usage, 0);
+        let speed = rate.sample(panda_wpm::take());
+        assert_eq!(speed, 6 * (i as u16 + 1));
+        history.update_period(i as u64 * 250, speed, 0);
+        let h = history.live(speed);
+        assert_eq!(u16::from(h[29]), speed);
+        let mut m = model(&h);
+        m.wpm = speed;
+        let pixels = Frame::draw_with_system(true, &m, &s, 0).pixels;
+        m.wpm = 0;
+        assert_ne!(pixels, Frame::draw_with_system(true, &m, &s, 0).pixels);
+        m.wpm = speed;
+        m.history = &[0; 30];
+        assert_ne!(pixels, Frame::draw_with_system(true, &m, &s, 0).pixels);
+    }
+}
+
 #[test]
 fn paired_oled_preview() {
     let Ok(path) = std::env::var("SOFLE_LIVE_FRAMES") else { return };
@@ -1650,7 +1679,7 @@ fn paired_oled_preview() {
         let mut speed = 0;
         for &(start,end,key) in &events {
             if (start..end).contains(&tick) { keys |= 1u64 << key; }
-            if key < 29 && key != 12 && key != 18 && (start..start+2000).contains(&(tick/250*250)) {
+            if start < 8700 && key != 26 && (start..start+2000).contains(&(tick/250*250)) {
                 speed += 6;
             }
         }

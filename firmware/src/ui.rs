@@ -540,7 +540,6 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
     let mut initialized = false;
     let mut previous = [0xFFu8; 512];
     let mut history = display_update::History::new();
-    let mut left_history = display_update::History::new();
     let mut notice = display_update::RouteNotice::default();
     let mut last_history = None;
     let mut had_control = false;
@@ -630,18 +629,6 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
             live_history[29] = live_history[29].max(shown.min(255) as u8);
             avg = mean;
         }
-        let shown = if left {
-            let speed = rmk::panda_wpm::LEFT_WPM.load(Relaxed);
-            left_history.update(uptime, speed);
-            if page == 0 && link_config::dashboard() == 1 {
-                live_history = left_history.live(speed);
-                speed
-            } else {
-                shown
-            }
-        } else {
-            shown
-        };
         let battery = battery_percent(left);
         let model = render::Model {
             wpm: shown,
@@ -791,7 +778,7 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
                         render::Frame::draw_keyed(&model, &system, tick, cached).hardware()
                     } else {
                         let mut f = render::Frame::new();
-                        f.center("RC9.43", 36, 1);
+                        f.center("RC9.44", 36, 1);
                         f.center(if left { "LEFT" } else { "RIGHT" }, 52, 1);
                         f.hardware()
                     };

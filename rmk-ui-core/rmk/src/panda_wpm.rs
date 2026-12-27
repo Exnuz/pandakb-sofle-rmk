@@ -38,16 +38,3 @@ pub fn is_text(usage: u8, mods: u8) -> bool {
 pub fn take() -> u8 {
     TEXT_KEYS.swap(0, Relaxed)
 }
-
-use core::sync::atomic::AtomicU16;
-pub static LEFT_WPM: AtomicU16 = AtomicU16::new(0);
-static LEFT_KEYS: AtomicU8 = AtomicU8::new(0);
-pub fn record_from(usage: u8, mods: u8, left: bool) {
-    record(usage, mods);
-    if left && is_text(usage, mods) {
-        let _ = LEFT_KEYS.try_update(Relaxed, Relaxed, |v| Some(v.saturating_add(1)));
-    }
-}
-pub fn take_left() -> u8 {
-    LEFT_KEYS.swap(0, Relaxed)
-}

@@ -1,12 +1,12 @@
 # Sofle RGB · RMK for nRF52840
 
-**RC9.43 local candidate** | [English](docs/RC9_43.md) | [Russian](docs/RC9_43_RU.md) | [Credits](ACKNOWLEDGEMENTS.md) | [Previous public RC9.5](https://github.com/Exnuz/pandakb-sofle-rmk/releases/tag/ui-rc9.5)
+**RC9.44 local candidate** | [English](docs/RC9_44.md) | [Russian](docs/RC9_44_RU.md) | [Credits](ACKNOWLEDGEMENTS.md) | [Previous public RC9.5](https://github.com/Exnuz/pandakb-sofle-rmk/releases/tag/ui-rc9.5)
 
 **Hardware testing pending.** Check the [board profile](docs/HARDWARE.md)
-before flashing. Use the matching RC9.43 UF2 for each role. Export the layout and all settings before updating.
+before flashing. Use the matching RC9.44 UF2 for each role. Export the layout and all settings before updating.
 The source ZIP is for building. Do not mix nRF52840 and RP2040 files.
 
-RC9.43 pairs a LEFT-hand WPM chart with a live view of 58 switches on RIGHT. Select Overview and the Speed page. The other statistics pages remain available.
+RC9.44 pairs a combined WPM chart on LEFT with a live view of 58 switches on RIGHT. Select Overview and the Speed page. The other statistics pages remain available.
 
 RC9.40 spaced LEFT tiles one pixel apart and kept the RIGHT speed graph unchanged.
 
@@ -47,7 +47,7 @@ Experimental RMK firmware for the PandaKB Sofle with nice!nano v2–compatible n
 
 ## Build and flash
 
-Install Rust with the `thumbv7em-none-eabihf` target, a host C compiler, Clang with libclang, `arm-none-eabi-objcopy` and Python 3.11+. RC9.43 is built with Rust 1.99.1.
+Install Rust with the `thumbv7em-none-eabihf` target, a host C compiler, Clang with libclang, `arm-none-eabi-objcopy` and Python 3.11+. RC9.44 is built with Rust 1.99.1.
 
 ```sh
 rustup target add thumbv7em-none-eabihf
@@ -68,20 +68,20 @@ Run `python tools/test_build_provenance.py` to check this safeguard.
 
 | Board | Firmware |
 | --- | --- |
-| Left half | `PandaKB_Sofle_LEFT_UI_RC9_43.uf2` |
-| Right half | `PandaKB_Sofle_RIGHT_UI_RC9_43.uf2` |
-| USB receiver | `PandaKB_Sofle_RECEIVER_UI_RC9_43.uf2` |
+| Left half | `PandaKB_Sofle_LEFT_UI_RC9_44.uf2` |
+| Right half | `PandaKB_Sofle_RIGHT_UI_RC9_44.uf2` |
+| USB receiver | `PandaKB_Sofle_RECEIVER_UI_RC9_44.uf2` |
 
 1. Back up your layout in Vial using **File → Save current layout**.
 2. Connect each board individually and double-press Reset to open the `NICENANO` drive.
 3. Copy the matching UF2 to the drive and reopen Vial after the keyboard restarts.
 
-For RC9.43, update all roles that you use together. Export your Vial layout and
+For RC9.44, update all roles that you use together. Export your Vial layout and
 color JSON before updating. See the [migration table](docs/MIGRATION.md).
 RC8.1 is the minimum color-capabilities protocol version, not the current
 recommended firmware. Existing RC8 storage identifiers and geometry are retained;
 upgrade persistence still requires the hardware checks in the recovery guide.
-`release/verification.json` describes historical RC8 tests, not RC9.43 acceptance.
+`release/verification.json` describes historical RC8 tests, not RC9.44 acceptance.
 
 ## Tools and verification
 
