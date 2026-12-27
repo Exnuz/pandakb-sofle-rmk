@@ -34,7 +34,7 @@ pub(crate) fn to_via_keycode(key_action: KeyAction) -> u16 {
                     }
                 }
                 _ => {
-                    warn!("KeyCode variant {:?} not supported by via", k);
+                    warn!("KeyCode variant not supported by via");
                     0
                 }
             },
@@ -78,7 +78,7 @@ pub(crate) fn to_via_keycode(key_action: KeyAction) -> u16 {
                 KeyboardAction::ComboToggle => 0x7c52,
                 KeyboardAction::CapsWordToggle => 0x7c73,
                 _ => {
-                    warn!("KeyboardAction: {:?} vial is not supported yet", c);
+                    warn!("KeyboardAction vial is not supported yet");
                     0
                 }
             },
@@ -86,7 +86,7 @@ pub(crate) fn to_via_keycode(key_action: KeyAction) -> u16 {
                 SpecialKey::GraveEscape => 0x7c16,
                 SpecialKey::Repeat => 0x7c79,
                 _ => {
-                    warn!("SpecialKey variant {:?} not supported by via", special_key);
+                    warn!("SpecialKey variant not supported by via");
                     0
                 }
             },
@@ -94,7 +94,7 @@ pub(crate) fn to_via_keycode(key_action: KeyAction) -> u16 {
             Action::User(id @ 0..=34) => (id as u16) | 0x7E00,
             Action::Light(action) => crate::panda_lighting::to_keycode(action).unwrap_or(0),
             _ => {
-                warn!("Action: {:?} in vial is not supported yet", a);
+                warn!("Action in vial is not supported yet");
                 0
             }
         },
@@ -137,7 +137,7 @@ pub(crate) fn to_via_keycode(key_action: KeyAction) -> u16 {
             0x5700 | (index as u16)
         }
         _ => {
-            warn!("KeyAction variant {:?} not supported by via", key_action);
+            warn!("KeyAction variant not supported by via");
             0
         }
     }

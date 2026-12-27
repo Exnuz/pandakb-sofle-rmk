@@ -201,6 +201,7 @@ export class Colors {
       this.colorTargetRole = capability[8] === 0 ? 'hardware-handed-qmk' : 'left-central';
       this.capability = { version: 1, layers: 8, ledsPerLayer: 72, ledMap: profile.map, flagWrite: this.platform === 'qmk' ? 'single' : 'chunked' };
       if (this.platform === 'rmk' && capability[12] === 0x99 && capability[13] === 1) {this.capability.extended = 1;if(capability[14]===1)this.capability.advanced=1;}
+      if(this.capability.advanced && capability[18]===17)this.capability.effects=17;
       if(this.capability.advanced && capability[17]===1)this.capability.guarded=true;
       if(this.capability.advanced && capability[15]===1)this.capability.link=capability[16]===1?2:1;
       this.linkSettings=null;this.linkStats=null;this.linkUnsaved=false;this.linkEdited=false;
@@ -338,7 +339,7 @@ export class Colors {
     if (!this.capability?.extended) throw new Error('Firmware status and RGB preferences require extended nRF protocol support.');
     const r=await this.transport.exchange([2,0xad],r=>r[0]===2&&r[1]===0xad);
     const preferences={mode:r[9],brightness:r[10],hue:r[11],saturation:r[12],speed:r[13],zone:r[14],flags:r[15],timeout:r[16]};
-    const limits={mode:9,brightness:100,hue:255,saturation:255,speed:255,zone:2,flags:3,timeout:3};
+    const limits={mode:16,brightness:100,hue:255,saturation:255,speed:255,zone:2,flags:3,timeout:3};
     for(const [key,max] of Object.entries(limits))if(preferences[key]>max)throw new Error('Firmware returned invalid RGB preferences.');
     if(r[8]>3||r[17]>4||r[18]>7)throw new Error('Firmware returned invalid status.');
     this.statusSnapshot={versions:{left:r[2]|r[3]<<8,right:r[4]|r[5]<<8,receiver:r[6]|r[7]<<8},rightSync:r[8],preferences,profile:r[17],activeLayer:r[18],revision:u32(r,19),batteries:{left:this.capability.advanced?r[23]:255,right:this.capability.advanced?r[24]:255},flashFault:this.capability.advanced?r[25]:null,reconnects:this.capability.advanced?r[26]:null,retries:this.capability.advanced?r[27]:null,
@@ -432,8 +433,9 @@ export class Colors {
   }
   async previewPreferences(value){
     const keys=['mode','brightness','hue','saturation','speed','zone','flags','timeout'];
-    const limits=[9,100,255,255,255,2,3,3];
+    const limits=[16,100,255,255,255,2,3,3];
     if(!value||keys.some((key,i)=>!Number.isInteger(value[key])||value[key]<0||value[key]>limits[i]))throw new Error('Invalid RGB preferences.');
+    if(value.mode>=10&&!this.capability?.effects)throw new SettingsConflict('New effects require RC9.38.');
     const rgb=keys.map(key=>value[key]);
     return this.operation('preferences','none',async()=>{
       this.requireBaseline();if(!this.capability?.extended)throw new Error('RGB preferences require extended nRF protocol support.');
@@ -472,8 +474,9 @@ export class Colors {
   }
   async previewExtensions(slots,system,preferences){
     const capturedSlots=validateSlots(slots),capturedSystem=validateSystem(system);
-    const keys=['mode','brightness','hue','saturation','speed','zone','flags','timeout'],limits=[9,100,255,255,255,2,3,3];
+    const keys=['mode','brightness','hue','saturation','speed','zone','flags','timeout'],limits=[16,100,255,255,255,2,3,3];
     const capturedPreferences=preferences===undefined?undefined:Object.fromEntries(keys.map(key=>[key,preferences?.[key]]));if(capturedPreferences&&keys.some((key,i)=>!Number.isInteger(capturedPreferences[key])||capturedPreferences[key]<0||capturedPreferences[key]>limits[i]))throw new Error('Invalid RGB preferences.');
+    if(!this.capability?.effects&&(capturedSlots.slots.some(s=>s[0]>=10)||capturedPreferences?.mode>=10))throw new SettingsConflict('New effects require RC9.38.');
     return this.operation('device-preferences','none',async()=>{this.requireBaseline();if(!this.capability?.advanced)throw new Error('Extended device settings unavailable.');
       await this.checkSettings();
       if(this.capability.guarded){
@@ -511,7 +514,7 @@ export class Colors {
     if (!this.verified || !this.appliedSnapshot) throw new SettingsConflict('Apply and verify the project before saving');
     const project = validateProject(value, this.platform);
     const capturedSlots=expectedSlots===undefined?undefined:validateSlots(expectedSlots);
-    const prefLimits={mode:9,brightness:100,hue:255,saturation:255,speed:255,zone:2,flags:3,timeout:3};
+    const prefLimits={mode:16,brightness:100,hue:255,saturation:255,speed:255,zone:2,flags:3,timeout:3};
     const capturedPreferences=expectedPreferences===undefined ? undefined : Object.fromEntries(Object.keys(prefLimits).map(key=>[key,expectedPreferences?.[key]]));
     if(capturedPreferences&&Object.entries(prefLimits).some(([key,max])=>!Number.isInteger(capturedPreferences[key])||capturedPreferences[key]<0||capturedPreferences[key]>max))throw new Error('Invalid expected RGB preferences.');
     if (!sameProject(this.snapshot, this.appliedSnapshot) || !sameProject(project, this.appliedSnapshot)) {

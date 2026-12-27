@@ -27,7 +27,7 @@ pub fn wake() {
 static LAST_ON: AtomicU8 = AtomicU8::new(3);
 static BEFORE_GUIDE: AtomicU8 = AtomicU8::new(255);
 static BEFORE_GUIDE_ON: AtomicU8 = AtomicU8::new(3);
-pub const MODE_COUNT: u8 = 10;
+pub const MODE_COUNT: u8 = 17;
 pub const SAT_LEVELS: [u8; 10] = [0, 28, 57, 85, 113, 142, 170, 198, 227, 255];
 pub const BRIGHTNESS_LEVELS: [u8; 10] = [0, 11, 22, 33, 44, 56, 67, 78, 89, 100];
 
@@ -81,12 +81,43 @@ fn non_off(value: u8) -> u8 {
         3
     }
 }
+// A pair stores a mode and the mode to resume from OFF. The latter is
+// meaningful only in OFF. Keep old encodings including 3F (no Guide history).
+// E0..E6 are effects 10..16, E7..ED are OFF with resume 10..16.
+fn pair(mode: u8, on: u8) -> u8 {
+    if mode == 255 {
+        return 0x3f;
+    }
+    if mode >= 10 {
+        return 0xe0 + mode - 10;
+    }
+    if on >= 10 && mode == 4 {
+        return 0xe7 + on - 10;
+    }
+    mode | (if on >= 10 { 3 } else { non_off(on) } << 4)
+}
+fn unpack(b: u8) -> (u8, u8) {
+    match b {
+        0xe0..=0xe6 => (b - 0xe0 + 10, 3),
+        0xe7..=0xed => (4, b - 0xe7 + 10),
+        _ => (if b & 15 == 15 { 255 } else { b & 15 }, b >> 4),
+    }
+}
+pub fn legacy_profiles(state: &mut [u8; PROFILE_STATE_BYTES]) {
+    for slot in state[..30].chunks_exact_mut(6) {
+        for b in &mut slot[..2] {
+            *b = match *b {
+                0xe0..=0xe6 => 0x38,
+                0xe7..=0xed => 0x84,
+                v => v,
+            };
+        }
+    }
+}
 fn capture_profile() -> [u8; 6] {
-    let guide = BEFORE_GUIDE.load(Relaxed);
     [
-        RGB.load(Relaxed).min(MODE_COUNT - 1) | (non_off(LAST_ON.load(Relaxed)) << 4),
-        (if guide < MODE_COUNT { guide } else { 15 })
-            | (non_off(BEFORE_GUIDE_ON.load(Relaxed)) << 4),
+        pair(RGB.load(Relaxed).min(MODE_COUNT - 1), LAST_ON.load(Relaxed)),
+        pair(BEFORE_GUIDE.load(Relaxed), BEFORE_GUIDE_ON.load(Relaxed)),
         BRIGHT.load(Relaxed).min(100),
         HUE.load(Relaxed),
         SAT.load(Relaxed),
@@ -94,17 +125,12 @@ fn capture_profile() -> [u8; 6] {
     ]
 }
 fn install_profile(bytes: [u8; 6]) {
-    RGB.store(bytes[0] & 15, Relaxed);
-    LAST_ON.store(bytes[0] >> 4, Relaxed);
-    BEFORE_GUIDE.store(
-        if bytes[1] & 15 == 15 {
-            255
-        } else {
-            bytes[1] & 15
-        },
-        Relaxed,
-    );
-    BEFORE_GUIDE_ON.store(bytes[1] >> 4, Relaxed);
+    let (mode, on) = unpack(bytes[0]);
+    let (before, before_on) = unpack(bytes[1]);
+    RGB.store(mode, Relaxed);
+    LAST_ON.store(on, Relaxed);
+    BEFORE_GUIDE.store(before, Relaxed);
+    BEFORE_GUIDE_ON.store(before_on, Relaxed);
     BRIGHT.store(bytes[2], Relaxed);
     HUE.store(bytes[3], Relaxed);
     SAT.store(bytes[4], Relaxed);
@@ -119,7 +145,7 @@ pub fn export_slots() -> [u8; 26] {
         } else {
             p.read()
         };
-        out[i * 5] = v[0] & 15;
+        out[i * 5] = unpack(v[0]).0;
         out[i * 5 + 1..i * 5 + 5].copy_from_slice(&v[2..]);
     }
     out[25] = selected;
@@ -137,15 +163,18 @@ pub fn valid_slots(data: &[u8]) -> bool {
     true
 }
 pub fn import_slots(data: &[u8]) -> bool {
-    if !valid_slots(data) {return false;}
+    if !valid_slots(data) {
+        return false;
+    }
     if data == export_slots() {
         return true;
     }
     PROFILES[PROFILE.load(Relaxed) as usize].write(capture_profile());
     for (p, v) in PROFILES.iter().zip(data[..25].chunks_exact(5)) {
         let mut slot = p.read();
-        if slot[0] & 15 != v[0] {
-            slot[0] = v[0] | (non_off(slot[0] & 15) << 4);
+        let old = unpack(slot[0]).0;
+        if old != v[0] {
+            slot[0] = pair(v[0], old);
             slot[1] = 0x3f;
         }
         slot[2..].copy_from_slice(&v[1..]);
@@ -158,16 +187,11 @@ pub fn import_slots(data: &[u8]) -> bool {
     true
 }
 fn valid_profile(bytes: &[u8]) -> bool {
-    let on = bytes[0] >> 4;
-    let before = bytes[1] & 15;
-    let before_on = bytes[1] >> 4;
-    bytes[0] & 15 < MODE_COUNT
-        && on < MODE_COUNT
-        && on != 4
-        && (before < MODE_COUNT || before == 15)
-        && before_on < MODE_COUNT
-        && before_on != 4
-        && bytes[2] <= 100
+    let valid = |b: u8, guide: bool| {
+        (0xe0..=0xed).contains(&b)
+            || ((b & 15 < 10 || (guide && b & 15 == 15)) && b >> 4 < 10 && b >> 4 != 4)
+    };
+    valid(bytes[0], false) && valid(bytes[1], true) && bytes[2] <= 100
 }
 /// Switch RAM profiles only. Explicit panda_persist::save_all() writes every slot.
 pub fn profile(index: u8) -> bool {
@@ -301,7 +325,7 @@ pub fn restore_legacy(mode: u8, bright: u8, hue: u8, sat: u8, speed: u8) {
         slot.write(bytes);
     }
     install_profile([
-        mode.min(MODE_COUNT - 1) | (3 << 4),
+        pair(mode.min(MODE_COUNT - 1), 3),
         0x3f,
         bright.min(100),
         hue,
@@ -569,7 +593,7 @@ pub fn packet(request: &[u8; 32], reply: &mut [u8; 32]) {
             // Vial repeats its reported effect and HSV while moving the brightness
             // slider. Mode 2 is the wire alias for local LAYER/WHITE/PER KEY; retain
             // that richer local mode when the other reported controls are unchanged.
-            let brightness_only = matches!(current, 1 | 3 | 8 | 9)
+            let brightness_only = matches!(current, 1 | 3 | 8..=16)
                 && mode == vial_mode(current)
                 && request[4] == SPEED.load(Relaxed)
                 && request[5] == HUE.load(Relaxed)
@@ -603,6 +627,59 @@ fn hue(h: u8) -> [u8; 3] {
         4 => [rem as u8, 0, 255],
         _ => [255, 0, (255 - rem) as u8],
     }
+}
+// Coordinates are in thirds of a key pitch. Use strip order for the
+// seven underside pixels, which have no individual matrix positions.
+fn scenery(mode: u8, id: usize, phase: u32) -> [u8; 3] {
+    let j = id % 36;
+    let (a, b) = position(id);
+    let x = if j < 7 {
+        j as u32 * 15 / 6
+    } else {
+        a.min(36 - a) as u32
+    };
+    let y = if j < 7 { 15 } else { b as u32 };
+    let col = if id < 36 { x } else { 36 - x };
+    let triangle = |n: u32| (n & 255).abs_diff(128);
+    let noise = |n: u32| n.wrapping_mul(2654435769) >> 24;
+    let mut h = HUE.load(Relaxed);
+    let mut v = 255;
+    match mode {
+        10 => {
+            h = h.wrapping_add((x * 5) as u8);
+            v = 120 + x * 9;
+        }
+        11 => {
+            let t = phase + noise(id as u32) * 13;
+            let peak = 128 - triangle(t);
+            v = if noise((t >> 8) * 73 + id as u32) < 56 {
+                peak.saturating_sub(80) * 5 + 8
+            } else {
+                8
+            };
+        }
+        12 => {
+            let head = phase % 176;
+            v = 255u32.saturating_sub(((head + 176 - (15 - x) * 8) % 176) * 5);
+        }
+        13 => {
+            let wave = triangle(phase + col * 5 + y * 3);
+            h = h.wrapping_add((wave / 2) as u8);
+            v = 88 + triangle(phase / 2 + col * 7);
+        }
+        14 => v = 255u32.saturating_sub(triangle(phase).abs_diff(col * 128 / 36) * 12),
+        15 => {
+            let t = phase + noise(col + 3);
+            v = 255u32.saturating_sub(((t + 192 - y * 8) % 192) * 6);
+        }
+        _ => {
+            let k = phase / 8;
+            let s = id as u32 * 13;
+            v = 144 + (noise(k + s) * (8 - phase % 8) + noise(k + s + 1) * (phase % 8)) / 20;
+        }
+    }
+    let sat = SAT.load(Relaxed) as u32;
+    hue(h).map(|c| ((255 - (255 - c as u32) * sat / 255) * v / 255) as u8)
 }
 pub fn raw_color(mode: u8, layer: u8, tick: u64, global_index: usize) -> [u8; 3] {
     let index = global_index % 36;
@@ -643,6 +720,13 @@ pub fn raw_color(mode: u8, layer: u8, tick: u64, global_index: usize) -> [u8; 3]
         7 => hue((tick / speed) as u8),
         8 => crate::panda_colors::color(layer, global_index.min(71), tick),
         9 => ripple(tick, global_index.min(71)),
+        10..=16 => {
+            return scenery(
+                mode,
+                global_index.min(71),
+                (tick as u32 / (10 + speed as u32 / 2)) & 0x00ff_ffff,
+            );
+        }
         _ => [0; 3],
     };
     if matches!(mode, 2 | 5 | 6 | 7) {

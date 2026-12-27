@@ -1,6 +1,6 @@
 # Keyboard Colors
 
-Version **0.9 local** accompanies RC9.37. Offline editing was smoke-tested in
+Version **0.10 local** accompanies RC9.38. Offline editing was smoke-tested in
 Chrome. Physical keyboard and WebHID acceptance are still required.
 
 Independently authored WebHID editor for supported keyboard color profiles.

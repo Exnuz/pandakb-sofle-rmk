@@ -1393,7 +1393,7 @@ impl<'a> Keyboard<'a> {
                     self.update_osm(event);
                     self.update_osl(event);
                 }
-                _ => warn!("KeyCode variant not supported: {:?}", key),
+                _ => warn!("KeyCode variant not supported"),
             },
             Action::LayerOn(layer_num) => self.process_action_layer_switch(layer_num, event),
             Action::LayerOff(layer_num) => {
@@ -1499,7 +1499,7 @@ impl<'a> Keyboard<'a> {
                 // Process OSL to avoid the OSM state stuck when an OSM is followed by an OSL
                 self.update_osl(event);
             }
-            Action::OneShotKey(_k) => warn!("One-shot key is not supported: {:?}", action),
+            Action::OneShotKey(_k) => warn!("One-shot key is not supported"),
             Action::Light(light_action) => {
                 if !event.pressed {
                     crate::panda_lighting::action(light_action);
@@ -1524,7 +1524,7 @@ impl<'a> Keyboard<'a> {
                     crate::channel::try_send_hid_report(report);
                 }
             }
-            _ => warn!("Action variant not supported: {:?}", action),
+            _ => warn!("Action variant not supported"),
         }
         self.resync_active = saved_resync;
     }
@@ -1652,7 +1652,7 @@ impl<'a> Keyboard<'a> {
                     self.process_action_key(key, event).await;
                 }
             }
-            _ => warn!("SpecialKey variant not supported: {:?}", key),
+            _ => warn!("SpecialKey variant not supported"),
         };
     }
 

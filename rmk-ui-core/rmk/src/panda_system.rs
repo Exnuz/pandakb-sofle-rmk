@@ -1,6 +1,6 @@
 //! Shared local display preferences and the public menu schema.
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering::Relaxed};
-pub const VERSION: u16 = 0x0925;
+pub const VERSION: u16 = 0x0926;
 pub static DEBOUNCE: AtomicU8 = AtomicU8::new(0);
 pub fn debounce_ms(default: u16) -> u16 {
     match DEBOUNCE.load(Relaxed) {
@@ -150,7 +150,10 @@ pub fn lines(page: u8) -> &'static [&'static str] {
             "BACK",
         ],
         20 | 21 | 28 => &["CANCEL", "CONFIRM"],
-        22 => &["RIPPLE", "ZONE", "CAPS", "LOW BAT", "SLEEP", "BACK"],
+        22 => &[
+            "RIPPLE", "ZONE", "CAPS", "LOW BAT", "SLEEP", "GRADIENT", "STARS", "COMETS", "AURORA",
+            "SCANNER", "RAIN", "CANDLE", "BACK",
+        ],
         23 => &["SLOW", "NORMAL", "FAST", "BACK"],
         24 => &["SLOW", "NORMAL", "FAST", "BACK"],
         25 => &["ALL", "KEYS", "GLOW", "BACK"],

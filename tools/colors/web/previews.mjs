@@ -14,13 +14,37 @@ function oled(canvas,index){
   });
   painted.set(canvas,index);
 }
+// Same integer phase, mirrored strip layout and HSV wheel as the controller.
+function scenery(i,p,time){
+  const j=i%36,n=j-7,c=Math.floor(n/5);
+  const x=j<7?Math.floor(j*15/6):3*c;
+  const y=j<7?15:3*(c%2?n%5:4-n%5);
+  const col=i<36?x:36-x;
+  const phase=Math.floor(time/(10+Math.floor((80-Math.floor(p.speed*75/255))/2)))&0xffffff;
+  const tri=n=>Math.abs((n&255)-128),noise=n=>Math.imul(n,2654435769)>>>24;
+  let h=p.hue,v=255;
+  switch(p.mode){
+    case 10:h+=x*5;v=120+x*9;break;
+    case 11:{const t=phase+noise(i)*13;v=noise((t>>>8)*73+i)<56?Math.max(0,48-tri(t))*5+8:8;break;}
+    case 12:v=255-((phase+176-(15-x)*8)%176)*5;break;
+    case 13:h+=tri(phase+col*5+y*3)>>1;v=88+tri((phase>>1)+col*7);break;
+    case 14:v=255-Math.abs(tri(phase)-Math.floor(col*128/36))*12;break;
+    case 15:v=255-((phase+noise(col+3)+192-y*8)%192)*6;break;
+    case 16:{const k=(phase>>3)+i*13;v=144+Math.floor((noise(k)*(8-phase%8)+noise(k+1)*(phase%8))/20);break;}
+  }
+  h&=255;
+  const r=h%43*6;
+  return [[255,r,0],[255-r,255,0],[0,255,r],[0,255-r,255],[r,0,255],[255,0,255-r]][Math.floor(h/43)]
+    .map(a=>Math.floor((255-Math.floor((255-a)*p.saturation/255))*Math.max(0,v)/255));
+}
 export function sampleColor(led,i,layer,p,time,caps=false){
   const {mode,brightness,saturation,speed,hue,zone}=p;
   const j=i%36, glow=j<7;
   if(mode===4||brightness===0||zone===1&&glow||zone===2&&!glow)return '#111824';
   const unit=80-Math.floor(speed*75/255), phase=Math.floor(time/unit);
   let rgb;
-  if(mode===8){
+  if(mode>=10)rgb=scenery(i,p,time);
+  else if(mode===8){
     if((led.flags&7)&&!(caps&&(led.flags&2)))return '#111824';
     rgb=(led.flags&8)&&Math.floor(time/800)%2?led.blink:led.rgb;
   }else if(mode===3)rgb=[255,255,255];
@@ -54,7 +78,7 @@ function paint(){
   }
   oled(root.querySelector('#sim-left'),+root.querySelector('#sim-gear').value);
   oled(root.querySelector('#sim-right'),7+Number(root.querySelector('#sim-page').value));
-  if(root.querySelector('#sim-motion').checked&&[2,6,7,8,9].includes(p.mode))timer=setTimeout(paint,80);
+  if(root.querySelector('#sim-motion').checked&&[2,6,7,8,9,11,12,13,14,15,16].includes(p.mode))timer=setTimeout(paint,p.mode>=11?33:80);
 }
 export function simulate(project,layer,p){
   const root=document.getElementById('simulator');

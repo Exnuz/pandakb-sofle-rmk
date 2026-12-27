@@ -204,6 +204,7 @@ pub fn rgb_phase(mode: u8, tick: u64, speed: u8) -> u32 {
         2 | 7 => (tick / unit % 256) as u32,
         6 => (tick / (unit * 4) % 510) as u32,
         8 => (tick / 800 % 2) as u32,
+        11..=16 => tick as u32 / (10 + unit as u32 / 2),
         _ => 0,
     }
 }
@@ -239,13 +240,21 @@ impl RgbKey {
                 brightness,
                 if matches!(mode, 1 | 8) { layer } else { 0 },
                 if mode == 8 { leds } else { 0 },
-                if matches!(mode, 5 | 6) { hue } else { 0 },
-                if matches!(mode, 2 | 5 | 6 | 7) {
+                if matches!(mode, 5 | 6 | 10..=16) {
+                    hue
+                } else {
+                    0
+                },
+                if matches!(mode, 2 | 5 | 6 | 7 | 10..=16) {
                     saturation
                 } else {
                     0
                 },
-                if matches!(mode, 2 | 6 | 7) { speed } else { 0 },
+                if matches!(mode, 2 | 6 | 7 | 11..=16) {
+                    speed
+                } else {
+                    0
+                },
             ],
             revision: if mode == 8 { revision } else { 0 },
             phase: if remote && mode == 8 {

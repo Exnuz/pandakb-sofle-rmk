@@ -88,6 +88,15 @@ pub fn verify() {
     pick(1);
     pick(12);
     assert_eq!((page(), menu::SELECTION.load(Relaxed)), (17, 1));
+    for id in 10..=16 {
+        root();
+        pick(1);
+        pick(11);
+        pick(id - 5);
+        assert_eq!(menu::RGB.load(Relaxed), id);
+        assert_ne!(menu::menu_current_mask(22) & (1 << (id - 5)), 0);
+    }
+    root();
     // Current setting is independent of the highlighted candidate.
     pick(1);
     menu::RGB.store(3, Relaxed);
@@ -120,14 +129,14 @@ pub fn verify() {
     pick(6);
     assert_eq!(sys::menu_line(5, 6), "FAILED");
     assert!(sys::DIRTY.load(Relaxed));
-    let before=panda_persist::WRITES.load(Relaxed);
+    let before = panda_persist::WRITES.load(Relaxed);
     panda_persist::STATS_OK.store(false, Relaxed);
     pick(6);
     assert_eq!(sys::menu_line(5, 6), "FAILED");
     panda_persist::RESULT.store(true, Relaxed);
     pick(6);
     assert_eq!(sys::menu_line(5, 6), "FAILED");
-    assert_eq!(panda_persist::WRITES.load(Relaxed),before);
+    assert_eq!(panda_persist::WRITES.load(Relaxed), before);
     panda_persist::STATS_OK.store(true, Relaxed);
     // Explicit destructive commands open cancellation-first confirmation.
     close();

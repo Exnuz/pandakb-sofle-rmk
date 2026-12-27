@@ -137,7 +137,7 @@ fn guarded(req: &[u8; 32]) -> bool {
             let rgb_rev = u32::from_le_bytes(req[12..16].try_into().unwrap());
             if sys_rev != sys::SYS_REV.load(Relaxed)
                 || rgb_rev != REVISION.load(Relaxed)
-                || req[2] >= 10
+                || req[2] >= light::MODE_COUNT
                 || req[3] > 100
                 || req[7] > 2
                 || req[8] > 3
@@ -182,6 +182,7 @@ pub fn packet(req: &[u8; 32], reply: &mut [u8; 32]) -> bool {
     if req[0] == 2 && req[1] == 0xac {
         reply.fill(0);
         reply[..12].copy_from_slice(&[2, 0xac, b'P', b'C', b'O', b'L', 1, 2, 1, 8, 72, 1]);
+        reply[18] = light::MODE_COUNT;
         reply[12..18].copy_from_slice(&[0x99, 1, 1, 1, 1, 1]);
         return true;
     }
@@ -249,7 +250,12 @@ pub fn packet(req: &[u8; 32], reply: &mut [u8; 32]) -> bool {
                 reply[3..7].copy_from_slice(&digest(req[2] as usize).to_le_bytes());
                 reply[7..11].copy_from_slice(&revision.to_le_bytes());
             }
-            0xaf if req[2] < 10 && req[3] <= 100 && req[7] <= 2 && req[8] <= 3 && req[9] <= 3 => {
+            0xaf if req[2] < light::MODE_COUNT
+                && req[3] <= 100
+                && req[7] <= 2
+                && req[8] <= 3
+                && req[9] <= 3 =>
+            {
                 apply_rgb(req);
             }
             _ => reply[0] = 255,

@@ -23,7 +23,7 @@ const path=require('node:path');
         const op=r[1],view=new DataView(r.buffer);
         if(r[0]===254)r.set([6,0,0,0,80,83,76,82,77,75,83,50]);
         else if(r[0]===17)r[1]=8;
-        else if(op===172)r.set([2,172,80,67,79,76,1,2,1,8,72,1,153,1,1,1,1,1]);
+        else if(op===172)r.set([2,172,80,67,79,76,1,2,1,8,72,1,153,1,1,1,1,1,17]);
         else if(op===167)r.fill(32,5,5+3*r[4]);
         else if(op===173){r.set([31,9,31,9,0,0,2,8,20,0,255,128,0,0,0],2);r.set([255,89],23);r.set([1,3],28);}
         else if(op===177)r.set(Array(5).fill([8,20,0,255,128]).flat(),2);
@@ -74,6 +74,11 @@ const path=require('node:path');
   page.once('dialog',dialog=>dialog.accept());
   await page.evaluate(()=>document.querySelector('#prepare-legacy').click());
   await page.waitForFunction(()=>window.legacyCount===1&&!document.querySelector('#disconnect').disabled);
+  await page.evaluate(()=>document.querySelectorAll('details').forEach(d=>d.open=true));
+  for(let mode=10;mode<=16;mode++){
+    await page.selectOption('#pref-mode',String(mode),{force:true});
+    assert.equal(await page.inputValue('#slot-mode'),String(mode));
+  }
   assert.deepEqual(errors,[]);console.log('PASS Chrome: mock WebHID, diagnostics, 60 positions, Undo/Redo, offline reload');
  }finally{await browser?.close();server.kill();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

@@ -131,7 +131,7 @@ for(let i=0;i<28;i++){
 }
 function showExtensions(){if(!extensions)return;$('slot-active').value=String(extensions.slots.active);const slot=extensions.slots.slots[Number($('slot-edit').value)||0];['mode','brightness','hue','saturation','speed'].forEach((key,i)=>$(`slot-${key}`).value=String(slot[i]));extensions.system.forEach((v,i)=>$(`sys-${i}`).value=String(v));}
 $('slot-edit').onchange=showExtensions;
-for(const key of ['mode','brightness','hue','saturation','speed'])$(`slot-${key}`).onchange=()=>localAction(()=>{if(!extensions)return;const next=structuredClone(extensions);const index=Number($('slot-edit').value);next.slots.slots[index]=['mode','brightness','hue','saturation','speed'].map(k=>Number($(`slot-${k}`).value));validateSlots(next.slots);const prefs={...preferences};if(index===next.slots.active)['mode','brightness','hue','saturation','speed'].forEach((key,i)=>prefs[key]=next.slots.slots[index][i]);edit(project,prefs,next);});
+for(const key of ['mode','brightness','hue','saturation','speed'])$(`slot-${key}`).onchange=()=>localAction(()=>{if(!extensions)return;const next=structuredClone(extensions);const index=Number($('slot-edit').value);next.slots.slots[index]=['mode','brightness','hue','saturation','speed'].map(k=>{const v=$(`slot-${k}`).value;if(!v.trim())throw new Error('Empty RGB slot field');return Number(v);});validateSlots(next.slots);const prefs={...preferences};if(index===next.slots.active)['mode','brightness','hue','saturation','speed'].forEach((key,i)=>prefs[key]=next.slots.slots[index][i]);edit(project,prefs,next);});
 $('slot-active').onchange=()=>localAction(()=>{if(!extensions)return;const next=structuredClone(extensions);next.slots.active=Number($('slot-active').value);const prefs={...preferences};['mode','brightness','hue','saturation','speed'].forEach((key,i)=>prefs[key]=next.slots.slots[next.slots.active][i]);edit(project,prefs,next);});
 const flagIds = ['flag-num', 'flag-caps', 'flag-scroll', 'flag-blink'];
 const hex = rgb => `#${rgb.map(n => n.toString(16).padStart(2, '0')).join('')}`;
@@ -224,7 +224,10 @@ function render() {
   $('library-status').textContent=libraryStatus;
   const extended=!!client?.capability?.extended;
   for(const key of Object.keys(preferences))$(`pref-${key}`).disabled=busy||project.platform==='qmk'||(!!client&&!extended);
-  $('preview-preferences').disabled=busy||!extended;$('refresh-status').disabled=busy||!extended;
+  const changedSlot=client?.capability?.advanced&&extensions?.slots.active!==client.slotsSnapshot?.active;
+  for(const id of ['pref-mode','slot-mode'])for(const option of $(id).options??[])if(Number(option.value)>=10)option.disabled=!!client&&!client.capability?.effects;
+  $('preview-preferences').title=changedSlot?'Use Preview device settings to switch slots':'';
+  $('preview-preferences').disabled=busy||!extended||changedSlot;$('refresh-status').disabled=busy||!extended;
   renderFirmwareStatus();
   $('apply').disabled = busy || !client;
   $('preview').disabled = busy || !client;
@@ -451,6 +454,7 @@ function sendProject(method) { return operation(async () => {
 }); }
 for(const key of Object.keys(preferences))$(`pref-${key}`).onchange=()=>localAction(()=>edit(project,readPreferences()));
 $('preview-preferences').onclick=()=>{
+ if($('preview-preferences').disabled)return;
  let next;try{next=readPreferences();}catch(error){message(error.message);return;}
  return operation(async()=>{const session=client;const status=await session.previewPreferences(next);if(client!==session)throw new Error('Connection changed during RGB preview.');preferences=structuredClone(status.preferences);preferencesPending=false;
  if(session.capability?.advanced&&JSON.stringify(extensions?.slots)===JSON.stringify(session.slotsSnapshot)&&JSON.stringify(extensions?.system)===JSON.stringify(session.systemSnapshot))extensionsPending=false;
@@ -465,7 +469,7 @@ $('prepare-legacy').onclick=()=>saveSettings(true);
 function saveSettings(legacy){
  if(legacy&&($('prepare-legacy').disabled||!matchesExport(confirmedFull)))return;
  const warning=document.documentElement?.lang==='ru'?'Сохранить настройки для RC9.26? Сохраните раскладку Vial отдельно. После успеха сразу установите RC9.26. Повторное полное сохранение отменяет подготовку.':'Prepare settings for RC9.26? Back up Vial separately. Install RC9.26 immediately after success. Another full save cancels preparation.';
- if($('save-all').disabled||busy||!client?.capability?.advanced||!extensions)return;if(!globalThis.confirm(legacy?warning:'Save ALL current RGB slots, colors, link, system/power settings and current typing statistics to flash? This excludes Vial layout and Bluetooth bonds.'))return;return operation(async()=>{if(extensionsPending||preferencesPending||appliedRevision!==projectRevision)throw new Error('Preview and verify all edited sections first.');const session=client;await session.saveAll(project,preferences,extensions.slots,extensions.system,...(legacy?[true]:[]));if(client!==session)throw new Error('Connection changed.');protectedSnapshot=JSON.stringify(project);protectedPreferences=JSON.stringify(preferences);protectedExtensions=JSON.stringify(extensions);pendingExport=null;session.linkSaved=true;preferencesEdited=false;message(legacy?'RC9.26 ready. Install now without another save.':'All supported settings acknowledged. Verify after power cycling.');});};
+ if($('save-all').disabled||busy||!client?.capability?.advanced||!extensions)return;if(!globalThis.confirm(legacy?warning+(client.capability.effects?(document.documentElement?.lang==='ru'?' Новые эффекты заменятся на Per-key (8).':' New effects will become Per-key (8).'):''):'Save ALL current RGB slots, colors, link, system/power settings and current typing statistics to flash? This excludes Vial layout and Bluetooth bonds.'))return;return operation(async()=>{if(extensionsPending||preferencesPending||appliedRevision!==projectRevision)throw new Error('Preview and verify all edited sections first.');const session=client;await session.saveAll(project,preferences,extensions.slots,extensions.system,...(legacy?[true]:[]));if(client!==session)throw new Error('Connection changed.');protectedSnapshot=JSON.stringify(project);protectedPreferences=JSON.stringify(preferences);protectedExtensions=JSON.stringify(extensions);pendingExport=null;session.linkSaved=true;preferencesEdited=false;message(legacy?'RC9.26 ready. Install now without another save.':'All supported settings acknowledged. Verify after power cycling.');});};
 $('export-device').onclick=()=>localAction(()=>{if(!extensions)return;pendingExport=null;download({...deviceBundle(project,preferences,extensions.slots,extensions.system),linkReference:project.platform==='rmk'?presentLink?.export():undefined},`keyboard-${project.platform}-all-settings.json`);pendingExport=captureExport('all');render();message('All-settings backup download started. Confirm downloaded backup after checking the file. It excludes Vial layout, statistics and pairing.');});
 $('apply').onclick = () => sendProject('apply');
 $('preview').onclick = () => sendProject('preview');

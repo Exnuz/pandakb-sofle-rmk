@@ -350,7 +350,7 @@ impl PandaSync {
                 }
                 self.settings = Some(settings);
                 self.pending_settings = Some(SplitMessage::PandaUiSettings {
-                    mode: if mode == 9 && !self.lighting_peer {
+                    mode: if mode>=10 && crate::panda_system::RIGHT_VERSION.load(Relaxed)<0x0926 {5} else if mode == 9 && !self.lighting_peer {
                         8
                     } else {
                         mode

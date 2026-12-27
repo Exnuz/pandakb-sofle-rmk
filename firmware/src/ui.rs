@@ -104,7 +104,12 @@ fn led_frame(mode: u8, bright: u8, layer: u8, tick: u64, status_tick: u64) -> [[
             rmk::panda_lighting::overlays(raw, i, status_tick)
                 .map(|v| (v as u32 * bright.min(100) as u32 * 48 / (255 * 100)) as u8)
         } else {
-            rmk::panda_lighting::color_with_overlay_tick(mode, bright, layer, tick, i, status_tick)
+            let id = if mode >= 10 && env!("CARGO_BIN_NAME") == "right" {
+                i + 36
+            } else {
+                i
+            };
+            rmk::panda_lighting::color_with_overlay_tick(mode, bright, layer, tick, id, status_tick)
         }
     })
 }
@@ -324,6 +329,7 @@ async fn rgb_task(mut spi: spim::Spim<'static>) {
     let mut previous_key = None;
     let mut blend = transition::LayerBlend::new();
     let mut fade = display_update::LinkFade::new();
+    let mut next_frame = Instant::now();
     loop {
         let started = Instant::now();
         let now = started.as_millis() as u32;
@@ -480,7 +486,7 @@ async fn rgb_task(mut spi: spim::Spim<'static>) {
                 || (!connected && plan.brightness > 0)
                 || ripple.1.is_some(),
         );
-        let interval = if matches!(mode, 0 | 1 | 3 | 5)
+        let interval = if matches!(mode, 0 | 1 | 3 | 5 | 10)
             && interval == 100
             && now.wrapping_sub(activity) > 5000
             && !rmk::panda_lighting::LOW_BATTERY.load(Relaxed)
@@ -489,6 +495,20 @@ async fn rgb_task(mut spi: spim::Spim<'static>) {
         } else {
             interval
         };
+        // Preserve the frame clock across input wakeups. A late task skips
+        // missed frames instead of sending a burst to the LEDs.
+        if (11..=16).contains(&mode) && rgb_anim != 2 && plan.brightness > 0 {
+            let period = Duration::from_micros(if plan.eco { 50_000 } else { 33_333 });
+            if next_frame <= started {
+                next_frame = next_frame + period;
+            }
+            if next_frame <= started || next_frame > started + period {
+                next_frame = started + period;
+            }
+            embassy_time::Timer::at(next_frame).await;
+            rmk::panda_lighting::RGB_WAKE.reset();
+            continue;
+        }
         let _ = embassy_time::with_deadline(
             started + Duration::from_millis(interval),
             rmk::panda_lighting::RGB_WAKE.wait(),
@@ -745,7 +765,7 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
                         render::Frame::draw_keyed(&model, &system, tick, cached).hardware()
                     } else {
                         let mut f = render::Frame::new();
-                        f.center("RC9.37", 36, 1);
+                        f.center("RC9.38", 36, 1);
                         f.center(if left { "LEFT" } else { "RIGHT" }, 52, 1);
                         f.hardware()
                     };

@@ -69,6 +69,13 @@ Breathing|Дыхание
 Hue cycle|Смена оттенка
 Per-key|По клавишам
 Reactive|Реактивная
+Gradient|Градиент
+Starlight|Звёздное небо
+Twin Comets|Две кометы
+Aurora|Северное сияние
+Scanner|Сканер
+Rain|Дождь
+Candle|Свеча
 Brightness %|Яркость %
 Brightness|Яркость
 Hue|Оттенок

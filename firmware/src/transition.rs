@@ -249,6 +249,9 @@ pub fn rgb_interval_ms(
     idle: u32,
     transient: bool,
 ) -> u64 {
+    if (11..=16).contains(&mode) && brightness > 0 && animation != 2 {
+        return if eco { 50 } else { 33 };
+    }
     if transient || (brightness > 0 && animation != 2 && matches!(mode, 2 | 6 | 7)) || idle < 2000 {
         if eco { 50 } else { 25 }
     } else {
@@ -257,7 +260,12 @@ pub fn rgb_interval_ms(
 }
 #[test]
 fn static_rgb_sleeps_but_active_effects_and_transitions_remain_smooth() {
-    for mode in [1, 3, 4, 5, 8, 9] {
+    for mode in 11..=16 {
+        assert_eq!(rgb_interval_ms(mode, 50, 0, false, 30000, false), 33);
+        assert_eq!(rgb_interval_ms(mode, 50, 0, true, 30000, false), 50);
+        assert_eq!(rgb_interval_ms(mode, 50, 2, false, 30000, false), 100);
+    }
+    for mode in [1, 3, 4, 5, 8, 9, 10] {
         assert_eq!(rgb_interval_ms(mode, 20, 0, false, 30000, false), 100);
         assert_eq!(rgb_interval_ms(mode, 20, 0, false, 0, false), 25);
         assert_eq!(rgb_interval_ms(mode, 20, 0, false, 30000, true), 25);

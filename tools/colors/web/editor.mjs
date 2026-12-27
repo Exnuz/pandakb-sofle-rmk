@@ -51,7 +51,7 @@ export class ProjectLibrary {
 }
 
 export function validatePreferences(value) {
-  const limits={mode:9,brightness:100,hue:255,saturation:255,speed:255,zone:2,flags:3,timeout:3};
+  const limits={mode:16,brightness:100,hue:255,saturation:255,speed:255,zone:2,flags:3,timeout:3};
   const out={};for(const [key,max] of Object.entries(limits)){if(!Number.isInteger(value?.[key])||value[key]<0||value[key]>max)throw new Error(`Invalid RGB preference: ${key}`);out[key]=value[key];}return out;
 }
 export function profileBundle(project,preferences) {return {format:'pandakb-rgb-profile',version:1,project:validateProject(project),preferences:validatePreferences(preferences),scope:'Palette and active RGB preferences only; excludes Vial layout, other RGB slots, stats and wireless bonds.'};}

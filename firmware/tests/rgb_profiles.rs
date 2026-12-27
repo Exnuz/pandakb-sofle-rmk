@@ -45,7 +45,7 @@ pub fn verify() {
     assert!(light::RGB_WAKE.signaled());
     assert!(light::SPLIT_WAKE.signaled());
     // A Vial slider round-trip must preserve opaque local modes and hidden HSV.
-    for mode in [1, 3, 8, 9] {
+    for mode in [1, 3, 8, 9, 10, 11, 12, 13, 14, 15, 16] {
         light::restore_legacy(mode, 20, 91, 177, 142);
         for byte in [0, 1, 63, 128, 204, 255] {
             vial_brightness(byte);
@@ -109,7 +109,7 @@ pub fn verify() {
 
     // GUIDE over OFF retains the previous non-OFF effect across profile changes
     // and across encode/restore. Every supported effect is tested.
-    for mode in [1, 2, 3, 5, 6, 7, 8] {
+    for mode in [1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] {
         light::restore_legacy(mode, 31, 45, 190, 88);
         light::toggle();
         light::guide_toggle();
@@ -125,6 +125,27 @@ pub fn verify() {
         assert_eq!(menu::RGB.load(Relaxed), 4);
         light::toggle();
         assert_eq!(menu::RGB.load(Relaxed), mode);
+    }
+    for mode in 10..=16 {
+        light::restore_legacy(mode, 50, 24, 255, 170);
+        let mut data = [0; 34];
+        light::snapshot_profiles(&mut data);
+        light::set_mode(3);
+        assert!(light::restore_profiles(&data));
+        assert_eq!(light::export_slots()[0], mode);
+        let frame = |tick| core::array::from_fn::<_, 72, _>(|i| light::raw_color(mode, 0, tick, i));
+        let base = frame(0);
+        assert_eq!(base, frame(0));
+        assert_eq!((1..=90).any(|t| frame(t * 33) != base), mode != 10);
+        assert!(
+            frame(u32::MAX as u64)
+                .iter()
+                .chain(base.iter())
+                .any(|p| *p != [0; 3])
+        );
+        light::legacy_profiles(&mut data);
+        assert!(light::restore_profiles(&data));
+        assert_eq!(light::export_slots()[0], 8);
     }
     // Normal GUIDE -> OFF -> ON also preserves its replaced effect after restart.
     light::restore_legacy(8, 42, 12, 199, 66);

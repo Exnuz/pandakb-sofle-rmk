@@ -77,7 +77,7 @@ impl NorFlash for SharedFlash {
         NorFlash::erase(g.as_mut().unwrap(), from, to).await
     }
 }
-fn snapshot(buf: &mut [u8; 4096], rgb_only: bool) {
+fn snapshot(buf: &mut [u8; 4096], rgb_only: bool, legacy: bool) {
     let mut n = 16;
     for data in [&colors::BASE[..], &colors::BLINK[..], &colors::FLAGS[..]] {
         for v in data {
@@ -101,6 +101,12 @@ fn snapshot(buf: &mut [u8; 4096], rgb_only: bool) {
     light::snapshot_profiles(&mut state);
     if rgb_only {
         SAVED_SETTINGS.lock(|saved| record::retain_system_settings(&mut state, &saved.get()));
+    }
+    if legacy {
+        light::legacy_profiles(&mut state);
+        if buf[n - 6] >= 10 {
+            buf[n - 6] = 8;
+        }
     }
     record::seal_lighting_tail(buf, &state);
     if rgb_only {
@@ -309,7 +315,7 @@ async fn write_lighting(
             if !current() {
                 return false;
             }
-            snapshot(page, rgb_only);
+            snapshot(page, rgb_only, legacy);
             if legacy {
                 record::strip_extra(page);
             }

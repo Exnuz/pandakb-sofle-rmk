@@ -22,8 +22,8 @@ impl HeldBuffer {
 
     /// Push a new held key into the buffer and then sort by the timeout
     pub fn push(&mut self, key: HeldKey) {
-        if let Err(e) = self.keys.push(key) {
-            error!("Held buffer overflowed, cannot save: {:?}", e);
+        if self.keys.push(key).is_err() {
+            error!("Held buffer overflowed");
         }
 
         // Sort the buffer after push
@@ -32,8 +32,8 @@ impl HeldBuffer {
 
     /// Push a new held key into the buffer
     pub fn push_without_sort(&mut self, key: HeldKey) {
-        if let Err(e) = self.keys.push(key) {
-            error!("Held buffer overflowed, cannot save: {:?}", e);
+        if self.keys.push(key).is_err() {
+            error!("Held buffer overflowed");
         }
     }
 

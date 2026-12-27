@@ -17,3 +17,18 @@ test('Simulation respects key zones, Caps and blink without changing the source'
   assert.equal(sampleColor(led,12,0,prefs,900,true),'rgb(1,2,3)');
   assert.equal(sampleColor(led,12,0,prefs,0,true),'rgb(123,0,1)');
 });
+
+test('RC9.38 previews keep the key map intact and animate both halves',()=>{
+ const led={rgb:[123,0,1],blink:[1,2,3],flags:10};
+ for(let mode=10;mode<=16;mode++){
+   const p={mode,brightness:100,zone:0,speed:127,hue:30,saturation:255};
+   for(const base of [0,36]){
+     const frame=t=>Array.from({length:36},(_,i)=>sampleColor(led,i+base,0,p,t)).join('/');
+     const still=frame(0);
+     assert(!still.includes('NaN'));
+     assert.equal(Array.from({length:120},(_,i)=>i*33).some(t=>frame(t)!==still),mode!==10);
+     assert.equal(sampleColor(led,base,0,{...p,zone:1},0),'#111824');
+   }
+ }
+ assert.deepEqual(led,{rgb:[123,0,1],blink:[1,2,3],flags:10});
+});

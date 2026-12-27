@@ -240,7 +240,11 @@ pub fn menu_current_mask(page: u8) -> u16 {
         }
     }
     if page == 22 {
-        if RGB.load(Relaxed) == 9 {
+        let mode = RGB.load(Relaxed);
+        if (10..=16).contains(&mode) {
+            mask |= 1 << (mode - 5);
+        }
+        if mode == 9 {
             mask |= 1;
         }
         if light::CAPS_INDICATOR.load(Relaxed) {
@@ -572,6 +576,10 @@ pub async fn select() {
                 light::LOW_BATTERY.fetch_xor(true, Relaxed);
             }
             4 => open(26),
+            5..=11 => {
+                light::set_mode(choice + 5);
+                open(0);
+            }
             _ => back(),
         },
         28 => {

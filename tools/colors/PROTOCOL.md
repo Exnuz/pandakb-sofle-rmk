@@ -47,7 +47,7 @@ AC response bytes 0–11 are `02 AC 50 43 4F 4C 01 platform role 08 48 01`.
 Platform 1 is QMK and 2 is RMK. Role 0 means hardware-handed QMK and 1 means
 RMK LEFT central, including requests forwarded by RECEIVER. Byte 6 is the
 capabilities version. Byte 11 is the color storage/wire schema identifier.
-All remaining bytes are zero. Legacy echo responses fail this check.
+RMK extensions use bytes 12 through 18 as described below. Unused bytes are zero. Legacy echo responses fail this check.
 
 
 ## Extended nRF interface (marker version 1)
@@ -64,7 +64,11 @@ background writes, effect preview or flash-save retry is performed.
 | `02 AF mode brightness hue saturation speed zone flags timeout` | complete padded request echo; changes RAM only |
 | `02 B0 revision[4]` | echo first 6 bytes only after a successful revision-guarded persistent RGB save |
 
-Preferences limits: mode 0–9, brightness 0–100, hue/saturation/speed 0–255,
+On RC9.38 AC byte 18 reports 17 modes. Zero means legacy support for 10.
+Modes 10 through 16 are Gradient, Starlight, Twin Comets, Aurora, Scanner,
+Rain and Candle. The same range applies to each of the five slots.
+
+Preferences limits: mode 0–9 (0–16 with the RC9.38 capability), brightness 0–100, hue/saturation/speed 0–255,
 zone 0 all / 1 keys / 2 underglow; flags bit 0 Caps and bit 1 low battery;
 timeout 0 auto / 1 20 seconds / 2 5 minutes / 3 never. RGB slot is informational;
 this interface does not switch slots. Versions are firmware-reported numbers,

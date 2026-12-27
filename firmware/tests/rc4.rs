@@ -16,7 +16,8 @@ pub fn verify() {
     assert_eq!(capabilities_reply[15], 1);
     assert_eq!(capabilities_reply[16], 1);
     assert_eq!(capabilities_reply[17], 1);
-    assert!(capabilities_reply[18..].iter().all(|v| *v == 0));
+    assert_eq!(capabilities_reply[18],17);
+    assert!(capabilities_reply[19..].iter().all(|v| *v == 0));
     assert!(panda_reply::matches(
         &capabilities_request,
         &capabilities_reply
@@ -115,7 +116,7 @@ fn verify_extensions() {
     assert_eq!(&old[2..4], &panda_system::VERSION.to_le_bytes());
     let mut prefs = [0; 32];
     prefs[..10].copy_from_slice(&[2, 0xaf, 8, 66, 100, 150, 22, 2, 3, 2]);
-    for (i, bad) in [(2, 10), (3, 101), (7, 3), (8, 4), (9, 4)] {
+    for (i, bad) in [(2, 17), (3, 101), (7, 3), (8, 4), (9, 4)] {
         let mut wrong = prefs;
         wrong[i] = bad;
         assert_eq!(exchange(wrong)[0], 255);
