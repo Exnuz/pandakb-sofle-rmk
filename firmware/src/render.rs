@@ -584,11 +584,11 @@ impl Frame {
         if s.route_progress > 0 {
             self.rect(1, 7, s.route_progress.min(16) as i16, 1, true);
         }
-        for y in [35, 62] {
+        for y in [36, 66] {
             self.rect(1, y, 30, 1, true);
         }
         for i in 0..2 {
-            let y = 11 + i as i16 * 28;
+            let y = 11 + i as i16 * 30;
             let online = i == 0 || s.split_connected || s.wired_active;
             let (side, usb, bat, rgb) = if i == 0 {
                 ("L", m.usb, m.battery, Some(m.brightness))
@@ -709,7 +709,7 @@ impl Frame {
             ["6", "7", "-"]
         };
         for (index, label) in labels.iter().enumerate() {
-            let x = [1, 12, 22][index];
+            let x = [1, 11, 22][index];
             let on = if m.layer < 3 {
                 index as u8 == active
             } else {
@@ -720,9 +720,11 @@ impl Frame {
                         m.layer - 6
                     }
             };
-            self.tile(label, x, 65, [9, 8, 9][index], 11, on);
+            self.tile(label, x, 68, [9, 10, 9][index], 13, on);
         }
-        for (index, label) in ["WIN", "ALT", "CTL", "SFT"].iter().enumerate() {
+        // 30 usable columns = 15 + 1 gap + 14. Compact glyphs leave
+        // a clear pixel on either side of the lettering inside each frame.
+        for (index, label) in ["WiN", "AlT", "CTL", "SfT"].iter().enumerate() {
             let on = match index {
                 0 => m.mods & 0x88 != 0,
                 1 => m.mods & 0x44 != 0,
@@ -732,13 +734,13 @@ impl Frame {
             self.tile(
                 label,
                 1 + (index % 2) as i16 * 16,
-                78 + (index / 2) as i16 * 11,
-                14,
+                82 + (index / 2) as i16 * 10,
+                15 - (index % 2) as i16,
                 9,
                 on,
             );
         }
-        self.tile("CAPS", 1, 100, 30, 9, m.leds & 2 != 0);
+        self.tile("CAPS", 1, 102, 30, 9, m.leds & 2 != 0);
         if versions_differ(s) {
             return;
         }
@@ -754,7 +756,7 @@ impl Frame {
                 7 => "MOUSE",
                 _ => "LAYER?",
             },
-            111,
+            112,
             1,
         );
     }
@@ -1019,7 +1021,7 @@ impl Frame {
             && (left || ((s.split_connected || s.control_ready) && !statistics::award_active(s)))
         {
             if left && s.diagnostics.screen() != 2 {
-                f.center("VER!", 111, 1);
+                f.center("VER!", 112, 1);
             } else {
                 f.badge("VER!", 105, true);
             }

@@ -1,4 +1,4 @@
-//! Standalone tests/preview of the actual RC9.39 renderer, without USB/BLE devices.
+//! Standalone tests/preview of the actual RC9.40 renderer, without USB/BLE devices.
 #![allow(dead_code, unexpected_cfgs)]
 extern crate self as embassy_time;
 pub struct Instant;
@@ -758,7 +758,7 @@ fn export_actual_framebuffer_preview() {
         examples.push((label, s, 0, 0, page, 100));
     }
     let mut html = String::from(
-        "<!doctype html><meta charset='utf-8'><title>RC9.39 actual framebuffer preview</title><style>body{background:#121720;color:#e8f1fa;font:14px system-ui;margin:28px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}.card{background:#1d2633;border-radius:12px;padding:12px}.pair{display:flex;gap:22px;justify-content:center}svg{width:96px;height:384px;border:6px solid #060a10;image-rendering:pixelated}h2{font-size:14px}</style><h1>RC9.39 · actual Rust framebuffer</h1><p>Top left shows the key path between halves (TRRS, BLE, or --). Bottom shows the host. HOST? means RIGHT awaits fresh status. Q is wire quality. MS is round-trip time in milliseconds. TR and BT count presses delivered by each path, ER counts errors. Default graph shows 15 × 4-second bars. Logical 32×128 view; hardware rotation is tested separately. No hardware connected.</p><div class='grid'>",
+        "<!doctype html><meta charset='utf-8'><title>RC9.40 actual framebuffer preview</title><style>body{background:#121720;color:#e8f1fa;font:14px system-ui;margin:28px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}.card{background:#1d2633;border-radius:12px;padding:12px}.pair{display:flex;gap:22px;justify-content:center}svg{width:96px;height:384px;border:6px solid #060a10;image-rendering:pixelated}h2{font-size:14px}</style><h1>RC9.40 · actual Rust framebuffer</h1><p>Top left shows the key path between halves (TRRS, BLE, or --). Bottom shows the host. HOST? means RIGHT awaits fresh status. Q is wire quality. MS is round-trip time in milliseconds. TR and BT count presses delivered by each path, ER counts errors. Default graph shows 15 × 4-second bars. Logical 32×128 view; hardware rotation is tested separately. No hardware connected.</p><div class='grid'>",
     );
     for (label, screen, event, page) in [
         ("Panda · cable connected", 0, 7, 0),
@@ -1295,6 +1295,52 @@ fn benchmark_left_frames() {
 }
 
 #[test]
+fn left_grid_has_single_pixel_gutters_and_clear_modifier_insets() {
+    let mut m = model(&[0; 30]);
+    let mut s = settings();
+    s.diagnostics = sample_diagnostics(1);
+    for layer in 0..8 {
+        m.layer = layer;
+        for mods in [0, 0x55, 0xaa, 255] {
+            m.mods = mods;
+            let f = Frame::draw_with_system(true, &m, &s, 0);
+            for y in [67, 81, 91, 101, 111, 117, 127] {
+                assert!(!region(&f, 0, y, 32, 1).contains(&true));
+            }
+            for y in [68, 80] {
+                for x in 0..32 {
+                    assert_eq!(pixel(&f, x, y), !matches!(x, 0 | 10 | 21 | 31));
+                }
+            }
+            for (x, y, w, mask) in [
+                (1, 82, 15, 0x88),
+                (17, 82, 14, 0x44),
+                (1, 92, 15, 0x11),
+                (17, 92, 14, 0x22),
+            ] {
+                let on = mods & mask != 0;
+                for row in y..y + 9 {
+                    for edge in [x, x + w - 1] {
+                        assert!(pixel(&f, edge, row));
+                    }
+                    for gap in [x - 1, x + w] {
+                        assert!(!pixel(&f, gap, row));
+                    }
+                }
+                for row in y + 1..y + 8 {
+                    for col in x + 1..x + w - 1 {
+                        if row == y + 1 || row == y + 7 || col == x + 1 || col == x + w - 2 {
+                            assert_eq!(pixel(&f, col, row), on);
+                        }
+                    }
+                }
+                assert!(region(&f, x + 2, y + 2, w - 4, 5).contains(&!on));
+            }
+        }
+    }
+}
+
+#[test]
 fn compact_is_independent_of_wpm_and_tracks_actual_light_and_usb() {
     let hist = [0; 30];
     let mut m = model(&hist);
@@ -1316,7 +1362,7 @@ fn compact_is_independent_of_wpm_and_tracks_actual_light_and_usb() {
         region(&original, 16, 27, 15, 5),
         region(&expected, 16, 27, 15, 5)
     );
-    for y in [63, 64, 76, 77, 87, 88, 98, 99, 109, 110, 116, 117, 127] {
+    for y in [67, 81, 91, 101, 111, 117, 127] {
         assert!(!region(&original, 0, y, 32, 1).contains(&true));
     }
     for x in [0, 31] {
@@ -1325,16 +1371,16 @@ fn compact_is_independent_of_wpm_and_tracks_actual_light_and_usb() {
     let mut changed = s;
     changed.diagnostics.right_rgb = Some(100);
     assert_ne!(key, frame_key(true, &m, &changed, 0));
-    expected.text("100%", 16, 55, 1, true);
+    expected.text("100%", 16, 57, 1, true);
     assert_eq!(
         region(
             &Frame::draw_with_system(true, &m, &changed, 0),
             16,
-            55,
+            57,
             15,
             5
         ),
-        region(&expected, 16, 55, 15, 5)
+        region(&expected, 16, 57, 15, 5)
     );
     changed.diagnostics.mode = 2;
     assert_ne!(frame_key(true, &m, &changed, 0), key);
@@ -1382,18 +1428,18 @@ fn compact_differentiates_disconnected_wired_and_missing_measurement() {
     let frame = |s: &SystemModel| Frame::draw_with_system(true, &m, s, 0);
     let off = frame(&s);
     let mut expected = Frame::new();
-    expected.text("OFF", 20, 47, 1, true);
+    expected.text("OFF", 20, 49, 1, true);
     assert_eq!(
-        region(&off, 16, 47, 15, 5),
-        region(&expected, 16, 47, 15, 5)
+        region(&off, 16, 49, 15, 5),
+        region(&expected, 16, 49, 15, 5)
     );
     s.wired_active = true;
     let unknown = frame(&s);
-    assert_ne!(region(&off, 16, 47, 15, 5), region(&unknown, 16, 47, 15, 5));
+    assert_ne!(region(&off, 16, 49, 15, 5), region(&unknown, 16, 49, 15, 5));
     s.right_battery = Some(89);
     assert_ne!(
-        region(&unknown, 16, 47, 15, 5),
-        region(&frame(&s), 16, 47, 15, 5)
+        region(&unknown, 16, 49, 15, 5),
+        region(&frame(&s), 16, 49, 15, 5)
     );
 }
 
