@@ -81,6 +81,62 @@ pub fn power_plan(
         shift,
     }
 }
+/// Link changes are independent of keyboard host or RGB animation speed.
+#[derive(Default)]
+pub struct RouteNotice {
+    previous: Option<u8>,
+    start: Option<u32>,
+}
+impl RouteNotice {
+    pub fn update(
+        &mut self,
+        now: u32,
+        ble: bool,
+        wire: bool,
+        duration: u32,
+        still: bool,
+    ) -> (u8, u8) {
+        let path = if wire {
+            2
+        } else if ble {
+            1
+        } else {
+            0
+        };
+        if self.previous.replace(path).is_some_and(|old| old != path) {
+            self.start = Some(now);
+        }
+        let Some(at) = self.start else { return (0, 0) };
+        let elapsed = now.wrapping_sub(at);
+        if elapsed >= duration {
+            self.start = None;
+            return (0, 0);
+        }
+        let progress = if still {
+            16
+        } else {
+            16 - (u64::from(elapsed) * 16 / u64::from(duration)) as u8
+        };
+        (
+            match path {
+                2 => 7,
+                1 => 8,
+                _ => 9,
+            },
+            progress,
+        )
+    }
+}
+
+/// Apply a shared sleep policy without raising the local brightness ceiling.
+pub fn capped_brightness(value: u8, local_mode: u8, usb: bool) -> u8 {
+    let ceiling = match local_mode {
+        1 => 20,
+        0 if !usb => 50,
+        _ => 100,
+    };
+    value.min(ceiling)
+}
 pub fn animation_tick(tick: u32, animation: u8, _eco: bool) -> u64 {
     // USB presence may differ between halves. Never derive effect time from it.
     match animation {
@@ -161,6 +217,11 @@ impl SmoothWpm {
             target: 0,
             changed: 0,
         }
+    }
+    pub fn snap(&mut self, value: u16, now: u64) {
+        self.start = value;
+        self.target = value;
+        self.changed = now;
     }
     pub fn value(&self, now: u64) -> u16 {
         let elapsed = now.saturating_sub(self.changed).min(200) as i64;

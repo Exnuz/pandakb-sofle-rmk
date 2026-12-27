@@ -15,6 +15,7 @@ fn duration() -> u32 {
 pub const ACTIVE_MS: u32 = 5000;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Progress {
+    pub link: [u8; 11],
     pub options: [u8; 16],
     pub left_keys: u32,
     pub right_keys: u32,
@@ -130,6 +131,7 @@ impl State {
         Self {
             fingers: [0; 10],
             progress: Progress {
+                link: [0; 11],
                 options: [0; 16],
                 left_keys: 0,
                 right_keys: 0,
@@ -178,6 +180,7 @@ impl State {
             lifetime_secs: progress.lifetime_secs.saturating_add(self.active_secs),
             best: progress.best.max(self.progress.best),
             achievements: progress.achievements | self.progress.achievements,
+            link: progress.link,
             options: progress.options,
             page: progress.page.min(7),
             left_keys: progress.left_keys.saturating_add(self.progress.left_keys),
@@ -189,9 +192,11 @@ impl State {
     }
     pub fn reset(&mut self, now: u32) {
         let revision = self.revision.wrapping_add(1);
+        let link = self.progress.link;
         let options = self.progress.options;
         let rate = self.progress.gesture_rate;
         *self = Self::new();
+        self.progress.link = link;
         self.progress.options = options;
         self.progress.gesture_rate = rate;
         self.last_tick = now;

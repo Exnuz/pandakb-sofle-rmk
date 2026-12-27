@@ -2,8 +2,15 @@
 //! share an edge counter, not independent streams of presses and releases.
 use heapless::Deque;
 
-const MASK: u32 = (1 << 30) - 1;
-pub const TIMEOUT: u64 = 64;
+// Bits 30 and 31 represent the two directions of RIGHT's one EC11.
+// A valid snapshot cannot hold both directions simultaneously.
+pub const TIMEOUT: u64 = 100;
+pub fn valid(mask: u32) -> bool {
+    mask >> 30 != 3
+}
+pub fn acknowledged(seq: u16, ack: u16) -> bool {
+    ack.wrapping_sub(seq) < 0x8000
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Frame {
@@ -36,7 +43,12 @@ impl Source {
     }
     pub fn update(&mut self, row: u8, col: u8, pressed: bool) -> Frame {
         if row < 5 && col < 6 {
-            let id = row * 6 + col;
+            return self.update_id(row * 6 + col, pressed);
+        }
+        self.frame
+    }
+    pub fn update_id(&mut self, id: u8, pressed: bool) -> Frame {
+        if id < 32 {
             let bit = 1 << id;
             if (self.frame.held & bit != 0) != pressed {
                 self.frame.held ^= bit;
@@ -59,6 +71,8 @@ pub struct Router {
     pub cookie: u16,
     pub ble: bool,
     pub wire_count: u16,
+    pub radio_count: u16,
+    pub route: u8,
     frame: Frame,
     last: Option<u64>,
     gap_since: Option<u64>,
@@ -73,6 +87,8 @@ impl Router {
             cookie: 0,
             ble: false,
             wire_count: 0,
+            radio_count: 0,
+            route: 0,
             frame: Frame { seq: 0, held: 0 },
             last: None,
             gap_since: None,
@@ -105,11 +121,29 @@ impl Router {
     }
     // Suppress a replayed offline tap if this same physical edge (or a
     // newer one) already arrived through TRRS during the BLE outage.
+    pub fn discover(&mut self, cookie: u16, now: u64) {
+        self.tick(now);
+        if cookie != 0 && !self.ble && !self.active(now) && cookie != self.cookie {
+            self.last = None;
+            self.qualified = false;
+            self.cookie = cookie;
+        }
+    }
+    pub fn disable_wire(&mut self, now: u64) {
+        self.last = None;
+        self.qualified = false;
+        self.tick(now);
+        if !self.ble {
+            self.cookie = 0;
+        }
+    }
     pub fn already_seen(&self, cookie: u16, snap: Frame) -> bool {
-        cookie != 0 && cookie == self.cookie && self.frame.seq.wrapping_sub(snap.seq) < 0x8000
+        cookie != 0
+            && cookie == self.cookie
+            && acknowledged(snap.seq.wrapping_sub(1), self.frame.seq)
     }
     pub fn hello(&mut self, cookie: u16, snap: Frame, now: u64) {
-        if cookie == 0 || snap.held & !MASK != 0 {
+        if cookie == 0 || !valid(snap.held) {
             return;
         }
         self.tick(now);
@@ -130,7 +164,7 @@ impl Router {
         self.frame.seq = snap.seq;
     }
     pub fn radio(&mut self, snap: Frame) {
-        if !self.ble || snap.held & !MASK != 0 {
+        if !self.ble || !valid(snap.held) {
             return;
         }
         let delta = snap.seq.wrapping_sub(self.frame.seq);
@@ -146,9 +180,41 @@ impl Router {
         }
         self.frame.seq = snap.seq;
     }
+    /// A periodic full snapshot repairs a dropped last release, and can
+    /// reconstruct up to three missing edges in exact order after overflow.
+    pub fn radio_history(&mut self, snap: Frame, history: [u8; 3]) {
+        if !self.ble || !valid(snap.held) {
+            return;
+        }
+        let n = snap.seq.wrapping_sub(self.frame.seq) as usize;
+        if n == 0 || n >= 0x8000 {
+            return;
+        }
+        if n <= 3 {
+            let mut mask = self.frame.held;
+            for &id in history[..n].iter().rev() {
+                if id >= 32 {
+                    return;
+                }
+                mask ^= 1 << id;
+                if !valid(mask) {
+                    return;
+                }
+            }
+            if mask != snap.held {
+                return;
+            }
+            for &id in history[..n].iter().rev() {
+                self.toggle(id, false, false);
+            }
+            self.frame.seq = snap.seq;
+        } else {
+            self.radio(snap);
+        }
+    }
     pub fn wire(&mut self, now: u64, cookie: u16, snap: Frame, history: [u8; 3]) -> bool {
         self.tick(now);
-        if cookie == 0 || cookie != self.cookie || snap.held & !MASK != 0 {
+        if cookie == 0 || cookie != self.cookie || !valid(snap.held) {
             return false;
         }
         let delta = snap.seq.wrapping_sub(self.frame.seq);
@@ -158,11 +224,14 @@ impl Router {
         let n = delta as usize;
         if self.synced && n <= 3 {
             let mut check = self.frame.held;
-            for &id in &history[..n] {
-                if id >= 30 {
+            for &id in history[..n].iter().rev() {
+                if id >= 32 {
                     return false;
                 }
                 check ^= 1 << id;
+                if !valid(check) {
+                    return false;
+                }
             }
             if check != snap.held {
                 return false;
@@ -182,7 +251,9 @@ impl Router {
                 // reconstruction. Never defer held-state repair indefinitely.
                 let first = *self.gap_since.get_or_insert(now);
                 if now.saturating_sub(first) < 32 {
-                    return true;
+                    // Carrier is healthy, but these edges are not committed.
+                    // Do not ACK them or the preferred-wire peer may drop its BLE copy.
+                    return false;
                 }
             }
             self.reconcile(snap.held);
@@ -208,7 +279,13 @@ impl Router {
     fn toggle(&mut self, id: u8, recovery: bool, wire: bool) {
         self.frame.held ^= 1 << id;
         let down = self.frame.held & (1 << id) != 0;
-        if wire && down {
+        if !recovery && down {
+            self.route = if wire { 2 } else { 1 };
+            if id < 30 && !wire {
+                self.radio_count = self.radio_count.wrapping_add(1);
+            }
+        }
+        if wire && down && id < 30 {
             self.wire_count = self.wire_count.wrapping_add(1);
         }
         if self
@@ -224,7 +301,7 @@ impl Router {
             let goal = self.frame.held;
             self.queue.clear();
             self.frame.held = self.delivered;
-            self.reconcile(goal); // At most 30 edges into a fresh 64-entry queue.
+            self.reconcile(goal); // At most 32 edges into a fresh 64-entry queue.
         }
     }
     pub fn pop(&mut self) -> Option<Edge> {

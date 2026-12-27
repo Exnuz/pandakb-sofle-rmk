@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-const version='sofle-colors-0.5-914'.replace(/[^a-z0-9.-]/g,'');
-const assets=['index.html','app.mjs','protocol.mjs','board-map.json','editor.mjs','extended.mjs','i18n.mjs','previews.mjs','oled.mjs','legacy.mjs','drafts.mjs','style.css','pwa.js','manifest.webmanifest','icon-192.png','icon-512.png'];
+const version='sofle-colors-0.6-920'.replace(/[^a-z0-9.-]/g,'');
+const assets=['index.html','app.mjs','link.mjs','protocol.mjs','board-map.json','editor.mjs','extended.mjs','i18n.mjs','previews.mjs','oled.mjs','legacy.mjs','drafts.mjs','style.css','pwa.js','manifest.webmanifest','icon-192.png','icon-512.png'];
 self.addEventListener('install',event=>event.waitUntil(caches.open(version).then(cache=>cache.addAll(assets))));
 self.addEventListener('activate',event=>event.waitUntil((async()=>{
   for(const name of await caches.keys())if(name.startsWith('sofle-colors-')&&name!==version)await caches.delete(name);

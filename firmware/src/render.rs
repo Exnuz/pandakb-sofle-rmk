@@ -7,6 +7,7 @@ use super::types::{
     connection::{ConnectionStatus, ConnectionType},
 };
 use core::fmt::Write;
+#[cfg(not(feature = "no-pet"))]
 #[path = "render_pet.rs"]
 mod companion;
 #[path = "render_stats.rs"]
@@ -141,6 +142,12 @@ pub struct Model<'a> {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SystemModel {
+    pub diagnostics: Diagnostics,
+    /// 0 = settled, 1..=16 is the remaining sweep across the link name.
+    pub route_progress: u8,
+    /// 0 use validated link, 1 BLE, 2 TRRS for the most recent key.
+    pub key_route: u8,
+    pub control_ready: bool,
     pub stats: Stats,
     pub journal: [u32; 2],
     pub version: u16,
@@ -158,7 +165,7 @@ pub struct SystemModel {
     pub test_row: u8,
     pub test_col: u8,
     pub test_encoder: u8,
-    /// BLE availability determines whether RIGHT has current host/telemetry state.
+    /// BLE transport. RIGHT only declares readiness after fresh telemetry.
     pub split_connected: bool,
     /// Validated inter-half key transport, independent of the host connection.
     pub wired_active: bool,
@@ -168,9 +175,36 @@ pub struct SystemModel {
     pub dirty: bool,
     pub saved: bool,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Diagnostics {
+    pub screen: u8,
+    pub mode: u8,
+    pub quality: u8,
+    pub rtt_tenth_ms: u16,
+    pub errors: u16,
+    pub fault: u8,
+    pub wire_presses: u16,
+    pub ble_presses: u16,
+    pub mv: [u16; 2],
+    pub usb: [bool; 2],
+    pub shared: bool,
+}
+impl Diagnostics {
+    fn screen(&self) -> u8 {
+        if cfg!(feature = "no-pet") {
+            self.screen.max(1)
+        } else {
+            self.screen
+        }
+    }
+}
 impl Default for SystemModel {
     fn default() -> Self {
         Self {
+            diagnostics: Diagnostics::default(),
+            route_progress: 0,
+            key_route: 0,
+            control_ready: false,
             stats: Stats::default(),
             journal: [0; 2],
             version: super::system::VERSION,
@@ -221,6 +255,7 @@ pub struct FrameKey {
     values: [u16; 12],
     system: SystemModel,
     history: [u8; 30],
+    #[cfg(not(feature = "no-pet"))]
     pose: companion::Pose,
     phases: [u16; 4],
 }
@@ -268,11 +303,13 @@ pub fn frame_key(left: bool, m: &Model, s: &SystemModel, tick: u64) -> FrameKey 
     let mut significant = *s;
     significant.stats = Stats::default();
     if m.page == 0 {
-        // Menu state and remote battery readings do not change the home screen.
+        // Compact home alone displays the remote battery estimate.
         significant.current = 0;
         significant.saved = false;
         significant.dirty = false;
-        significant.right_battery = None;
+        if !(left && s.diagnostics.screen() == 1) {
+            significant.right_battery = None;
+        }
         significant.journal = [0; 2];
         significant.test_count = 0;
         significant.test_row = 255;
@@ -286,7 +323,24 @@ pub fn frame_key(left: bool, m: &Model, s: &SystemModel, tick: u64) -> FrameKey 
     if m.page == 16 {
         significant.stats.total = s.stats.total;
     }
-    let telemetry = m.page == 0 && !left && s.split_connected;
+    let screen = if left && m.page == 0 {
+        s.diagnostics.screen()
+    } else {
+        0
+    };
+    if screen == 0 && m.page != 7 {
+        significant.diagnostics = Diagnostics::default();
+    } else if screen == 1 {
+        significant.diagnostics = Diagnostics {
+            screen,
+            usb: s.diagnostics.usb,
+            ..Default::default()
+        };
+    } else if screen == 2 {
+        significant.diagnostics.usb = [false; 2];
+    }
+    let show_tiles = left && m.page == 0 && screen != 2;
+    let telemetry = m.page == 0 && !left && (s.split_connected || s.control_ready);
     let award = telemetry && statistics::award_active(s);
     let speed = telemetry && !award && s.stats.page == 0;
     if telemetry {
@@ -337,34 +391,27 @@ pub fn frame_key(left: bool, m: &Model, s: &SystemModel, tick: u64) -> FrameKey 
     FrameKey {
         left,
         values: [
-            if speed { m.wpm } else { 0 },
-            if left && m.page == 0 {
-                m.layer as u16
-            } else {
-                0
-            },
-            if left && m.page == 0 {
-                m.mods as u16
-            } else {
-                0
-            },
-            if left && m.page == 0 {
-                m.leds as u16
-            } else {
-                0
-            },
+            if speed || screen == 1 { m.wpm } else { 0 },
+            if show_tiles { m.layer as u16 } else { 0 },
+            if show_tiles { m.mods as u16 } else { 0 },
+            if show_tiles { m.leds as u16 } else { 0 },
             m.battery.map_or(255, |v| v as u16),
             m.usb as u16,
             m.mode as u16,
             m.link as u16,
             m.page as u16,
             if m.page != 0 { m.selection as u16 } else { 0 },
-            if m.page == 3 { m.brightness as u16 } else { 0 },
+            if m.page == 3 || screen == 1 {
+                m.brightness as u16
+            } else {
+                0
+            },
             0,
         ],
         system: significant,
         history: if speed { *m.history } else { [0; 30] },
-        pose: if left && m.page == 0 {
+        #[cfg(not(feature = "no-pet"))]
+        pose: if left && m.page == 0 && screen == 0 {
             companion::pose(m, s, tick)
         } else {
             companion::Pose::default()
@@ -476,7 +523,7 @@ impl Frame {
     }
     fn header(&mut self, m: &Model, s: &SystemModel) {
         // TRRS and 100% each occupy 15 pixels. Keep columns 15 and 16 clear.
-        let route = if s.wired_active {
+        let route = if s.wired_active && !(s.key_route == 1 && s.split_connected) {
             "TRRS"
         } else if s.split_connected {
             "BLE"
@@ -484,6 +531,9 @@ impl Frame {
             "--"
         };
         self.text(route, 0, 1, 1, true);
+        if s.route_progress > 0 {
+            self.rect(0, 7, s.route_progress.min(16) as i16, 1, true);
+        }
         let mut text = heapless::String::<5>::new();
         if let Some(value) = m.battery {
             write!(text, "{}%", value.min(100)).ok();
@@ -492,8 +542,124 @@ impl Frame {
         }
         self.text(&text, 32 - Self::text_width(&text, 1), 1, 1, true);
     }
+    fn pair(&mut self, label: &str, value: &str, y: i16) {
+        debug_assert!(Self::text_width(label, 1) + Self::text_width(value, 1) < 32);
+        self.text(label, 0, y, 1, true);
+        self.text(value, 32 - Self::text_width(value, 1), y, 1, true);
+    }
+    fn voltage(&mut self, side: &str, mv: u16, y: i16) {
+        let mut text = heapless::String::<10>::new();
+        if (1000..=9999).contains(&mv) {
+            let cv = (mv + 5) / 10;
+            write!(text, "{}.{:02}V", cv / 100, cv % 100).ok();
+        } else {
+            text.push_str("--").ok();
+        }
+        self.pair(side, &text, y);
+    }
+    fn compact(&mut self, m: &Model, s: &SystemModel) {
+        let d = s.diagnostics;
+        let mut text = heapless::String::<10>::new();
+        write!(text, "{}", m.wpm.min(999)).ok();
+        self.pair("WPM", &text, 12);
+        text.clear();
+        write!(text, "{}%", m.brightness.min(100)).ok();
+        self.pair("RGB", &text, 21);
+        self.rect(0, 29, 32, 1, true);
+        text.clear();
+        if let Some(v) = s.right_battery {
+            write!(text, "{}%", v.min(100)).ok();
+        } else {
+            text.push_str("--").ok();
+        }
+        self.pair("R", &text, 34);
+        self.pair(
+            "VBUS",
+            match d.usb {
+                [true, true] => "L+R",
+                [true, false] => "L",
+                [false, true] => "R",
+                _ => "--",
+            },
+            43,
+        );
+        self.rect(0, 53, 32, 1, true);
+    }
+    fn diagnostic(&mut self, s: &SystemModel) {
+        let d = s.diagnostics;
+        self.badge(
+            match d.mode {
+                1 => "BLE",
+                2 => "WIRE",
+                _ => "AUTO",
+            },
+            11,
+            true,
+        );
+        let mut t = heapless::String::<12>::new();
+        if d.quality <= 100 {
+            write!(t, "{}%", d.quality).ok();
+        } else {
+            t.push_str("--").ok();
+        }
+        self.pair("Q", &t, 24);
+        t.clear();
+        if d.rtt_tenth_ms != 0 {
+            let v = d.rtt_tenth_ms.min(999);
+            write!(t, "{}.{}", v / 10, v % 10).ok();
+        } else {
+            t.push_str("--").ok();
+        }
+        self.pair("MS", &t, 33);
+        self.rect(0, 41, 32, 1, true);
+        for (i, (label, value)) in [
+            ("TR", d.wire_presses),
+            ("BT", d.ble_presses),
+            ("ER", d.errors),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            t.clear();
+            write!(t, "{}", value).ok();
+            self.pair(label, &t, 46 + i as i16 * 9);
+        }
+        self.rect(0, 72, 32, 1, true);
+        self.voltage("L", d.mv[0], 76);
+        self.voltage("R", d.mv[1], 85);
+        if d.fault != 0 {
+            t.clear();
+            write!(t, "ERR {}", d.fault).ok();
+            self.badge(&t, 95, true);
+        } else {
+            self.center(if d.shared { "SHARED" } else { "LOCAL" }, 96, 1);
+        }
+        self.center(
+            if s.wired_active && s.split_connected {
+                "TR + BT"
+            } else if s.wired_active {
+                "TRRS"
+            } else if s.split_connected {
+                "BLE"
+            } else {
+                "NO LINK"
+            },
+            108,
+            1,
+        );
+    }
     fn home_left(&mut self, m: &Model, s: &SystemModel, tick: u64) {
-        companion::draw(self, companion::pose(m, s, tick));
+        match s.diagnostics.screen() {
+            2 => {
+                self.diagnostic(s);
+                return;
+            }
+            1 => self.compact(m, s),
+            #[cfg(not(feature = "no-pet"))]
+            _ => companion::draw(self, companion::pose(m, s, tick)),
+            #[cfg(feature = "no-pet")]
+            _ => self.compact(m, s),
+        }
         let active = match m.layer {
             0 => 1,
             1 => 0,
@@ -637,6 +803,7 @@ impl Frame {
         match m.page {
             16 => {
                 let selected = m.selection.min(7);
+                #[cfg(not(feature = "no-pet"))]
                 if selected < 7 {
                     companion::preview(self, selected, tick);
                 }
@@ -687,22 +854,34 @@ impl Frame {
                 return;
             }
             7 => {
-                self.center("LEFT", 43, 1);
+                self.pair("L", if s.diagnostics.usb[0] { "USB" } else { "-" }, 30);
                 let mut text = heapless::String::<5>::new();
                 if let Some(value) = m.battery {
                     write!(text, "{}%", value.min(100)).ok();
                 } else {
                     text.push_str("--%").ok();
                 }
-                self.center(&text, 54, 2);
-                self.center("RIGHT", 77, 1);
+                self.center(&text, 40, 2);
+                self.voltage("L", s.diagnostics.mv[0], 54);
+                self.rect(0, 63, 32, 1, true);
+                self.pair("R", if s.diagnostics.usb[1] { "USB" } else { "-" }, 68);
                 text.clear();
                 if let Some(value) = s.right_battery {
                     write!(text, "{}%", value.min(100)).ok();
                 } else {
                     text.push_str("--%").ok();
                 }
-                self.center(&text, 88, 2);
+                self.center(&text, 78, 2);
+                self.voltage("R", s.diagnostics.mv[1], 92);
+                self.center(
+                    if s.diagnostics.shared {
+                        "SHARED"
+                    } else {
+                        "EST."
+                    },
+                    102,
+                    1,
+                );
                 self.center("BACK", 111, 1);
                 return;
             }
@@ -773,25 +952,25 @@ impl Frame {
             f.menu(m, s, tick);
         } else if left {
             f.home_left(m, s, tick);
-        } else if s.split_connected {
+        } else if s.split_connected || s.control_ready {
             statistics::draw(&mut f, m, s);
         } else {
-            // Telemetry and host status arrive via BLE even while key data use TRRS.
+            // A valid key path may precede the matching control snapshot.
             // Never display an old WPM, level or award as if it were current.
             f.badge("KEYS", 18, s.wired_active);
             f.center(if s.wired_active { "ON" } else { "OFF" }, 35, 2);
             f.rect(2, 60, 28, 1, true);
-            f.center("NO BLE", 74, 1);
+            f.center("WAIT", 74, 1);
             f.center("NO SYNC", 87, 1);
         }
         if m.page == 0
             && versions_differ(s)
-            && (left || (s.split_connected && !statistics::award_active(s)))
+            && (left || ((s.split_connected || s.control_ready) && !statistics::award_active(s)))
         {
             f.badge("VER!", 105, true);
         }
-        if !left && !s.split_connected {
-            // Wired input can remain live without a BLE host-status feed.
+        if !left && !s.split_connected && !s.control_ready {
+            // Wired input can remain live without a current host-status feed.
             f.badge(if s.wired_active { "HOST?" } else { "NO LEFT" }, 117, false);
         } else if m.page != 0 && s.dirty {
             f.badge("UNSAVED", 117, true);

@@ -311,6 +311,7 @@ where
 
     async fn read_event(&mut self) -> Self::Event {
         loop {
+            let scan_started = embassy_time::Instant::now();
             let (out_idx_start, in_idx_start) = self.scan_pos;
 
             // Scan matrix and send report
@@ -351,6 +352,7 @@ where
                         if let Some(out_pin) = self.get_output_pins_mut().get_mut(out_idx) {
                             out_pin.set_low().ok();
                         }
+                        crate::panda_link::scan(scan_started.elapsed().as_micros(), true);
                         crate::diagnostic_key((row_idx+ROW_OFFSET) as u8,(col_idx+COL_OFFSET) as u8,self.key_states[col_idx][row_idx].pressed);
                         return KeyboardEvent::key(
                             (row_idx + ROW_OFFSET) as u8,
@@ -372,6 +374,7 @@ where
                 }
             }
 
+            crate::panda_link::scan(scan_started.elapsed().as_micros(), false);
             #[cfg(feature = "async_matrix")]
             {
                 if !self.rescan_needed {

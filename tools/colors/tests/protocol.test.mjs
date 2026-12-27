@@ -607,3 +607,29 @@ test('RC9.14 diagnostics distinguish active TRRS from presses received first by 
  await colors.statusRequest();
  assert.deepEqual(colors.getDiagnostics().firmwareStatus.splitLink,{ble:true,trrs:true,wireFirstPresses:4660});
 });
+
+test('RC9.20 link settings require a matching readback and reject stale save',async()=>{
+ class LinkDevice extends AdvancedDevice {
+  config=[0,0,0,100,100,100,100,0,0,1,1];
+  emit(r){if(r[1]===0xac)r[15]=1;super.emit(r);}
+  async sendReport(id,request){
+   const r=request.slice(),op=r[1];
+   if(op<182||op>185)return super.sendReport(id,request);
+   if(op===182)r.set([...this.config,this.sysRevision,0,1],2);
+   if(op===183){assert.equal(r[13],this.sysRevision++);this.config=Array.from(r.slice(2,13));}
+   if(op>=184)r[2]=1;
+   this.emit(r);
+  }
+ }
+ const device=new LinkDevice(),c=new Colors(new Transport(device),'rmk');
+ await c.identify();
+ assert.equal(c.linkStats.mvRight,null);
+ const next=[2,2,1,100,80,100,100,1,2,1,1];
+ await assert.rejects(c.previewLink([...next,0]));
+ await c.previewLink(next);
+ assert.deepEqual(c.linkSettings,next);
+ const save=()=>c.saveAll(newProject('rmk'),c.statusSnapshot.preferences,c.slotsSnapshot,c.systemSnapshot);
+ await save();assert.equal(c.linkUnsaved,false);
+ device.config[0]=1;await assert.rejects(save(),/link settings/);
+ assert.equal(device.persisted,1);
+});

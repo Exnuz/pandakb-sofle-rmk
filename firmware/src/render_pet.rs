@@ -63,7 +63,20 @@ pub(super) fn pose(m: &Model, s: &SystemModel, tick: u64) -> Pose {
     let paws = s.stats.paws & 3;
     let mut gesture = 0;
     let mut gesture_phase = 0;
-    if (1..=6).contains(&s.stats.event) && s.stats.event_ms < 1600 {
+    if (7..=9).contains(&s.stats.event) && s.stats.event_ms < 1600 {
+        gesture = if s.stats.event == 7 {
+            20
+        } else if s.stats.event == 8 {
+            21
+        } else {
+            7
+        };
+        gesture_phase = if still {
+            4
+        } else {
+            (s.stats.event_ms / 160) as u8
+        };
+    } else if (1..=6).contains(&s.stats.event) && s.stats.event_ms < 1600 {
         gesture = 9 + s.stats.event;
         gesture_phase = if still {
             4
@@ -151,7 +164,7 @@ pub(super) fn pose(m: &Model, s: &SystemModel, tick: u64) -> Pose {
             || gesture == 16
             || gesture == 15 && gesture_phase < 2,
         caps: m.leds & 2 != 0,
-        surprised: s.stats.action == 2 && s.stats.action_ms < 400 || gesture == 7,
+        surprised: s.stats.action == 2 && s.stats.action_ms < 400 || matches!(gesture, 7 | 21),
         look,
         paws,
         gear: if gear_unlocked(s.stats.gear, s.stats.total) {
@@ -409,7 +422,7 @@ pub(super) fn draw(f: &mut Frame, p: Pose) {
         let down = paws & (1 << i) != 0;
         let (px, py) = if down {
             (9 + i * 14, 51)
-        } else if matches!(p.gesture, 6 | 9 | 13 | 14) && i == 1 {
+        } else if matches!(p.gesture, 6 | 9 | 13 | 14 | 20) && i == 1 {
             (27, 39 + [-2, 0, 2, 0][p.gesture_phase as usize % 4])
         } else if matches!(p.gesture, 15 | 18) {
             (4 + i * 24, 25 + (p.gesture_phase as i16 % 3))
@@ -435,6 +448,20 @@ pub(super) fn draw(f: &mut Frame, p: Pose) {
         }
     }
     match p.gesture {
+        20 => {
+            // Moving plug.
+            let x = (p.gesture_phase % 4) as i16;
+            f.rect(0, 14, x + 2, 1, true);
+            f.rect(x + 2, 12, 4, 5, true);
+            f.rect(x + 6, 13, 2, 1, true);
+            f.rect(x + 6, 15, 2, 1, true);
+        }
+        21 => {
+            for i in 0..=p.gesture_phase % 3 {
+                let h = 2 + i as i16 * 2;
+                f.rect(1 + i as i16 * 3, 17 - h, 2, h, true);
+            }
+        }
         10 => {
             for dx in [0, 4, 8] {
                 f.line(12 + dx, 12, 12 + dx, 16);

@@ -1,4 +1,4 @@
-"""Build the three RC9.14 roles and package nRF52840 Adafruit UF2 images."""
+"""Build the three RC9.20 roles and package nRF52840 Adafruit UF2 images."""
 
 import argparse
 import hashlib
@@ -20,8 +20,8 @@ ROOT = Path(__file__).resolve().parents[1]
 APP_START = 0x1000
 APP_END = 0xDC000
 UF2_FAMILY = 0xADA52840
-RELEASE = "UI_RC9_14"
-DISPLAY_VERSION = b"RC9.14"
+RELEASE = "UI_RC9_20"
+DISPLAY_VERSION = b"RC9.20"
 RUST_VERSION = "1.99.1"
 RUST_COMMIT = "58cf8f9c35b355199727627d07ae34a4e2846d67"
 TARGET = "thumbv7em-none-eabihf"

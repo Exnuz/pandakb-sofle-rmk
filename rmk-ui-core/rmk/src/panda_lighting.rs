@@ -683,7 +683,17 @@ pub fn visual_key(tick: u64) -> (u8, u8, u32, u32) {
     )
 }
 pub fn color(mode: u8, bright: u8, layer: u8, tick: u64, index: usize) -> [u8; 3] {
-    overlays(raw_color(mode, layer, tick, index), index, tick)
+    color_with_overlay_tick(mode, bright, layer, tick, index, tick)
+}
+pub fn color_with_overlay_tick(
+    mode: u8,
+    bright: u8,
+    layer: u8,
+    tick: u64,
+    index: usize,
+    overlay_tick: u64,
+) -> [u8; 3] {
+    overlays(raw_color(mode, layer, tick, index), index, overlay_tick)
         .map(|v| (v as u32 * bright.min(100) as u32 * 48 / 25500) as u8)
 }
 const KEY_LEDS: [[u8; 6]; 10] = [

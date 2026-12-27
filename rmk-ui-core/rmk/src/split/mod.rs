@@ -209,6 +209,27 @@ pub(crate) enum SplitMessage {
         frame: [u8; 6],
     },
     PandaHybridFrame([u8; 6]),
+    LinkConfig {
+        data: [u8; 12],
+        route: u8,
+    },
+    LinkReport([u8; 8]),
+    LinkHistory {
+        part: u8,
+        epoch: u16,
+        samples: [u8; 15],
+        average: u16,
+        period: u8,
+    },
+    // Unlike RC9.14 the two upper mask bits encode encoder transitions.
+    LinkStart {
+        cookie: u16,
+        frame: [u8; 6],
+    },
+    LinkFrame {
+        frame: [u8; 6],
+        history: [u8; 3],
+    },
 }
 
 // -----------------------------------------------------------------------

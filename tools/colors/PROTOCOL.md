@@ -130,3 +130,20 @@ bit 1 means the TRRS key path is qualified. Bytes 30–31 are a little-endian
 wrapping count of RIGHT down edges accepted from TRRS before BLE, since LEFT
 boot. These are aggregate events only. Recovery holds are excluded. The counter
 does not measure latency or host delivery. Refresh status to sample again.
+
+## RC9.20 link extension
+
+Only advanced RMK with AC byte 15 equal to 1 exposes B6–B9. Start reports with 02 and opcode.
+B6 returns bytes 2–12 (mode Auto/BLE only/prefer wire, LEFT panda/overview/diagnostics,
+follow LEFT idle flag, RGB L/R 0–100, VDDH L/R correction in mV + 100, USB/battery
+inherit/auto/eco/normal, notice off/900/1800/3000 ms, format 1), system revision LE16 at
+13, ready at 15. B7 echoes the values and expected revision after volatile update.
+Verify with B6 before B5 Save all. Device exports include linkReference when connected.
+Use this reference manually. Imports never switch transport automatically.
+
+B8 and B9 byte 2 is 1. B8 byte 3 bits are LEFT USB, RIGHT USB, fresh RIGHT, RIGHT RGB visible.
+Byte 4 is smoothed response quality (255 unknown), 5 last fault. LE16 from 6 are RTT µs,
+radio-first count, VDDH L/R mV, valid, errors, invalid, timeout, scan last/max/peer max µs,
+stack L/R in 4-byte units. B9 LE16 counters at 3 are OK, absent/timeout, invalid/CRC,
+DMA stop, busy, clock, late, UART, degraded. Diagnostic counters can wrap. Neither these
+readings nor VBUS establish safe power sharing. Link quality is unrelated to BLE RSSI.

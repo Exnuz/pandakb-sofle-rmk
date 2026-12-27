@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) Exnuz and contributors
+import {attachLink} from './link.mjs';
 import { profiles, newProject, validateProject, Transport, Colors } from './protocol.mjs';
 import { Drafts, DraftConflict } from './drafts.mjs';
 import { ProjectLibrary, copySelection, pasteSelection, mirrorSelection, gradientSelection, profileBundle, validateBundle, validatePreferences } from './editor.mjs';
@@ -20,7 +21,7 @@ const pausedDrafts = new Set();
 const library = new ProjectLibrary();
 let clipboard = [], recentColors = [], preferences = {mode:8,brightness:20,hue:0,saturation:255,speed:128,zone:0,flags:0,timeout:0};
 protectedPreferences=JSON.stringify(preferences);
-let extensions, protectedExtensions, extensionsPending=false, backupExtensions;
+let extensions, protectedExtensions, extensionsPending=false, backupExtensions, backupLink;
 let autoDetect=false;
 let libraryStatus = '';
 function refreshLibrary() {
@@ -37,7 +38,7 @@ function rememberColor(value){recentColors=[value,...recentColors.filter(c=>c!==
 
 const selected = new Set();
 const message = text => { $('status').textContent = text; };
-const unprotected = () => JSON.stringify(project) !== protectedSnapshot || JSON.stringify(preferences)!==protectedPreferences || JSON.stringify(extensions)!==protectedExtensions;
+const unprotected = () => !!client?.linkEdited || !!client?.linkUnsaved || JSON.stringify(project) !== protectedSnapshot || JSON.stringify(preferences)!==protectedPreferences || JSON.stringify(extensions)!==protectedExtensions;
 const confirmReplacement = text => !unprotected() || globalThis.confirm(text);
 function refreshDraft() {
   try {
@@ -94,6 +95,7 @@ function renderFields() {
   const mixedFlags = leds.some(led => led.flags !== leds[0].flags);
   $('flags-state').textContent = !leds.length ? 'Select LEDs to inspect' : mixedFlags ? 'Mixed flags — unchanged boxes keep each LED’s value' : `Flags ${leds[0].flags} / 15`;
 }
+const presentLink=attachLink($('link-host'),()=>client,operation,message);
 function renderDiagnostics() {
   if (client?.getDiagnostics) lastDiagnostics = client.getDiagnostics();
   const diagnostic = lastDiagnostics;
@@ -153,7 +155,7 @@ function render() {
   $('preview-preferences').disabled=busy||!extended;$('refresh-status').disabled=busy||!extended;
   const status=client?.statusSnapshot;
   const version=v=>v ? `${v>>8}.${v&255}` : 'not reported';
-  $('firmware-status').textContent=status ? `LEFT ${version(status.versions.left)} / RIGHT ${version(status.versions.right)} / RECEIVER ${version(status.versions.receiver)} / RIGHT ${['offline','waiting for palette','palette acknowledged','not applicable'][status.rightSync]} / RGB slot ${status.profile} / layer ${status.activeLayer}` : client ? 'Firmware does not report extended version/RIGHT status. Palette editing remains supported.' : 'Firmware status unavailable offline.';
+  $('firmware-status').textContent=status ? `LEFT ${version(status.versions.left)} / RIGHT ${version(status.versions.right)} / RECEIVER ${version(status.versions.receiver)} / RIGHT ${[status.splitLink?.trrs?'keys via TRRS, palette status unknown':'offline','waiting for palette','palette acknowledged','not applicable'][status.rightSync]} / RGB slot ${status.profile} / layer ${status.activeLayer}` : client ? 'Firmware does not report extended version/RIGHT status. Palette editing remains supported.' : 'Firmware status unavailable offline.';
 
   $('apply').disabled = busy || !client;
   $('preview').disabled = busy || !client;
@@ -164,7 +166,8 @@ function render() {
   $('export-status').textContent = unprotected() ? 'Changes have no confirmed downloaded backup or keyboard Save.' : 'No changes awaiting a confirmed backup or keyboard Save.';
   const advanced=!!client?.capability?.advanced;
   for(const id of ['slot-active','slot-edit','slot-mode','slot-brightness','slot-hue','slot-saturation','slot-speed',...Array.from({length:28},(_,i)=>`sys-${i}`)])$(id).disabled=busy||!extensions||(!!client&&!advanced);
-  $('preview-device').disabled=busy||!advanced||!extensions;$('save-all').disabled=busy||!advanced||!extensions||extensionsPending||preferencesPending||appliedRevision!==projectRevision;$('export-device').disabled=busy||!extensions;
+  $('preview-device').disabled=busy||!advanced||!extensions;$('save-all').disabled=busy||!!client?.linkEdited||!advanced||!extensions||extensionsPending||preferencesPending||appliedRevision!==projectRevision;$('export-device').disabled=busy||!extensions;
+  presentLink?.(client,busy);
   $('device-settings-status').textContent=extensionsPending?'Local device settings are not previewed in RAM.':extensions?'Device settings loaded. Export a file before replacing them.':'Connect RC9.13 firmware or import a device profile to load these fields.';
   $('detect').disabled=busy||!!client;$('endpoint').disabled=busy||!!client;
   const diff=paletteDiff(project,client?.snapshot);$('ram-diff').textContent=diff?`${diff.leds}/576 LED entries differ from the last read/verified RAM snapshot (${diff.fields} fields). This is a cached comparison.`:'Connect to compare this project with verified RAM.';
@@ -209,7 +212,7 @@ async function operation(action, disconnectOnError = true) {
 $('platform').onchange = () => {
   const platform = $('platform').value;
   if (busy || client || !confirmReplacement('Switch firmware profile? Current changes have no confirmed downloaded backup or keyboard Save. A local draft may be recoverable in this browser, but is not a portable backup.')) { $('platform').value = project.platform; return; }
-  extensions=undefined;protectedExtensions=undefined;extensionsPending=false;backupExtensions=undefined;
+  extensions=undefined;protectedExtensions=undefined;extensionsPending=false;backupExtensions=undefined;backupLink=undefined;
   preferences={mode:8,brightness:20,hue:0,saturation:255,speed:128,zone:0,flags:0,timeout:0};preferencesPending=false;preferencesEdited=false;protectedPreferences=JSON.stringify(preferences);showPreferences();
   project = newProject(platform); projectRevision++; paletteChosen=false; history = []; future=[]; selected.clear(); modified = false; appliedRevision = null; backup = undefined;backupPreferences=undefined;
   pendingExportSnapshot = null;
@@ -274,7 +277,7 @@ $('confirm-export').onclick = () => {
   if (busy || pendingExportSnapshot === null || pendingExportSnapshot !== JSON.stringify(project)) return;
   protectedSnapshot = pendingExportSnapshot; if(pendingExportPreferences!==null&&pendingExportPreferences===JSON.stringify(preferences))protectedPreferences=pendingExportPreferences;if(pendingExportExtensions!==null&&pendingExportExtensions===JSON.stringify(extensions))protectedExtensions=pendingExportExtensions;pendingExportExtensions=null; pendingExportPreferences=null; pendingExportSnapshot = null; render(); message('Downloaded backup confirmed for this project. Keep the file in a safe location.');
 };
-$('backup').onclick = () => download(backupExtensions ? deviceBundle(backup,backupPreferences,backupExtensions.slots,backupExtensions.system) : backupPreferences ? profileBundle(backup,backupPreferences) : backup, `keyboard-${backup.platform}-connection-backup.json`);
+$('backup').onclick = () => download(backupExtensions ? {...deviceBundle(backup,backupPreferences,backupExtensions.slots,backupExtensions.system),linkReference:backupLink} : backupPreferences ? profileBundle(backup,backupPreferences) : backup, `keyboard-${backup.platform}-connection-backup.json`);
 $('export-report').onclick = () => {
   if (busy) return;
   renderDiagnostics(); if (!lastDiagnostics) return;
@@ -330,13 +333,14 @@ $('connect').onclick = () => operation(async () => {
     candidate = new Colors(new Transport(device), project.platform);
     message('Checking keyboard identity and reading all layers…');
     const snapshot = await candidate.identify(); requireCurrentConnection();
+    backupLink=candidate.linkSettings?.slice();
     backupExtensions=candidate.capability?.advanced?{slots:structuredClone(candidate.slotsSnapshot),system:[...candidate.systemSnapshot]}:undefined;
     if(backupExtensions&&!extensions){extensions=structuredClone(backupExtensions);protectedExtensions=JSON.stringify(extensions);extensionsPending=false;showExtensions();}
     backup = snapshot; backupPreferences=candidate.statusSnapshot ? structuredClone(candidate.statusSnapshot.preferences) : undefined;client = candidate;
     if(candidate.statusSnapshot&&!preferencesEdited){preferences=structuredClone(candidate.statusSnapshot.preferences);protectedPreferences=JSON.stringify(preferences);showPreferences();}
     // Keep an edited offline project. An untouched project adopts the keyboard snapshot.
     if (!paletteChosen) { for(const entry of [...history,...future])if(!entry.paletteChosen)entry.project=structuredClone(backup);project = structuredClone(backup); projectRevision++; protectedSnapshot = JSON.stringify(project); pendingExportSnapshot = null; }
-    appliedRevision = null; message('Connected. Export the connection backup before applying this project.');
+    appliedRevision = candidate.capability?.link && JSON.stringify(project)===JSON.stringify(snapshot) ? projectRevision : null; message('Connected. Export the connection backup before applying this project.');
   } catch (error) {
     if (candidate) lastDiagnostics = candidate.getDiagnostics?.();
     await device.close().catch(() => {}); throw error;
@@ -365,8 +369,8 @@ $('preview-preferences').onclick=()=>{
 $('refresh-status').onclick=()=>operation(async()=>{await client.refreshStatus();message('Firmware status refreshed.');});
 $('export-profile').onclick=()=>localAction(()=>{const bundle=profileBundle(project,readPreferences());pendingExportSnapshot=null;pendingExportPreferences=null;download(bundle,`keyboard-${project.platform}-rgb-profile.json`);pendingExportSnapshot=JSON.stringify(project);pendingExportPreferences=JSON.stringify(preferences);render();message('RGB profile download started. Confirm downloaded backup after checking the file. Vial layouts and other RGB slots are excluded.');});
 $('preview-device').onclick=()=>operation(async()=>{const session=client;const actual=await session.previewExtensions(extensions.slots,extensions.system,preferences);if(client!==session)throw new Error('Connection changed.');extensions={slots:actual.slots,system:actual.system};extensionsPending=false;preferences=structuredClone(actual.status.preferences);preferencesPending=false;preferencesEdited=true;showPreferences();showExtensions();if(JSON.stringify(project)===JSON.stringify(session.snapshot))appliedRevision=projectRevision;message('Device settings previewed and read back in RAM. Save all is a separate action.');});
-$('save-all').onclick=()=>{if(busy||!client?.capability?.advanced||!extensions)return;if(!globalThis.confirm('Save ALL current RGB slots, colors, system/power settings and current typing statistics to flash? This excludes Vial layout and Bluetooth bonds.'))return;return operation(async()=>{if(extensionsPending||preferencesPending||appliedRevision!==projectRevision)throw new Error('Preview and verify all edited sections first.');const session=client;await session.saveAll(project,preferences,extensions.slots,extensions.system);if(client!==session)throw new Error('Connection changed.');protectedSnapshot=JSON.stringify(project);protectedPreferences=JSON.stringify(preferences);protectedExtensions=JSON.stringify(extensions);pendingExportSnapshot=null;message('All supported settings acknowledged. Verify after power cycling.');});};
-$('export-device').onclick=()=>localAction(()=>{if(!extensions)return;download(deviceBundle(project,preferences,extensions.slots,extensions.system),`keyboard-${project.platform}-all-settings.json`);pendingExportSnapshot=JSON.stringify(project);pendingExportPreferences=JSON.stringify(preferences);pendingExportExtensions=JSON.stringify(extensions);render();message('All-settings backup download started. Confirm downloaded backup after checking the file. It excludes Vial layout, statistics and pairing.');});
+$('save-all').onclick=()=>{if(busy||!client?.capability?.advanced||!extensions)return;if(!globalThis.confirm('Save ALL current RGB slots, colors, link, system/power settings and current typing statistics to flash? This excludes Vial layout and Bluetooth bonds.'))return;return operation(async()=>{if(extensionsPending||preferencesPending||appliedRevision!==projectRevision)throw new Error('Preview and verify all edited sections first.');const session=client;await session.saveAll(project,preferences,extensions.slots,extensions.system);if(client!==session)throw new Error('Connection changed.');protectedSnapshot=JSON.stringify(project);protectedPreferences=JSON.stringify(preferences);protectedExtensions=JSON.stringify(extensions);pendingExportSnapshot=null;message('All supported settings acknowledged. Verify after power cycling.');});};
+$('export-device').onclick=()=>localAction(()=>{if(!extensions)return;download({...deviceBundle(project,preferences,extensions.slots,extensions.system),linkReference:client?.linkSettings??undefined},`keyboard-${project.platform}-all-settings.json`);pendingExportSnapshot=JSON.stringify(project);pendingExportPreferences=JSON.stringify(preferences);pendingExportExtensions=JSON.stringify(extensions);render();message('All-settings backup download started. Confirm downloaded backup after checking the file. It excludes Vial layout, statistics and pairing.');});
 $('apply').onclick = () => sendProject('apply');
 $('preview').onclick = () => sendProject('preview');
 $('save').onclick = () => operation(async () => {
@@ -393,5 +397,5 @@ render();
 
 $('editor-main').inert=false;
 
-$('language').onchange=()=>{try{localStorage.setItem('pandakb-colors:language',$('language').value);}catch{}applyLanguage($('language').value);};
+$('language').onchange=()=>{try{localStorage.setItem('pandakb-colors:language',$('language').value);}catch{}applyLanguage($('language').value);presentLink?.(client,busy);};
 try{const lang=localStorage.getItem('pandakb-colors:language');$('language').value=lang==='ru'?'ru':'en';}catch{$('language').value='en';}applyLanguage($('language').value);

@@ -59,7 +59,7 @@ export function simulate(project,layer,p){
   state={root,project,layer,p};
   if(!root.querySelector('details')){
     root.innerHTML='<details><summary>RGB + OLED · Preview / Предпросмотр</summary><div class="toolbar"><select id="sim-gear" aria-label="Left OLED"></select><select id="sim-page" aria-label="Right OLED"></select><label><input id="sim-motion" type="checkbox"> Motion / Анимация</label><label><input id="sim-caps" type="checkbox"> Caps Lock</label></div><div style="display:flex;align-items:center;gap:2%;justify-content:center"><canvas width="32" height="128" id="sim-left" style="image-rendering:pixelated;width:9%"></canvas><canvas id="sim-rgb" width="660" height="226" style="width:76%"></canvas><canvas width="32" height="128" id="sim-right" style="image-rendering:pixelated;width:9%"></canvas></div><p class="hint">Sample firmware frames · RGB approximation / Примеры кадров прошивки · Цвета приблизительные</p></details>';
-    ['Plain','Glasses','Headset','Crown','Top hat','Mic','Flower','Caps','Layer','Light','Vol +','Vol −','Wake'].forEach((v,i)=>root.querySelector('#sim-gear').add(new Option(v,String(i<7?i:i+8))));
+    ['Plain','Glasses','Headset','Crown','Top hat','Mic','Flower','Caps','Layer','Light','Vol +','Vol −','Wake','Compact / Обзор','Diagnostics / Диагностика','Cable / Кабель','BLE','Lost / Обрыв'].forEach((v,i)=>root.querySelector('#sim-gear').add(new Option(v,String(i<7?i:i+8))));
     ['Speed','Session','Total','Level','Hands','Combo','Awards','Fingers'].forEach((v,i)=>root.querySelector('#sim-page').add(new Option(v,String(i))));
     root.querySelector('details').ontoggle=paint;
     root.onchange=paint;

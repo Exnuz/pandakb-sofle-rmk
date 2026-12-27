@@ -616,6 +616,35 @@ pub async fn select() {
     }
     track_changes(before);
 }
+/// Never forward restored test or menu controls to the host. A real release
+/// of a key held *before* TEST must still reach its original owner.
+pub fn intercept_recovery(event: KeyboardEvent) -> bool {
+    match event.pos {
+        KeyboardEventPos::Key(pos) if !event.pressed => cancel_recovery(pos.row, pos.col),
+        KeyboardEventPos::Key(pos) if pos.row < 10 && pos.col < 6 => {
+            if sys::TEST.load(Relaxed)
+                || (PAGE.load(Relaxed) != 0 && pos.col == 5 && matches!(pos.row, 4 | 9))
+            {
+                let id = pos.row * 6 + pos.col;
+                TEST_HELD[usize::from(id / 32)].fetch_or(1 << (id % 32), Relaxed);
+                true
+            } else {
+                false
+            }
+        }
+        KeyboardEventPos::RotaryEncoder(e) if e.id < 2 && e.direction != Direction::None => {
+            let bit = 1 << (2 * e.id + u8::from(e.direction == Direction::Clockwise));
+            if event.pressed {
+                ENCODER_CAPTURE.fetch_or(bit, Relaxed);
+                true
+            } else {
+                ENCODER_CAPTURE.fetch_and(!bit, Relaxed) & bit != 0
+            }
+        }
+        _ => false,
+    }
+}
+
 /// Drop a captured button without confirming a menu action on transport loss.
 pub fn cancel_recovery(row: u8, col: u8) -> bool {
     if row >= 10 || col >= 6 {

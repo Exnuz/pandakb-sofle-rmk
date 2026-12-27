@@ -1,7 +1,10 @@
-//! RC9.14. A single publisher orders mirrored BLE and TRRS events. Wire is
-//! enabled by a matching BLE boot tag, which correlates sessions, not identity.
+//! RC9.20. Both transports share one edge sequence and one publisher.
+//! A boot tag correlates snapshots. It is not authentication.
+use super::SplitMessage;
+use crate::input_device::rotary_encoder::Direction;
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicU16, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering::Relaxed};
+use embassy_sync::channel::Channel;
 
 use super::hybrid_model::{Frame, Router, Source, TIMEOUT};
 use crate::{
@@ -13,15 +16,58 @@ use embassy_time::{Instant, Timer};
 
 static SOURCE: Mutex<RawMutex, RefCell<Source>> = Mutex::new(RefCell::new(Source::new()));
 static RIGHT_COOKIE: AtomicU16 = AtomicU16::new(0);
-static ACK: Mutex<RawMutex, RefCell<Option<u64>>> = Mutex::new(RefCell::new(None));
+static ACK: Mutex<RawMutex, RefCell<Option<(u64, u16)>>> = Mutex::new(RefCell::new(None));
 static ROUTER: Mutex<RawMutex, RefCell<Router>> = Mutex::new(RefCell::new(Router::new()));
 static WORK: Signal<RawMutex, ()> = Signal::new();
 
-pub(crate) fn record(row: u8, col: u8, pressed: bool) -> [u8; 6] {
-    SOURCE.lock(|s| s.borrow_mut().update(row, col, pressed).pack())
+static LEGACY: AtomicBool = AtomicBool::new(false);
+static READY: AtomicBool = AtomicBool::new(false);
+static ROUTE: AtomicU8 = AtomicU8::new(0);
+pub fn allow_wire() -> bool {
+    !LEGACY.load(Relaxed)
+}
+pub fn control_ready() -> bool {
+    READY.load(Relaxed) && (crate::DIAGNOSTIC_SPLIT.load(Relaxed) || wired_active())
+}
+pub(super) fn mark_ready() {
+    READY.store(true, Relaxed);
+}
+pub(super) fn reset_control() {
+    READY.store(false, Relaxed);
+    crate::panda_history::reset();
+}
+pub(super) fn receive_route(route: u8) {
+    ROUTE.store(route.min(2), Relaxed);
+}
+pub fn last_route() -> u8 {
+    if RIGHT_COOKIE.load(Relaxed) != 0 {
+        ROUTE.load(Relaxed)
+    } else {
+        ROUTER.lock(|s| s.borrow().route)
+    }
+}
+pub(super) fn set_legacy(old: bool) {
+    LEGACY.store(old, Relaxed);
+    if old {
+        ACK.lock(|s| *s.borrow_mut() = None);
+        ROUTER.lock(|s| s.borrow_mut().disable_wire(now()));
+        WORK.signal(());
+    }
+}
+pub(crate) fn record(id: u8, pressed: bool) -> ([u8; 6], [u8; 3]) {
+    SOURCE.lock(|s| {
+        let mut src = s.borrow_mut();
+        (src.update_id(id, pressed).pack(), src.history)
+    })
+}
+pub(super) fn image() -> ([u8; 6], [u8; 3]) {
+    SOURCE.lock(|s| {
+        let src = s.borrow();
+        (src.frame.pack(), src.history)
+    })
 }
 
-pub(crate) fn begin_right() -> u16 {
+pub fn begin_right() -> u16 {
     // Random BLE connection timing varies between boots. Zero is reserved.
     let mut tag = RIGHT_COOKIE.load(Relaxed);
     if tag == 0 {
@@ -42,8 +88,24 @@ pub fn right_snapshot() -> (u16, u32, u16, [u8; 3]) {
         )
     })
 }
-pub fn right_ack() {
-    ACK.lock(|a| *a.borrow_mut() = Some(now()));
+static WIRED_WAKE: Signal<RawMutex, ()> = Signal::new();
+static ACK_NOTIFY: Signal<RawMutex, ()> = Signal::new();
+pub fn right_ack(seq: u16) {
+    ACK.lock(|a| *a.borrow_mut() = Some((now(), seq)));
+    ACK_NOTIFY.signal(());
+    if !crate::DIAGNOSTIC_SPLIT.load(Relaxed) {
+        WIRED_WAKE.signal(());
+    }
+}
+pub(super) fn confirmed(seq: u16) -> bool {
+    ACK.lock(|a| {
+        a.borrow().is_some_and(|(t, ack)| {
+            now().saturating_sub(t) < TIMEOUT && super::hybrid_model::acknowledged(seq, ack)
+        })
+    })
+}
+pub(super) async fn wait_ack() {
+    ACK_NOTIFY.wait().await;
 }
 pub fn left_cookie() -> u16 {
     ROUTER.lock(|s| s.borrow().cookie)
@@ -52,11 +114,14 @@ fn now() -> u64 {
     Instant::now().as_millis()
 }
 pub fn wired_active() -> bool {
+    if !allow_wire() {
+        return false;
+    }
     let t = now();
     if RIGHT_COOKIE.load(Relaxed) != 0 {
         ACK.lock(|a| {
             a.borrow()
-                .is_some_and(|last| t.saturating_sub(last) < TIMEOUT)
+                .is_some_and(|(last, _)| t.saturating_sub(last) < TIMEOUT)
         })
     } else {
         ROUTER.lock(|s| s.borrow().active(t))
@@ -67,9 +132,17 @@ pub fn wired_presses() -> u16 {
 }
 
 pub fn left_receive(seq: u16, keys: u32, cookie: u16, history: [u8; 3]) -> bool {
+    if !allow_wire()
+        || crate::panda_link::mode() == 1
+        || cookie == 0
+        || !super::hybrid_model::valid(keys)
+    {
+        return false;
+    }
     let (active, work) = ROUTER.lock(|s| {
         let mut router = s.borrow_mut();
         let need_timer = router.expiry().is_none();
+        router.discover(cookie, now());
         let active = router.wire(now(), cookie, Frame { seq, held: keys }, history);
         (
             active,
@@ -78,6 +151,9 @@ pub fn left_receive(seq: u16, keys: u32, cookie: u16, history: [u8; 3]) -> bool 
     });
     if work {
         WORK.signal(());
+    }
+    if active && !crate::DIAGNOSTIC_SPLIT.load(Relaxed) {
+        WIRED_WAKE.signal(());
     }
     active
 }
@@ -92,9 +168,24 @@ pub(crate) fn left_begin(cookie: u16, snap: [u8; 6]) -> bool {
     WORK.signal(());
     repeated
 }
-pub(crate) fn left_frame(snap: [u8; 6]) {
-    ROUTER.lock(|s| s.borrow_mut().radio(Frame::unpack(snap)));
-    WORK.signal(());
+pub(crate) fn left_frame(snap: [u8; 6], history: Option<[u8; 3]>) {
+    let (wake, count) = ROUTER.lock(|s| {
+        let mut r = s.borrow_mut();
+        let prev = r.radio_count;
+        let f = Frame::unpack(snap);
+        if let Some(hist) = history {
+            r.radio_history(f, hist);
+        } else {
+            r.radio(f);
+        }
+        (r.pending(), r.radio_count.wrapping_sub(prev))
+    });
+    for _ in 0..count {
+        crate::panda_link::radio_press();
+    }
+    if wake {
+        WORK.signal(());
+    }
 }
 pub(crate) fn left_disconnect() {
     ROUTER.lock(|s| s.borrow_mut().disconnect(now()));
@@ -110,7 +201,19 @@ pub async fn start_left() {
             (router.pop(), router.expiry())
         });
         if let Some(edge) = edge {
-            let mut event = KeyboardEvent::key(5 + edge.id / 6, edge.id % 6, edge.down);
+            let mut event = if edge.id < 30 {
+                KeyboardEvent::key(5 + edge.id / 6, edge.id % 6, edge.down)
+            } else {
+                KeyboardEvent::rotary_encoder(
+                    1,
+                    if edge.id == 30 {
+                        Direction::Clockwise
+                    } else {
+                        Direction::CounterClockwise
+                    },
+                    edge.down,
+                )
+            };
             event.resync = edge.resync;
             if !edge.resync {
                 crate::ble::sleep::report_activity();
@@ -121,6 +224,163 @@ pub async fn start_left() {
                 .await;
         } else {
             WORK.wait().await;
+        }
+    }
+}
+
+// Single-flight, bounded wire mailbox in each direction. The control tasks
+// use the cable only without a BLE session so palette epochs never interleave.
+static OUT: Channel<RawMutex, SplitMessage, 2> = Channel::new();
+static IN: Channel<RawMutex, SplitMessage, 4> = Channel::new();
+fn standalone() -> bool {
+    !crate::DIAGNOSTIC_SPLIT.load(Relaxed) && wired_active()
+}
+fn payload() -> [u8; 32] {
+    let mut bytes = [255; 32];
+    if standalone()
+        && let Ok(msg) = OUT.try_receive()
+    {
+        if postcard::to_slice(&msg, &mut bytes).is_err() {
+            return [255; 32];
+        }
+    }
+    bytes
+}
+fn control(data: [u8; 32]) {
+    if standalone()
+        && data[0] != 255
+        && let Ok(msg) = postcard::from_bytes::<SplitMessage>(&data)
+    {
+        let _ = IN.try_send(msg);
+    }
+}
+pub fn left_payload() -> [u8; 32] {
+    payload()
+}
+pub fn right_payload() -> [u8; 32] {
+    payload()
+}
+pub fn left_control(data: [u8; 32]) {
+    control(data)
+}
+pub fn right_control(data: [u8; 32]) {
+    control(data)
+}
+
+async fn wait_standalone() {
+    while !standalone() {
+        WIRED_WAKE.wait().await;
+    }
+    IN.clear();
+    OUT.clear();
+}
+
+pub async fn control_left() {
+    loop {
+        wait_standalone().await;
+        let mut sync = super::driver::PandaSync::new();
+        sync.hello(
+            super::panda_sync::CAPABILITIES,
+            crate::panda_system::VERSION,
+        );
+        let mut due = Instant::now();
+        let mut previous = None;
+        while standalone() {
+            while let Ok(msg) = IN.try_receive() {
+                match msg {
+                    SplitMessage::PandaPaletteAck {
+                        generation,
+                        checksum,
+                    } => sync.acknowledge(generation, checksum),
+                    SplitMessage::LinkReport(data) => crate::panda_link::receive_report(data),
+                    SplitMessage::BatteryStatus(b) => super::driver::set_peripheral_battery(0, b.0),
+                    SplitMessage::PandaHello { version, .. } => {
+                        crate::panda_system::RIGHT_VERSION.store(version, Relaxed)
+                    }
+                    _ => (),
+                }
+            }
+            if OUT.is_full() {
+                Timer::after_millis(5).await;
+                continue;
+            }
+            let status = crate::state::current_connection_status();
+            if Instant::now() >= due || previous != Some(status) {
+                due = Instant::now() + embassy_time::Duration::from_secs(1);
+                previous = Some(status);
+                let _ = OUT.try_send(SplitMessage::ConnectionStatus(status));
+            } else if let Ok(msg) =
+                embassy_time::with_timeout(embassy_time::Duration::from_millis(30), sync.next())
+                    .await
+                && standalone()
+            {
+                let _ = OUT.try_send(msg);
+            }
+        }
+        OUT.clear();
+        if !crate::DIAGNOSTIC_SPLIT.load(Relaxed) {
+            crate::panda_system::RIGHT_VERSION.store(0, Relaxed);
+            crate::panda_system::RIGHT_BATTERY.store(255, Relaxed);
+            crate::panda_colors::set_sync(false, None);
+        }
+    }
+}
+
+pub async fn control_right() {
+    loop {
+        wait_standalone().await;
+        reset_control();
+        let mut palette = super::panda_sync::PaletteRx::new();
+        palette.enable_delta(true);
+        let mut stats = crate::panda_stats_model::RemoteRx::new();
+        stats.extended = true;
+        stats.fingers_supported = true;
+        let mut ack = None;
+        let mut report = 0;
+        let mut due = Instant::now();
+        while standalone() {
+            if !OUT.is_full() {
+                if let Some(msg) = ack.take() {
+                    let _ = OUT.try_send(msg);
+                } else if Instant::now() >= due {
+                    let msg = match report {
+                        0 => SplitMessage::PandaHello {
+                            version: crate::panda_system::VERSION,
+                            capabilities: super::panda_sync::CAPABILITIES,
+                        },
+                        1 => SplitMessage::LinkReport(crate::panda_link::report_frame()),
+                        _ => SplitMessage::BatteryStatus(
+                            crate::input_device::battery::current_battery_status().into(),
+                        ),
+                    };
+                    let _ = OUT.try_send(msg);
+                    report = (report + 1) % 3;
+                    if report == 0 {
+                        due = Instant::now() + embassy_time::Duration::from_millis(900);
+                    }
+                }
+            }
+            if let Ok(message) =
+                embassy_time::with_timeout(embassy_time::Duration::from_millis(30), IN.receive())
+                    .await
+                && standalone()
+            {
+                match message {
+                    SplitMessage::ConnectionStatus(status) => {
+                        crate::state::update_status(|c| *c = status)
+                    }
+                    _ => super::peripheral::apply_control(
+                        message,
+                        &mut palette,
+                        &mut stats,
+                        &mut ack,
+                    ),
+                }
+            }
+        }
+        OUT.clear();
+        if !crate::DIAGNOSTIC_SPLIT.load(Relaxed) {
+            reset_control();
         }
     }
 }

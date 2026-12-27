@@ -20,7 +20,12 @@ use crate::event::{
 };
 use crate::panda_colors::{PALETTE_BYTES, PALETTE_PART_BYTES, PALETTE_PARTS};
 
-struct PandaSync {
+pub(super) struct PandaSync {
+    pub(super) link: bool,
+    config: Option<([u8; 12], u8)>,
+    config_due: Instant,
+    history_due: Instant,
+    history: [Option<SplitMessage>; 2],
     poll_at: Instant,
     refresh_at: Instant,
     settings: Option<([u8; 8], u16)>,
@@ -60,8 +65,13 @@ struct PandaSync {
 }
 
 impl PandaSync {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
+            link: false,
+            config: None,
+            config_due: Instant::now(),
+            history_due: Instant::now(),
+            history: [None; 2],
             poll_at: Instant::now(),
             refresh_at: Instant::now(),
             settings: None,
@@ -101,7 +111,8 @@ impl PandaSync {
         }
     }
 
-    fn hello(&mut self, capabilities: u8, version: u16) {
+    pub(super) fn hello(&mut self, capabilities: u8, version: u16) {
+        self.link = version >= 0x0914;
         self.extended = version >= 0x0909;
         self.newest = version >= 0x090d;
         self.tx
@@ -124,7 +135,10 @@ impl PandaSync {
         self.hello_attempts = 3;
     }
 
-    async fn next(&mut self) -> SplitMessage {
+    pub(super) fn acknowledge(&mut self, generation: u16, checksum: u32) {
+        self.tx.acknowledge(generation, checksum);
+    }
+    pub(super) async fn next(&mut self) -> SplitMessage {
         use crate::{panda_lighting as lighting, panda_ui as ui};
         loop {
             let visible = super::panda_sync::palette_visible(
@@ -136,6 +150,37 @@ impl PandaSync {
                 ui::usb_powered(),
                 ui::PAGE.load(Relaxed) != 0,
             );
+            let visible = visible && crate::panda_link::right_visible();
+            if self.link {
+                let t = Instant::now();
+                #[cfg(feature = "_ble")]
+                let route = super::hybrid::last_route();
+                #[cfg(not(feature = "_ble"))]
+                let route = 0;
+                let data = crate::panda_link::config_frame();
+                if t >= self.config_due || self.config.is_none_or(|(old, _)| old != data) {
+                    self.config_due = t + Duration::from_secs(1);
+                    self.config = Some((data, route));
+                    return SplitMessage::LinkConfig { data, route };
+                }
+                if t >= self.history_due {
+                    self.history_due = t + Duration::from_secs(1);
+                    if crate::panda_stats::snapshot(t.as_millis() as u32).page == 0 {
+                        for part in 0..2 {
+                            let (epoch, samples, average, period) =
+                                crate::panda_history::part(part);
+                            self.history[part as usize] =
+                                (epoch != 0).then_some(SplitMessage::LinkHistory {
+                                    part,
+                                    epoch,
+                                    samples,
+                                    average,
+                                    period,
+                                });
+                        }
+                    }
+                }
+            }
             self.tx
                 .set_retry_floor(super::panda_sync::palette_retry_floor(
                     crate::panda_system::POWER.load(Relaxed),
@@ -210,6 +255,11 @@ impl PandaSync {
                     return message;
                 }
             }
+            for next in &mut self.history {
+                if let Some(frame) = next.take() {
+                    return frame;
+                }
+            }
             let activity = crate::panda_system::LAST_ACTIVITY.load(Relaxed);
             let delay = super::panda_sync::poll_period_ms(
                 Instant::now().as_millis() as u32,
@@ -233,7 +283,14 @@ impl PandaSync {
             }
             let refresh = now >= self.refresh_at;
             if refresh {
-                self.refresh_at = now + Duration::from_secs(if self.modern { 10 } else { 1 });
+                self.refresh_at = now
+                    + Duration::from_secs(
+                        if self.modern && crate::DIAGNOSTIC_SPLIT.load(Relaxed) {
+                            10
+                        } else {
+                            1
+                        },
+                    );
             }
             let settings = (
                 [
@@ -864,9 +921,39 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                         if self.id == 0 {
                             crate::panda_system::RIGHT_VERSION.store(version, Relaxed);
                         }
+                        #[cfg(feature = "_ble")]
+                        if self.id == 0 && version < 0x0914 {
+                            super::hybrid::set_legacy(true);
+                        }
                         allow_wake = capabilities & super::panda_sync::WAKE_CAPABILITY != 0;
                         panda_sync.hello(capabilities, version);
                     }
+                    #[cfg(feature = "_ble")]
+                    Ok(SplitMessage::LinkStart { cookie, frame })
+                        if self.id == 0
+                            && cookie != 0
+                            && super::hybrid_model::valid(u32::from_le_bytes([
+                                frame[2], frame[3], frame[4], frame[5],
+                            ]))
+                            && self.matrix_config.rows == 5
+                            && self.matrix_config.cols == 6
+                            && self.matrix_config.row_offset == 5
+                            && self.matrix_config.col_offset == 0 =>
+                    {
+                        hybrid = true;
+                        super::hybrid::set_legacy(false);
+                        wake_seen |= super::hybrid::left_begin(cookie, frame);
+                    }
+                    #[cfg(feature = "_ble")]
+                    Ok(SplitMessage::LinkFrame { frame, history }) => {
+                        if !hybrid {
+                            return;
+                        }
+                        wake_seen = true;
+                        super::hybrid::left_frame(frame, Some(history));
+                    }
+                    #[cfg(feature = "_ble")]
+                    Ok(SplitMessage::LinkReport(data)) => crate::panda_link::receive_report(data),
                     #[cfg(feature = "_ble")]
                     Ok(SplitMessage::PandaHybridStart { cookie, frame })
                         if self.id == 0
@@ -890,7 +977,7 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                             return;
                         }
                         wake_seen = true;
-                        super::hybrid::left_frame(frame);
+                        super::hybrid::left_frame(frame, None);
                     }
                     Ok(SplitMessage::PandaResyncHold { id }) if panda_sync.newest => {
                         if id < 30 {

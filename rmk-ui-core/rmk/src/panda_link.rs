@@ -1,0 +1,283 @@
+//! Split policy, bounded diagnostics and VDDH estimates for the Sofle profile.
+use crate::{panda_system as sys, panda_ui as ui};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering::Relaxed};
+
+const DEFAULT: [u8; 11] = [0, 0, 0, 100, 100, 100, 100, 0, 0, 1, 1];
+const LIMIT: [u8; 11] = [2, 2, 1, 100, 100, 200, 200, 3, 3, 3, 1];
+static CONFIG: [AtomicU8; 11] = [const { AtomicU8::new(0) }; 11];
+static READY: AtomicBool = AtomicBool::new(false);
+static LEFT: AtomicBool = AtomicBool::new(true);
+static PEER: AtomicU8 = AtomicU8::new(0);
+static SEEN: AtomicBool = AtomicBool::new(false);
+static LAST: AtomicU32 = AtomicU32::new(0);
+static VISIBLE: AtomicBool = AtomicBool::new(true);
+static VOLTS: [AtomicU16; 2] = [const { AtomicU16::new(0) }; 2];
+static FILTER: AtomicU16 = AtomicU16::new(0);
+static QUALITY: AtomicU8 = AtomicU8::new(255);
+static FAULT: AtomicU8 = AtomicU8::new(0);
+static RTT: AtomicU16 = AtomicU16::new(0);
+static COUNT: [AtomicU16; 9] = [const { AtomicU16::new(0) }; 9];
+static RADIO: AtomicU16 = AtomicU16::new(0);
+static SCAN: AtomicU16 = AtomicU16::new(0);
+static SCAN_MAX: AtomicU16 = AtomicU16::new(0);
+static PEER_SCAN: AtomicU16 = AtomicU16::new(0);
+static PEER_STACK: AtomicU16 = AtomicU16::new(0);
+static STACK: AtomicU16 = AtomicU16::new(0);
+fn now() -> u32 {
+    embassy_time::Instant::now().as_millis() as u32
+}
+pub fn set_role(left: bool) {
+    LEFT.store(left, Relaxed);
+}
+fn get(i: usize) -> u8 {
+    if READY.load(Relaxed) {
+        CONFIG[i].load(Relaxed)
+    } else {
+        DEFAULT[i]
+    }
+}
+pub fn settings() -> [u8; 11] {
+    core::array::from_fn(get)
+}
+fn valid(data: &[u8; 11]) -> bool {
+    data[10] == 1 && data.iter().zip(LIMIT).all(|(&x, max)| x <= max)
+}
+fn install(data: [u8; 11]) {
+    for (a, v) in CONFIG.iter().zip(data) {
+        a.store(v, Relaxed)
+    }
+    READY.store(true, Relaxed);
+}
+pub fn restore(data: [u8; 11]) {
+    install(if valid(&data) { data } else { DEFAULT });
+}
+pub fn apply(data: [u8; 11], expected: u16) -> bool {
+    if !valid(&data) || !READY.load(Relaxed) || expected != sys::SYS_REV.load(Relaxed) {
+        return false;
+    }
+    if settings() != data {
+        install(data);
+        sys::mark_dirty();
+        ui::touch();
+    }
+    true
+}
+pub fn mode() -> u8 {
+    if LEFT.load(Relaxed) && !READY.load(Relaxed) {
+        1
+    } else {
+        get(0)
+    }
+}
+pub fn dashboard() -> u8 {
+    get(1)
+}
+pub fn shared() -> bool {
+    get(2) != 0
+}
+pub fn brightness(left: bool, requested: u8) -> u8 {
+    ((u16::from(requested.min(100)) * u16::from(get(if left { 3 } else { 4 })) + 50) / 100) as u8
+}
+pub fn power(usb: bool, base: u8) -> u8 {
+    match get(if usb { 7 } else { 8 }) {
+        0 => base,
+        v => v - 1,
+    }
+}
+pub fn notification_ms() -> u32 {
+    [0, 900, 1800, 3000][get(9) as usize]
+}
+pub fn idle() -> bool {
+    ui::PAGE.load(Relaxed) == 0 && now().wrapping_sub(sys::LAST_ACTIVITY.load(Relaxed)) > 5000
+}
+fn fresh() -> bool {
+    SEEN.load(Relaxed) && now().wrapping_sub(LAST.load(Relaxed)) < 4000
+}
+fn observe(flags: u8) {
+    PEER.store(flags, Relaxed);
+    LAST.store(now(), Relaxed);
+    SEEN.store(true, Relaxed);
+}
+pub fn usb(left: bool) -> bool {
+    if left == LEFT.load(Relaxed) {
+        ui::usb_powered()
+    } else {
+        fresh() && PEER.load(Relaxed) & 1 != 0
+    }
+}
+pub fn left_usb() -> bool {
+    usb(true)
+}
+pub fn set_visible(v: bool) {
+    VISIBLE.store(v, Relaxed);
+}
+pub fn right_visible() -> bool {
+    !fresh() || PEER.load(Relaxed) & 2 != 0
+}
+pub fn mv(left: bool) -> u16 {
+    if left != LEFT.load(Relaxed) && !fresh() {
+        return 0;
+    }
+    VOLTS[usize::from(!left)].load(Relaxed)
+}
+pub fn battery_adc(raw: u16) -> u8 {
+    let left = LEFT.load(Relaxed);
+    let input = ((u32::from(raw) * 18000 + 2048) / 4096).min(6000) as u16;
+    let old = FILTER.load(Relaxed);
+    let filtered = if old == 0 || old.abs_diff(input) > 400 {
+        input
+    } else {
+        (3 * old + input + 2) / 4
+    };
+    FILTER.store(filtered, Relaxed);
+    let calibrated = (i32::from(filtered) + i32::from(get(if left { 5 } else { 6 })) - 100)
+        .clamp(0, 6000) as u16;
+    VOLTS[usize::from(!left)].store(calibrated, Relaxed);
+    ((calibrated.saturating_sub(3564) + 3) / 6).min(100) as u8
+}
+pub fn sample(ok: bool, elapsed_us: u32, fault: u8) {
+    let code = if ok { 0 } else { fault.clamp(1, 8) };
+    COUNT[usize::from(code)].fetch_add(1, Relaxed);
+    FAULT.store(code, Relaxed);
+    let target = if ok { 100u16 } else { 0 };
+    let prev = QUALITY.load(Relaxed);
+    QUALITY.store(
+        if prev > 100 {
+            target as u8
+        } else {
+            ((7 * u16::from(prev) + target + if ok { 7 } else { 0 }) / 8) as u8
+        },
+        Relaxed,
+    );
+    if ok {
+        RTT.store(elapsed_us.min(65535) as u16, Relaxed);
+    }
+}
+pub fn quality() -> u8 {
+    QUALITY.load(Relaxed)
+}
+pub fn fault() -> u8 {
+    FAULT.load(Relaxed)
+}
+pub fn errors() -> u16 {
+    COUNT[1..]
+        .iter()
+        .fold(0u16, |n, a| n.saturating_add(a.load(Relaxed)))
+}
+pub fn rtt_us() -> u16 {
+    RTT.load(Relaxed)
+}
+pub fn radio_press() {
+    RADIO.fetch_add(1, Relaxed);
+}
+pub fn radio_presses() -> u16 {
+    RADIO.load(Relaxed)
+}
+pub fn scan(us: u64, _edge: bool) {
+    let v = us.min(65535) as u16;
+    SCAN.store(v, Relaxed);
+    if v > SCAN_MAX.load(Relaxed) {
+        SCAN_MAX.fetch_max(v, Relaxed);
+    }
+}
+pub fn config_frame() -> [u8; 12] {
+    let mut d = [0; 12];
+    d[..11].copy_from_slice(&settings());
+    d[11] = u8::from(ui::usb_powered()) | (u8::from(!idle()) << 1) | (u8::from(shared()) << 2);
+    d
+}
+pub fn receive_config(d: [u8; 12]) {
+    let data = d[..11].try_into().unwrap();
+    if !valid(&data) {
+        return;
+    }
+    let changed = settings() != data;
+    install(data);
+    observe(d[11]);
+    if changed {
+        ui::touch();
+    }
+}
+pub fn report_frame() -> [u8; 8] {
+    let mut d = [0; 8];
+    d[0] = 1;
+    d[1] = u8::from(ui::usb_powered()) | (u8::from(VISIBLE.load(Relaxed)) << 1);
+    d[2..4].copy_from_slice(&mv(false).to_le_bytes());
+    d[4..6].copy_from_slice(&SCAN_MAX.load(Relaxed).to_le_bytes());
+    d[6..8].copy_from_slice(&STACK.load(Relaxed).to_le_bytes());
+    d
+}
+pub fn receive_report(d: [u8; 8]) {
+    let v = u16::from_le_bytes([d[2], d[3]]);
+    if d[0] != 1 || v > 6000 {
+        return;
+    }
+    observe(d[1]);
+    if v != 0 {
+        sys::RIGHT_BATTERY.store(((v.saturating_sub(3564) + 3) / 6).min(100) as u8, Relaxed);
+    }
+    VOLTS[1].store(v, Relaxed);
+    PEER_SCAN.store(u16::from_le_bytes([d[4], d[5]]), Relaxed);
+    PEER_STACK.store(u16::from_le_bytes([d[6], d[7]]), Relaxed);
+}
+pub fn stack_used(bytes: u32) {
+    STACK.fetch_max(bytes.div_ceil(4).min(65535) as u16, Relaxed);
+}
+pub fn packet(req: &[u8; 32], out: &mut [u8; 32]) -> bool {
+    if req[0] != 2 || !(0xb6..=0xb9).contains(&req[1]) {
+        return false;
+    }
+    *out = *req;
+    out[2..].fill(0);
+    match req[1] {
+        0xb6 => {
+            out[2..13].copy_from_slice(&settings());
+            out[13..15].copy_from_slice(&sys::SYS_REV.load(Relaxed).to_le_bytes());
+            out[15] = READY.load(Relaxed) as u8;
+        }
+        0xb7 => {
+            if apply(
+                req[2..13].try_into().unwrap(),
+                u16::from_le_bytes([req[13], req[14]]),
+            ) {
+                *out = *req
+            } else {
+                *out = *req;
+                out[0] = 255;
+            }
+        }
+        0xb8 => {
+            out[2] = 1;
+            out[3] = u8::from(usb(true))
+                | (u8::from(usb(false)) << 1)
+                | (u8::from(fresh()) << 2)
+                | (u8::from(right_visible()) << 3);
+            out[4] = quality();
+            out[5] = fault();
+            for (chunk, value) in out[6..].chunks_exact_mut(2).zip([
+                rtt_us(),
+                radio_presses(),
+                mv(true),
+                mv(false),
+                COUNT[0].load(Relaxed),
+                errors(),
+                COUNT[2].load(Relaxed),
+                COUNT[1].load(Relaxed),
+                SCAN.load(Relaxed),
+                SCAN_MAX.load(Relaxed),
+                PEER_SCAN.load(Relaxed),
+                STACK.load(Relaxed),
+                PEER_STACK.load(Relaxed),
+            ]) {
+                chunk.copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        _ => {
+            out[2] = 1;
+            for (chunk, n) in out[3..].chunks_exact_mut(2).zip(COUNT.iter()) {
+                chunk.copy_from_slice(&n.load(Relaxed).to_le_bytes());
+            }
+        }
+    }
+    true
+}

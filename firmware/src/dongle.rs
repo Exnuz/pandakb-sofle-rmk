@@ -1,5 +1,6 @@
 #![no_std]
 #![no_main]
+mod stack_watch;
 
 use defmt::{info, unwrap};
 use defmt_rtt as _;
@@ -79,6 +80,7 @@ fn ble_addr() -> [u8; 6] {
 
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
+    spawner.spawn(stack_watch::monitor().unwrap());
     info!("RMK dongle on nRF52840");
 
     let nrf_config = NrfConfig::default();

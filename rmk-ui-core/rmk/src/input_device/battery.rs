@@ -125,6 +125,10 @@ impl BatteryProcessor {
     #[cfg(feature = "_ble")]
     fn get_battery_percent(&self, val: u16) -> u8 {
         // Avoid overflow
+        // This profile uses VDDH / 5, 12-bit SAADC with the internal 0.6 V reference.
+        if self.adc_divider_measured == 1 && self.adc_divider_total == 5 {
+            return crate::panda_link::battery_adc(val);
+        }
         let val = val as i32;
 
         // According to nRF52840's datasheet, for single_ended saadc:

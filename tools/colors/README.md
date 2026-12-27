@@ -243,10 +243,16 @@ These are protocol budgets, not measured response times.
 Обычное RGB-сохранение не считает настройки питания/OLED сохранёнными.
 Полный JSON-профиль не содержит раскладку Vial, Bluetooth-привязки и статистику.
 
-## Checking the optional RC9.14 key link
+## Checking the optional RC9.20 split link
 
 Read LEFT or RECEIVER, then open Operation report. Use Refresh status in the
 RGB preferences section after typing on RIGHT. TRRS ON means recent valid
 wire exchanges. An increase in TRRS first (RIGHT) confirms that the wire
 delivered new key presses before their BLE copies. The count resets on LEFT
-restart and wraps at 65536. The editor never switches power or cable mode.
+restart and wraps at 65536. Open Connection, screens & power to select Auto, BLE only or Prefer wire, then
+Preview settings and Save all. VDDH is a rail estimate. Settings never isolate power.
+The optional linkReference in device exports is for manual restoration.
+
+Откройте «Связь, экраны и питание», выберите экран и режим связи.
+Нажмите «Применить в ОЗУ», затем «Сохранить всё». Настройки linkReference
+из JSON восстанавливаются вручную. Прошивка не коммутирует питание.

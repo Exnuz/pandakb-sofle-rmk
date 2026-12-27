@@ -29,7 +29,32 @@ impl<T> OneShotState<T> {
 }
 
 impl<'a> Keyboard<'a> {
-    pub(crate) async fn process_action_osm(&mut self, new_modifiers: ModifierCombination, event: KeyboardEvent) {
+    pub(crate) async fn process_action_osm(
+        &mut self,
+        new_modifiers: ModifierCombination,
+        event: KeyboardEvent,
+    ) {
+        // Transport recovery is not a tap. Release only this source's bits.
+        if self.resync_active {
+            if !event.pressed
+                && let Some(&mods) = self.osm_state.value()
+            {
+                let keep = mods & !new_modifiers;
+                if keep.into_bits() == 0 {
+                    self.osm_state = OneShotState::None;
+                    self.osm_deadline = None;
+                } else {
+                    self.osm_state = match self.osm_state {
+                        OneShotState::Initial(_) => OneShotState::Initial(keep),
+                        OneShotState::Single(_) => OneShotState::Single(keep),
+                        _ => OneShotState::Held(keep),
+                    };
+                }
+                self.send_keyboard_report_with_resolved_modifiers(false)
+                    .await;
+            }
+            return;
+        }
         let activate_on_keypress = self.keymap.one_shot_modifiers_config().activate_on_keypress;
 
         // Update one shot state
@@ -41,14 +66,17 @@ impl<'a> Keyboard<'a> {
             // Add new modifier combination to existing one shot or init if none
             self.osm_state = match self.osm_state {
                 OneShotState::None => OneShotState::Initial(new_modifiers),
-                OneShotState::Initial(cur_modifiers) => OneShotState::Initial(cur_modifiers | new_modifiers),
+                OneShotState::Initial(cur_modifiers) => {
+                    OneShotState::Initial(cur_modifiers | new_modifiers)
+                }
                 OneShotState::Single(cur_modifiers) => {
                     was_active = cur_modifiers & new_modifiers == new_modifiers;
 
                     if was_active {
                         let result = cur_modifiers & !new_modifiers;
                         // Send report for current osm_state modifiers
-                        self.send_keyboard_report_with_resolved_modifiers(true).await;
+                        self.send_keyboard_report_with_resolved_modifiers(true)
+                            .await;
 
                         if result.into_bits() == 0 {
                             OneShotState::None
@@ -59,14 +87,17 @@ impl<'a> Keyboard<'a> {
                         OneShotState::Single(cur_modifiers | new_modifiers)
                     }
                 }
-                OneShotState::Held(cur_modifiers) => OneShotState::Held(cur_modifiers | new_modifiers),
+                OneShotState::Held(cur_modifiers) => {
+                    OneShotState::Held(cur_modifiers | new_modifiers)
+                }
             };
 
             self.update_osl(event);
 
             // Send report for updated osm_state modifiers
             if was_active || activate_on_keypress {
-                self.send_keyboard_report_with_resolved_modifiers(true).await;
+                self.send_keyboard_report_with_resolved_modifiers(true)
+                    .await;
             }
         } else {
             match self.osm_state {
@@ -91,7 +122,8 @@ impl<'a> Keyboard<'a> {
                     // This sends a separate hid report with the
                     // currently registered modifiers except the
                     // one shot modifiers -> this way "releasing" them.
-                    self.send_keyboard_report_with_resolved_modifiers(false).await;
+                    self.send_keyboard_report_with_resolved_modifiers(false)
+                        .await;
                 }
                 _ => (),
             };
@@ -99,6 +131,14 @@ impl<'a> Keyboard<'a> {
     }
 
     pub(crate) async fn process_action_osl(&mut self, layer_num: u8, event: KeyboardEvent) {
+        if self.resync_active {
+            if !event.pressed && self.osl_state.value() == Some(&layer_num) {
+                self.keymap.deactivate_layer(layer_num);
+                self.osl_state = OneShotState::None;
+                self.osl_deadline = None;
+            }
+            return;
+        }
         // Update one shot state
         if event.pressed {
             // Any pending expiry deadline belongs to a previous `Single` state
@@ -181,7 +221,8 @@ impl<'a> Keyboard<'a> {
             self.osm_state = OneShotState::None;
             // Send release report because modifiers were reported as held on press
             if self.keymap.one_shot_modifiers_config().activate_on_keypress {
-                self.send_keyboard_report_with_resolved_modifiers(false).await;
+                self.send_keyboard_report_with_resolved_modifiers(false)
+                    .await;
             }
         }
 

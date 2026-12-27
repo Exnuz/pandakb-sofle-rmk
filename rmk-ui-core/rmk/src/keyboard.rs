@@ -500,11 +500,11 @@ impl<'a> Keyboard<'a> {
         if self.resync_active {
             if let KeyboardEventPos::Key(pos) = event.pos {
                 crate::panda_stats::resync_key(pos.row, pos.col, event.pressed, activity_time);
-                if !event.pressed && crate::panda_ui::cancel_recovery(pos.row, pos.col) {
-                    #[cfg(feature = "host_lock")]
-                    self.keymap.update_matrix_state(&event);
-                    return;
-                }
+            }
+            if crate::panda_ui::intercept_recovery(event) {
+                #[cfg(feature = "host_lock")]
+                self.keymap.update_matrix_state(&event);
+                return;
             }
         }
         if !self.resync_active {

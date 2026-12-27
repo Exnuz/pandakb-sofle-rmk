@@ -83,10 +83,11 @@ fn digest(layer: usize) -> u32 {
     crate::panda_record::crc(&bytes)
 }
 pub fn packet(req: &[u8; 32], reply: &mut [u8; 32]) -> bool {
+    if crate::panda_link::packet(req,reply){return true;}
     if req[0] == 2 && req[1] == 0xac {
         reply.fill(0);
         reply[..12].copy_from_slice(&[2, 0xac, b'P', b'C', b'O', b'L', 1, 2, 1, 8, 72, 1]);
-        reply[12..15].copy_from_slice(&[0x99, 1, 1]);
+        reply[12..16].copy_from_slice(&[0x99, 1, 1, 1]);
         return true;
     }
     if req[0] == 2 && matches!(req[1], 0xad..=0xb5) {

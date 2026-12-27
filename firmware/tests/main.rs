@@ -14,6 +14,8 @@ use std::{
         atomic::{AtomicU32, Ordering::Relaxed},
     },
 };
+#[path = "../../rmk-ui-core/rmk/src/panda_link.rs"]
+mod panda_link;
 mod split {
     pub mod hybrid {
         pub static ACTIVE: core::sync::atomic::AtomicBool =
@@ -156,6 +158,7 @@ mod boot {
 #[path = "../../rmk-ui-core/rmk/src/panda_prefs.rs"]
 mod panda_prefs;
 mod panda_stats {
+    pub fn set_link(_: [u8; 11]) {}
     pub fn set_duration(_: u8) {}
     pub fn set_options(_: [u8; 16]) {}
     pub fn set_page(value: u8) {

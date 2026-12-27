@@ -13,7 +13,8 @@ pub fn verify() {
     );
     assert_eq!(capabilities_reply[12..14], [0x99, 1]);
     assert_eq!(capabilities_reply[14], 1);
-    assert!(capabilities_reply[15..].iter().all(|v| *v == 0));
+    assert_eq!(capabilities_reply[15], 1);
+    assert!(capabilities_reply[16..].iter().all(|v| *v == 0));
     assert!(panda_reply::matches(
         &capabilities_request,
         &capabilities_reply
@@ -233,4 +234,46 @@ fn verify_settings() {
     assert!(panda_system::DIRTY.load(Relaxed));
     panda_system::rgb_saved(rev);
     assert!(!panda_system::DIRTY.load(Relaxed));
+}
+
+#[test]
+fn link_policy_and_telemetry() {
+    use crate::panda_link as link;
+    use core::sync::atomic::Ordering::Relaxed;
+    link::restore([0; 11]);
+    assert_eq!(link::mode(), 0);
+    let mut q = [0u8; 32];
+    q[..2].copy_from_slice(&[2, 0xb6]);
+    let mut r = [0; 32];
+    assert!(link::packet(&q, &mut r));
+    assert_eq!(r[15], 1);
+    r[1] = 0xb7;
+    r[2] = 2;
+    r[3] = 2;
+    r[5] = 77;
+    let mut invalid = r;
+    invalid[5] = 101;
+    link::packet(&invalid, &mut q);
+    assert_eq!(q[0], 255);
+    link::packet(&r, &mut q);
+    assert_eq!(q, r);
+    assert_eq!(link::brightness(true, 100), 77);
+    assert_eq!(link::dashboard(), 2);
+    link::packet(&r, &mut q);
+    assert_eq!(q[0], 255);
+    link::sample(false, 0, 2);
+    link::sample(true, 16333, 0);
+    link::radio_press();
+    r[1] = 0xb8;
+    link::packet(&r, &mut q);
+    assert_eq!(&q[6..10], &[205, 63, 1, 0]);
+    assert_eq!(q[18], 1);
+    let a = link::battery_adc(888);
+    let b = link::battery_adc(898);
+    assert!(a > 45 && b >= a && b - a < 5);
+    assert_eq!(link::mv(true), 3913);
+    link::receive_report([1, 0, 0x04, 0x10, 0, 0, 0, 0]);
+    assert_eq!(link::mv(false), 4100);
+    assert!(!link::right_visible());
+    assert!(crate::panda_system::RIGHT_BATTERY.load(Relaxed) > 80);
 }

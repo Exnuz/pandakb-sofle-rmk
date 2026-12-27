@@ -1,7 +1,7 @@
 #[cfg(feature = "subrating")]
 use bt_hci::{cmd::le::LeSetHostFeature, controller::ControllerCmdSync};
 use embassy_futures::join::join;
-use embassy_time::{Duration, Timer};
+use embassy_time::{Duration, Instant, Timer};
 use rmk_types::connection::ConnectionStatus;
 use trouble_host::prelude::*;
 
@@ -206,7 +206,10 @@ pub async fn initialize_nrf_ble_split_peripheral_and_run<
         let mut retry_attempt = 0u8;
         loop {
             reconnect_offline().await;
-            update_status(|c| *c = ConnectionStatus::new());
+            if !crate::split::hybrid::wired_active() {
+                update_status(|c| *c = ConnectionStatus::new());
+                crate::split::hybrid::reset_control();
+            }
             crate::DIAGNOSTIC_SPLIT.store(false, core::sync::atomic::Ordering::Relaxed);
             crate::panda_lighting::wake();
             publish_event(CentralConnectedEvent { connected: false });
@@ -217,6 +220,7 @@ pub async fn initialize_nrf_ble_split_peripheral_and_run<
                 Ok(conn) => {
                     retry_attempt = 0;
                     info!("Connected to the central");
+                    crate::split::hybrid::reset_control();
                     crate::DIAGNOSTIC_SPLIT.store(true, core::sync::atomic::Ordering::Relaxed);
                     crate::panda_lighting::wake();
                     publish_event(CentralConnectedEvent { connected: true });
@@ -355,14 +359,26 @@ pub async fn track_physical_keys() {
             .await
         {
             embassy_futures::select::Either::First(e) => {
-                let mut frame = None;
+                use crate::input_device::rotary_encoder::Direction;
+                let id = match e.pos {
+                    KeyboardEventPos::Key(k) if k.row < 5 && k.col < 6 => k.row * 6 + k.col,
+                    KeyboardEventPos::RotaryEncoder(r)
+                        if r.id == 1 && r.direction != Direction::None =>
+                    {
+                        if r.direction == Direction::Clockwise {
+                            30
+                        } else {
+                            31
+                        }
+                    }
+                    _ => continue,
+                };
+                let (frame, history) = crate::split::hybrid::record(id, e.pressed);
+                let at = Instant::now();
+                crate::panda_lighting::wake();
+                crate::panda_system::LAST_ACTIVITY
+                    .store(at.as_millis() as u32, core::sync::atomic::Ordering::Relaxed);
                 if let KeyboardEventPos::Key(k) = e.pos {
-                    frame = Some(crate::split::hybrid::record(k.row, k.col, e.pressed));
-                    crate::panda_lighting::wake();
-                    crate::panda_system::LAST_ACTIVITY.store(
-                        embassy_time::Instant::now().as_millis() as u32,
-                        core::sync::atomic::Ordering::Relaxed,
-                    );
                     RECONNECT.lock(|s| {
                         s.borrow_mut().key(
                             k.row,
@@ -376,16 +392,13 @@ pub async fn track_physical_keys() {
                     if e.pressed {
                         ONLINE_REVISION.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                     }
-                    // A disconnect must cancel backpressure from the departed reader.
-                    if let embassy_futures::select::Either::First(next) =
-                        embassy_futures::select::select(
-                            RECONNECT_REQUEST.wait(),
-                            RECONNECT_EVENTS.send((e, frame)),
-                        )
-                        .await
-                    {
-                        online = next;
-                        complete_reconnect(next);
+                    // Never let radio congestion stall the independent wire matrix.
+                    // RC9.20 frames contain the current state and recent edge history.
+                    let entry = (e, frame, history, at);
+                    if RECONNECT_EVENTS.try_send(entry).is_err() {
+                        RECONNECT_EVENTS.clear();
+                        let _ = RECONNECT_EVENTS.try_send(entry);
+                        OVERFLOW.store(true, core::sync::atomic::Ordering::Relaxed);
                     }
                 }
             }
@@ -398,12 +411,13 @@ pub async fn track_physical_keys() {
 }
 static RECONNECT_EVENTS: embassy_sync::channel::Channel<
     crate::RawMutex,
-    (KeyboardEvent, Option<[u8; 6]>),
+    (KeyboardEvent, [u8; 6], [u8; 3], Instant),
     32,
 > = embassy_sync::channel::Channel::new();
 fn complete_reconnect(online: bool) {
     // The same collector owns snapshot and queue cutover: no overlap, gap or duplicate wake tap.
     RECONNECT_EVENTS.clear();
+    OVERFLOW.store(false, core::sync::atomic::Ordering::Relaxed);
     let snapshot = RECONNECT.lock(|s| {
         let mut state = s.borrow_mut();
         if online {
@@ -417,8 +431,32 @@ fn complete_reconnect(online: bool) {
     let frame = crate::split::hybrid_model::Frame { seq, held }.pack();
     RECONNECT_DONE.signal((snapshot.0, snapshot.1, reconnect_revision(), frame));
 }
-pub async fn reconnect_next_key() -> (KeyboardEvent, Option<[u8; 6]>) {
-    RECONNECT_EVENTS.receive().await
+static OVERFLOW: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub async fn reconnect_next_key(link: bool) -> Option<(KeyboardEvent, [u8; 6], [u8; 3])> {
+    use crate::split::{hybrid, hybrid_model::Frame};
+    loop {
+        RECONNECT_EVENTS.ready_to_receive().await;
+        if OVERFLOW.swap(false, core::sync::atomic::Ordering::Relaxed) && !link {
+            return None;
+        }
+        let Ok((key, frame, history, at)) = RECONNECT_EVENTS.try_peek() else {
+            continue;
+        };
+        if link && crate::panda_link::mode() == 2 && hybrid::wired_active() {
+            if hybrid::confirmed(Frame::unpack(frame).seq) {
+                let _ = RECONNECT_EVENTS.try_receive();
+                continue;
+            }
+            // Peek first so an incoming BLE write cannot cancel a queued transition.
+            let deadline = at + Duration::from_millis(32);
+            if Instant::now() < deadline {
+                embassy_futures::select::select(hybrid::wait_ack(), Timer::at(deadline)).await;
+                continue;
+            }
+        }
+        let _ = RECONNECT_EVENTS.try_receive();
+        return Some((key, frame, history));
+    }
 }
 
 static ONLINE_REVISION: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) Exnuz and contributors
+import {validateLink,decodeLink} from './link.mjs';
 import {validateSlots,validateSystem} from './extended.mjs';
 export const profiles = {
   qmk: { name: 'RP2040 / QMK COLORS RC1.1+', vid: 0xfc32, pids: [0x0287], uid: '05cd9f8af4dfdeb2', map: 'pandakb-sofle-rgb-72-v1' },
@@ -143,6 +144,7 @@ export class Colors {
   getDiagnostics() {
     const device = this.transport.device;
     return { schemaVersion: 1, platform: this.platform,
+      link:this.linkStats?{...structuredClone(this.linkStats),settings:[...this.linkSettings]}:null,
       usb: { vendorId: device.vendorId, productId: device.productId },
       usbEndpointRole: endpointRole(device), colorTargetRole: this.colorTargetRole,
       firmwareStatus: this.statusSnapshot ? {versions:{...this.statusSnapshot.versions},rightSync:this.statusSnapshot.rightSync,profile:this.statusSnapshot.profile,activeLayer:this.statusSnapshot.activeLayer,revision:this.statusSnapshot.revision,batteries:{...this.statusSnapshot.batteries},flashFault:this.statusSnapshot.flashFault,reconnects:this.statusSnapshot.reconnects,retries:this.statusSnapshot.retries,splitLink:this.statusSnapshot.splitLink ? {...this.statusSnapshot.splitLink} : null} : null,
@@ -195,9 +197,14 @@ export class Colors {
       this.colorTargetRole = capability[8] === 0 ? 'hardware-handed-qmk' : 'left-central';
       this.capability = { version: 1, layers: 8, ledsPerLayer: 72, ledMap: profile.map, flagWrite: this.platform === 'qmk' ? 'single' : 'chunked' };
       if (this.platform === 'rmk' && capability[12] === 0x99 && capability[13] === 1) {this.capability.extended = 1;if(capability[14]===1)this.capability.advanced=1;}
+      if(this.capability.advanced && capability[15]===1)this.capability.link=1;
+      this.linkSettings=null;this.linkStats=null;this.linkUnsaved=false;this.linkEdited=false;
       const snapshot = await this.readPalette();
       if (this.capability.extended) await this.statusRequest();
       if(this.capability.advanced)await this.extensionsRequest();
+      if(this.capability.link){
+        const {values}=await this.linkRequest();this.linkSettings=values;await this.metricsRequest();
+      }
       this.snapshot = structuredClone(snapshot);
       this.verified = true;
       return snapshot;
@@ -298,6 +305,33 @@ export class Colors {
         ? {ble:!!(r[29]&1),trrs:!!(r[29]&2),wireFirstPresses:r[30]|r[31]<<8} : null};
     return structuredClone(this.statusSnapshot);
   }
+  async linkRequest(){
+    if(!this.capability?.link)throw new Error('Requires RC9.20');
+    const r=await this.transport.exchange([2,0xb6],r=>r[0]===2&&r[1]===0xb6);
+    return {values:validateLink(Array.from(r.slice(2,13))),revision:r[13]|r[14]<<8,ready:r[15]===1};
+  }
+  async metricsRequest(){
+    const read=cmd=>this.transport.exchange([2,cmd],r=>r[0]===2&&r[1]===cmd);
+    this.linkStats=decodeLink(await read(0xb8),await read(0xb9));
+  }
+  async readLink(){
+    return this.operation('link-status','read',async()=>{
+      this.requireBaseline();if(!this.capability?.link)throw new Error('Requires RC9.20');
+      await this.statusRequest();await this.metricsRequest();
+    });
+  }
+  async previewLink(next){
+    const values=validateLink(next);
+    return this.operation('link-preview','read-back',async()=>{
+      this.requireBaseline();const old=await this.linkRequest();
+      if(!old.ready||!sameProject(old.values,this.linkSettings))throw new Error('Link settings changed or unavailable. Read the device again.');
+      const bytes=[2,0xb7,...values,old.revision&255,old.revision>>>8];
+      await this.transport.exchange(bytes,echoOf(bytes));
+      const actual=await this.linkRequest();
+      if(!sameProject(actual.values,values))throw new Error('Link settings did not match.');
+      this.linkSettings=values;this.linkUnsaved=true;
+    });
+  }
   async refreshStatus(){return this.operation('status','none',async()=>{this.requireBaseline();return this.statusRequest();});}
   async previewPreferences(value){
     const keys=['mode','brightness','hue','saturation','speed','zone','flags','timeout'];
@@ -334,8 +368,12 @@ export class Colors {
       const actual=await this.extensionsRequest(),status=await this.statusRequest();
       if(this.slotsRevision!==status.revision||!sameProject(actual.slots,expectedSlots)||!sameProject(actual.system,expectedSystem)||!sameProject(status.preferences,expectedPrefs))throw new Error('Settings changed since Preview. Preview intended values again.');
       const rgbRevision=status.revision,sysRevision=this.systemRevision;
+      if(this.capability.link){const link=await this.linkRequest();
+        if(!link.ready||this.linkEdited||link.revision!==sysRevision||!sameProject(this.linkSettings,link.values))throw new Error('Preview and verify link settings before saving.');
+      }
       for(let layer=0;layer<8;layer++){const reply=await this.transport.exchange([2,0xae,layer],r=>r[0]===2&&r[1]===0xae&&r[2]===layer);if(u32(reply,3)!==layerDigest(project.layers[layer])||u32(reply,7)!==rgbRevision)throw new Error('Palette changed during Save all. Reconnect and verify.');}
       const bytes=[2,0xb5,sysRevision&255,sysRevision>>>8,...Array.from({length:4},(_,i)=>(rgbRevision>>>(8*i))&255)];await this.transport.exchange(bytes,r=>bytes.every((v,i)=>r[i]===v),15000);
+      this.linkUnsaved=false;
       this.snapshot=structuredClone(project);this.appliedSnapshot=structuredClone(project);
     });
   }

@@ -17,8 +17,10 @@ use embassy_nrf::{
     spim, twim,
 };
 use embassy_time::{Duration, Instant, Timer};
+use rmk::panda_link as link_config;
 use rmk::panda_system as system;
 use rmk::panda_ui as state;
+use rmk::split::hybrid;
 use rmk::types::{self, battery::BatteryStatus};
 pub static PHASE: AtomicU8 = AtomicU8::new(1);
 bind_interrupts!(struct UiIrqs{TWISPI0=>twim::InterruptHandler<TWISPI0>;SPIM3=>spim::InterruptHandler<SPI3>;});
@@ -86,14 +88,14 @@ async fn display(
     }
     true
 }
-fn led_frame(mode: u8, bright: u8, layer: u8, tick: u64) -> [[u8; 3]; 36] {
+fn led_frame(mode: u8, bright: u8, layer: u8, tick: u64, status_tick: u64) -> [[u8; 3]; 36] {
     core::array::from_fn(|i| {
         if matches!(mode, 8 | 9) && env!("CARGO_BIN_NAME") == "right" {
             let raw = core::array::from_fn(|c| rmk::panda_colors::REMOTE[i * 3 + c].load(Relaxed));
-            rmk::panda_lighting::overlays(raw, i, tick)
+            rmk::panda_lighting::overlays(raw, i, status_tick)
                 .map(|v| (v as u32 * bright.min(100) as u32 * 48 / (255 * 100)) as u8)
         } else {
-            rmk::panda_lighting::color(mode, bright, layer, tick, i)
+            rmk::panda_lighting::color_with_overlay_tick(mode, bright, layer, tick, i, status_tick)
         }
     })
 }
@@ -113,14 +115,22 @@ async fn write_leds(spi: &mut spim::Spim<'static>, frame: &[[u8; 3]; 36]) -> boo
     }
     spi.write(&b).await.is_ok()
 }
-fn power_settings() -> display_update::PowerSettings {
-    display_update::PowerSettings {
-        mode: system::POWER.load(Relaxed),
-        timeout: system::TIMEOUT.load(Relaxed),
-        contrast: system::CONTRAST.load(Relaxed),
-        display: system::DISPLAY.load(Relaxed),
-        animation: system::ANIMATION.load(Relaxed),
-    }
+fn power_settings(left: bool) -> (display_update::PowerSettings, bool) {
+    let usb = if !left && link_config::shared() && hybrid::control_ready() {
+        link_config::left_usb()
+    } else {
+        state::usb_powered()
+    };
+    (
+        display_update::PowerSettings {
+            mode: link_config::power(usb, system::POWER.load(Relaxed)),
+            timeout: system::TIMEOUT.load(Relaxed),
+            contrast: system::CONTRAST.load(Relaxed),
+            display: system::DISPLAY.load(Relaxed),
+            animation: system::ANIMATION.load(Relaxed),
+        },
+        usb,
+    )
 }
 fn phase_tick(now: u32, left: bool) -> u32 {
     if left {
@@ -145,7 +155,40 @@ fn system_model(
         v.award
     };
     let age = (v.award_ms as u32 * 3500 / duration.max(1)).min(3500) as u16;
+    let left = env!("CARGO_BIN_NAME") == "left";
+    let dashboard = if left && page == 0 {
+        let requested = link_config::dashboard();
+        if cfg!(feature = "no-pet") {
+            requested.max(1)
+        } else {
+            requested
+        }
+    } else {
+        0
+    };
+    let mut diagnostics = render::Diagnostics {
+        screen: dashboard,
+        ..Default::default()
+    };
+    if dashboard != 0 || page == 7 {
+        diagnostics.usb = [link_config::usb(true), link_config::usb(false)];
+        diagnostics.shared = link_config::shared();
+        diagnostics.mv = [link_config::mv(true), link_config::mv(false)].map(|mv| mv / 10 * 10);
+        if dashboard == 2 {
+            diagnostics.mode = link_config::mode();
+            diagnostics.quality = link_config::quality();
+            diagnostics.errors = link_config::errors();
+            diagnostics.fault = link_config::fault();
+            diagnostics.rtt_tenth_ms = (link_config::rtt_us().saturating_add(50)) / 100;
+            diagnostics.wire_presses = hybrid::wired_presses();
+            diagnostics.ble_presses = link_config::radio_presses();
+        }
+    }
     render::SystemModel {
+        diagnostics,
+        route_progress: 0,
+        key_route: hybrid::last_route(),
+        control_ready: !left && hybrid::control_ready(),
         stats: render::Stats {
             link_ms: 0,
             event: 0,
@@ -263,7 +306,7 @@ async fn rgb_task(mut spi: spim::Spim<'static>) {
             BatteryStatus::Available { level, .. } => level,
             _ => None,
         });
-        let connected = left || rmk::DIAGNOSTIC_SPLIT.load(Relaxed);
+        let connected = left || hybrid::control_ready();
         let testing = system::TEST.load(Relaxed) && connected;
         let page = if testing {
             10
@@ -272,21 +315,15 @@ async fn rgb_task(mut spi: spim::Spim<'static>) {
         } else {
             0
         };
-        let settings = power_settings();
+        let (settings, timer_usb) = power_settings(left);
         let activity = system::LAST_ACTIVITY.load(Relaxed);
         let requested = if testing {
             20
         } else {
-            state::BRIGHT.load(Relaxed)
+            link_config::brightness(left, state::BRIGHT.load(Relaxed))
         };
-        let mut plan = display_update::power_plan(
-            settings,
-            now,
-            activity,
-            state::usb_powered(),
-            page,
-            requested,
-        );
+        let mut plan =
+            display_update::power_plan(settings, now, activity, timer_usb, page, requested);
         if !testing {
             plan.brightness = transition::rgb_brightness(
                 plan.brightness,
@@ -298,10 +335,20 @@ async fn rgb_task(mut spi: spim::Spim<'static>) {
                 page != 0,
             );
         }
+        let local_usb = state::usb_powered();
+        plan.brightness = display_update::capped_brightness(
+            plan.brightness,
+            link_config::power(local_usb, system::POWER.load(Relaxed)),
+            local_usb,
+        );
         plan.brightness = (plan.brightness as u16 * fade.factor(now, connected) as u16 / 100) as u8;
         let mode = if testing { 3 } else { state::RGB.load(Relaxed) };
+        if !left {
+            link_config::set_visible(connected && plan.brightness != 0 && mode != 4);
+        }
         let layer = state::LAYER.load(Relaxed);
         let rgb_anim = rmk::panda_prefs::extra()[0];
+        let status_tick = phase_tick(now, left) as u64;
         let tick = if mode == 6 && rgb_anim == 2 {
             255 * 4 * (80 - rmk::panda_lighting::SPEED.load(Relaxed) as u64 * 75 / 255)
         } else if matches!(mode, 8 | 9) {
@@ -354,7 +401,7 @@ async fn rgb_task(mut spi: spim::Spim<'static>) {
         let key = (
             key,
             ripple,
-            rmk::panda_lighting::visual_key(tick),
+            rmk::panda_lighting::visual_key(status_tick),
             testing,
             blend_step,
         );
@@ -364,7 +411,7 @@ async fn rgb_task(mut spi: spim::Spim<'static>) {
             } else if testing {
                 [[(plan.brightness as u16 * 48 / 100) as u8; 3]; 36]
             } else {
-                led_frame(mode, plan.brightness, layer, tick)
+                led_frame(mode, plan.brightness, layer, tick, status_tick)
             };
             blend.apply(&mut frame, blend_step, plan.brightness);
             if previous.as_ref() == Some(&frame) || write_leds(&mut spi, &frame).await {
@@ -412,6 +459,9 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
     let mut initialized = false;
     let mut previous = [0xFFu8; 512];
     let mut history = display_update::History::new();
+    let mut notice = display_update::RouteNotice::default();
+    let mut last_history = None;
+    let mut had_control = false;
     let mut event = 0;
     let mut event_at = 0u32;
     let mut last = None;
@@ -435,8 +485,16 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
             state::timeout();
         }
         // Use the same control-link snapshot throughout this frame.
-        let split_connected = rmk::DIAGNOSTIC_SPLIT.load(Relaxed);
-        let control_available = left || split_connected;
+        let control_available = left || hybrid::control_ready();
+        let split_connected = rmk::DIAGNOSTIC_SPLIT.load(Relaxed) && control_available;
+        let (settings, timer_usb) = power_settings(left);
+        let (route_event, route_progress) = notice.update(
+            now,
+            split_connected,
+            hybrid::wired_active(),
+            link_config::notification_ms(),
+            settings.animation == 2,
+        );
         let testing = system::TEST.load(Relaxed) && control_available;
         let page = if testing {
             10
@@ -446,10 +504,10 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
             0
         };
         let plan = display_update::power_plan(
-            power_settings(),
+            settings,
             now,
             system::LAST_ACTIVITY.load(Relaxed),
-            state::usb_powered(),
+            timer_usb,
             page,
             state::BRIGHT.load(Relaxed),
         );
@@ -460,15 +518,34 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
         } else {
             0
         };
-        if !left {
-            history.update_period(uptime, wpm, rmk::panda_prefs::extra()[2]);
+        let period = rmk::panda_prefs::extra()[2];
+        if control_available {
+            history.update_period(uptime, wpm, period);
         }
+        // No invented zero samples or artificial smoothing ramp after a disconnect.
+        if control_available && !had_control {
+            smooth.snap(wpm, uptime);
+        }
+        had_control = control_available;
         let shown = if left {
             wpm
         } else {
             smooth.update(wpm, uptime)
         };
-        let live_history = history.live(shown);
+        let mut live_history = history.live(shown);
+        let mut avg = history.average();
+        if left {
+            if last_history != Some((uptime / 1000, period)) {
+                rmk::panda_history::publish(live_history, avg, period);
+                last_history = Some((uptime / 1000, period));
+            }
+        } else if control_available
+            && let Some((remote, mean)) = rmk::panda_history::read(now, period)
+        {
+            live_history = remote;
+            live_history[29] = live_history[29].max(shown.min(255) as u8);
+            avg = mean;
+        }
         let battery = match state::battery() {
             BatteryStatus::Available { level, .. } => level,
             _ => None,
@@ -534,14 +611,13 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
         if connected {
             lost_at = None;
         }
-        let charging = state::usb_powered()
-            || matches!(
-                state::battery(),
-                BatteryStatus::Available {
-                    charge_state: types::battery::ChargeState::Charging,
-                    ..
-                }
-            );
+        let charging = matches!(
+            state::battery(),
+            BatteryStatus::Available {
+                charge_state: types::battery::ChargeState::Charging,
+                ..
+            }
+        );
         if charging {
             power_at.get_or_insert(now);
         } else {
@@ -574,7 +650,7 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
                 page,
                 plan.eco,
                 Instant::now().as_millis() as u32,
-                history.average(),
+                avg,
                 split_connected,
             );
             system.stats.link_ms = link_ms;
@@ -583,6 +659,13 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
                 system.stats.event_ms = now.wrapping_sub(event_at) as u16;
             } else {
                 event = 0;
+            }
+            if page == 0 {
+                system.route_progress = route_progress;
+                if route_event != 0 && left {
+                    system.stats.event = route_event;
+                    system.stats.event_ms = u16::from(16 - route_progress) * 100;
+                }
             }
             system.stats.charging = charging;
             system.stats.charge_ms = power_at.map_or(u32::MAX, |at| now.wrapping_sub(at));
@@ -598,7 +681,7 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
             if previous_key != Some(key) || !initialized {
                 let frame = if splash {
                     let mut f = render::Frame::new();
-                    f.center("RC9.14", 36, 1);
+                    f.center("RC9.20", 36, 1);
                     f.center(if left { "LEFT" } else { "RIGHT" }, 52, 1);
                     f.hardware()
                 } else {

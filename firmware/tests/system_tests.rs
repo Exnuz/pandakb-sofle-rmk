@@ -178,6 +178,11 @@ pub fn verify() {
     pick(1);
     assert_eq!(LOG.lock().unwrap().len(), 1);
     LOG.lock().unwrap().clear();
+    sys::TEST.store(true, Relaxed);
+    assert!(menu::intercept_recovery(key(7, 3, true)));
+    sys::TEST.store(false, Relaxed);
+    assert!(menu::intercept_recovery(key(7, 3, false)));
+    assert!(!menu::intercept_recovery(key(7, 3, false)));
     // Shortcuts retain Vial IDs and the same effect mapping.
     for i in 6..10 {
         close();

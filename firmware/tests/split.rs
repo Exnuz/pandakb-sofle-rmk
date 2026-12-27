@@ -485,13 +485,13 @@ mod hybrid {
         }
         r.hello(1, f, 5);
         assert!(!r.wire(6, 1, f, [255; 3]));
-        assert!(!r.wire(70, 1, f, [255; 3]));
-        assert!(!r.wire(71, 2, f, [255; 3]));
-        assert!(r.wire(72, 1, f, [255; 3]));
-        assert!(r.active(135));
-        assert!(!r.active(136));
-        r.hello(2, f, 137);
-        assert!(!r.wire(138, 1, f, [255; 3]));
+        assert!(!r.wire(106, 1, f, [255; 3]));
+        assert!(!r.wire(107, 2, f, [255; 3]));
+        assert!(r.wire(108, 1, f, [255; 3]));
+        assert!(r.active(207));
+        assert!(!r.active(208));
+        r.hello(2, f, 209);
+        assert!(!r.wire(210, 1, f, [255; 3]));
     }
     #[test]
     fn fastest_transport_wins_and_no_duplicate_on_crossover() {
@@ -548,10 +548,10 @@ mod hybrid {
         r.radio(s.update(4, 5, true));
         assert_eq!(r.pop().unwrap().id, 29);
         r.disconnect(20);
-        assert_eq!(r.expiry(), Some(73));
-        r.tick(72);
+        assert_eq!(r.expiry(), Some(109));
+        r.tick(108);
         assert_eq!(r.pop(), None);
-        r.tick(73);
+        r.tick(109);
         assert_eq!(
             r.pop(),
             Some(Edge {
@@ -560,10 +560,10 @@ mod hybrid {
                 resync: true
             })
         );
-        r.tick(74);
+        r.tick(110);
         assert_eq!(r.pop(), None);
-        assert!(!r.wire(80, 321, s.frame, s.history));
-        assert!(r.wire(88, 321, s.frame, s.history));
+        assert!(!r.wire(116, 321, s.frame, s.history));
+        assert!(r.wire(124, 321, s.frame, s.history));
         assert_eq!(
             r.pop(),
             Some(Edge {
@@ -572,7 +572,7 @@ mod hybrid {
                 resync: true
             })
         );
-        r.hello(321, s.frame, 91);
+        r.hello(321, s.frame, 127);
         assert_eq!(r.pop(), None);
         r.radio(s.update(4, 5, false));
         assert_eq!(r.pop().unwrap().down, false);
@@ -601,11 +601,11 @@ mod hybrid {
         assert!(!r.wire(22, 321, Frame { seq: 0, held: 4 }, [255; 3]));
         let invalid = Frame {
             seq: 1,
-            held: 1 << 30,
+            held: 3 << 30,
         };
         assert!(!r.wire(28, 321, invalid, [255; 3]));
         r.radio(invalid);
-        assert!(!r.active(73));
+        assert!(!r.active(109));
         assert!(r.pop().is_none());
     }
     #[test]
@@ -617,8 +617,8 @@ mod hybrid {
         s.update(0, 1, true);
         s.update(0, 1, false);
         s.update(0, 2, true);
-        assert!(r.wire(12, 321, s.frame, s.history));
-        assert!(r.wire(43, 321, s.frame, s.history));
+        assert!(!r.wire(12, 321, s.frame, s.history));
+        assert!(!r.wire(43, 321, s.frame, s.history));
         assert!(r.pop().is_none());
         assert!(r.wire(44, 321, s.frame, s.history));
         assert_eq!(

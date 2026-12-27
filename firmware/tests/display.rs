@@ -722,7 +722,7 @@ fn verify_presentation() {
     assert_eq!(render::graph_scale(&[255; 30], 999), 180);
     assert_eq!(render::graph_scale(&zero, 0), 180);
     println!(
-        "PASS RC9.14 presentation: 8 distinct layers; 30 menu pages with scrolling and cache/pixel equivalence; peak WPM buckets/fixed scale; USB/battery/eco sleep, menu wake, phase stability, right disconnect fade and static RGB/OLED keys"
+        "PASS RC9.20 presentation: 8 distinct layers; 30 menu pages with scrolling and cache/pixel equivalence; peak WPM buckets/fixed scale; USB/battery/eco sleep, menu wake, phase stability, right disconnect fade and static RGB/OLED keys"
     );
 }
 

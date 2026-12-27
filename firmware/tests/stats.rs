@@ -16,6 +16,9 @@ impl Instant {
 mod journal;
 #[path = "../../rmk-ui-core/rmk/src/panda_stats.rs"]
 mod panda_stats;
+mod panda_link {
+    pub fn restore(_: [u8; 11]) {}
+}
 mod panda_prefs {
     pub fn restore_extra(_: [u8; 16]) {}
     pub fn next_page(page: u8, next: bool) -> u8 {
@@ -140,6 +143,7 @@ fn progress(n: u32) -> Progress {
         left_keys: n,
         right_keys: 0,
         gesture_rate: 0,
+        link: [0; 11],
         options: [0; 16],
     }
 }
@@ -319,7 +323,7 @@ fn journal_roundtrip_crc_marker_and_version() {
     let p = progress(u32::MAX);
     let bytes = journal::encode(p, u32::MAX);
     assert_eq!(journal::decode(&bytes), Some((u32::MAX, p)));
-    for index in 0..60 {
+    for index in 0..72 {
         let mut broken = bytes;
         broken[index] ^= 1;
         assert_eq!(journal::decode(&broken), None, "{index}");
@@ -590,4 +594,23 @@ fn progress_v2_migrates_all_previous_fields_without_options() {
     covered.extend_from_slice(&data[16..44]);
     data[12..16].copy_from_slice(&panda_record::crc(&covered).to_le_bytes());
     assert_eq!(journal::decode(&data), Some((4, expected)));
+}
+
+#[test]
+fn journal_v3_migrates_v4_retains_link_on_xp_reset() {
+    let mut old = progress(981);
+    old.options[7] = 255;
+    let mut data = journal::encode(old, 1);
+    data[8..12].copy_from_slice(&44u32.to_le_bytes());
+    data[29] = 3;
+    data[60..124].fill(255);
+    let crc = panda_record::crc(&[&data[4..12], &data[16..60]].concat());
+    data[12..16].copy_from_slice(&crc.to_le_bytes());
+    assert_eq!(journal::decode(&data), Some((1, old)));
+    old.link = [1, 2, 1, 55, 72, 80, 120, 0, 2, 3, 1];
+    let mut state = State::new();
+    state.restore(old);
+    state.reset(25);
+    assert_eq!(state.progress.link, old.link);
+    assert_eq!(journal::decode(&journal::encode(old, 2)), Some((2, old)));
 }

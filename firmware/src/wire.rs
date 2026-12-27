@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
-//! RC9.14 experimental one-wire matrix link. Requires verified P0.08 wiring,
+//! RC9.20 experimental one-wire matrix link. Requires verified P0.08 wiring,
 //! a common ground and compatible logic levels. Cannot isolate power rails.
 //! UARTE1 alternates directions only while disabled. P0.08 either samples
 //! with a pull-up or drives low (S0D1). No busy waits or extra IRQ handlers.
 #[path = "wire_codec.rs"]
 mod codec;
 
-use codec::{Cadence, QUERY, REPLY};
+use codec::{CONTROL, Cadence, EMPTY, LONG_QUERY, LONG_REPLY, QUERY, REPLY, TURN_US};
 use core::sync::atomic::{Ordering, compiler_fence};
 use embassy_nrf::{
     Peri,
@@ -20,24 +20,22 @@ use embassy_nrf::{
 };
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use nrf_mpsl::{Hfclk, MultiprotocolServiceLayer};
-use rmk::split::hybrid;
+use rmk::{panda_link as policy, split::hybrid};
 use static_cell::StaticCell;
 
 const PIN: Psel = Psel(8);
 const NC: Psel = Psel(1 << 31);
 const STOP_US: u64 = 1200;
-const TURN_US: u64 = 900;
 const DISCOVERY_MS: u64 = 500;
-const BAUD: u64 = 57_600;
 
 // EasyDMA uses one static RAM allocation throughout the task. A STOP or
 // FLUSHRX failure retires the allocation and the link until the next reset.
-static DMA: StaticCell<[u8; REPLY]> = StaticCell::new();
+static DMA: StaticCell<[u8; LONG_REPLY]> = StaticCell::new();
 struct Link {
     _uart: Peri<'static, UARTE1>,
     mpsl: &'static MultiprotocolServiceLayer<'static>,
     pin: Flex<'static>,
-    mem: &'static mut [u8; REPLY],
+    mem: &'static mut [u8; LONG_REPLY],
 }
 
 async fn wait(us: u64, event: impl Fn() -> bool) -> bool {
@@ -51,6 +49,12 @@ async fn wait(us: u64, event: impl Fn() -> bool) -> bool {
         }
         Timer::after_micros(110).await;
     }
+}
+
+/// A delayed STOP is recoverable only after hardware confirms DMA has ended.
+/// Keep the original static buffer alive and never blindly restart a busy DMA.
+async fn stop_confirmed(event: impl Fn() -> bool) -> bool {
+    wait(STOP_US, &event).await || wait(8_000, event).await
 }
 
 impl Link {
@@ -88,7 +92,7 @@ impl Link {
     }
     // Ok(false) means the exchange failed. Err(()) indicates lost DMA
     // ownership and permanently disables this task without touching memory.
-    async fn transmit(&mut self, data: &[u8]) -> Result<bool, ()> {
+    async fn transmit(&mut self, data: &[u8], deadline: Option<Instant>) -> Result<bool, ()> {
         if self.pin.is_low() {
             return Ok(false);
         }
@@ -101,12 +105,16 @@ impl Link {
         tx.maxcnt().write(|w| w.set_maxcnt(data.len() as _));
         UART.events_dma().tx().end().write_value(0);
         UART.events_txstopped().write_value(0);
+        if deadline.is_some_and(|at| Instant::now() >= at) || self.pin.is_low() {
+            self.release();
+            return Ok(false);
+        }
         compiler_fence(Ordering::SeqCst);
         UART.tasks_dma().tx().start().write_value(1);
-        Timer::after_micros(data.len() as u64 * 10_000_000 / BAUD).await;
+        Timer::after_micros(codec::duration(data.len())).await;
         let done = wait(STOP_US, || UART.events_dma().tx().end().read() != 0).await;
         UART.tasks_dma().tx().stop().write_value(1);
-        if !wait(STOP_US, || UART.events_txstopped().read() != 0).await {
+        if !stop_confirmed(|| UART.events_txstopped().read() != 0).await {
             return Err(());
         }
         compiler_fence(Ordering::SeqCst);
@@ -115,9 +123,9 @@ impl Link {
         Ok(sent)
     }
 
-    async fn receive<const N: usize>(&mut self) -> Result<Option<[u8; N]>, ()> {
+    async fn receive<const N: usize>(&mut self) -> Result<[u8; N], u8> {
         const {
-            assert!(N <= REPLY);
+            assert!(N <= LONG_REPLY);
         }
         UART.psel().rxd().write_value(PIN);
         self.enable();
@@ -130,14 +138,14 @@ impl Link {
         UART.events_rxto().write_value(0);
         compiler_fence(Ordering::SeqCst);
         UART.tasks_dma().rx().start().write_value(1);
-        Timer::after_micros(N as u64 * 10_000_000 / BAUD + TURN_US / 2).await;
-        let done = wait(3000, || {
+        Timer::after_micros(codec::duration(N) + TURN_US / 2).await;
+        let done = wait(codec::RX_MARGIN_US, || {
             UART.events_dma().rx().end().read() != 0 || UART.events_error().read() != 0
         })
         .await;
         UART.tasks_dma().rx().stop().write_value(1);
-        if !wait(STOP_US, || UART.events_rxto().read() != 0).await {
-            return Err(());
+        if !stop_confirmed(|| UART.events_rxto().read() != 0).await {
+            return Err(3);
         }
         compiler_fence(Ordering::SeqCst);
         let result =
@@ -151,17 +159,21 @@ impl Link {
             };
         // STOPRX can leave bytes in the UART FIFO. Drain them into the same
         // buffer before changing the peripheral direction.
-        rx.maxcnt().write(|w| w.set_maxcnt(REPLY as _));
+        rx.ptr().write_value(self.mem.as_mut_ptr() as u32);
+        rx.maxcnt().write(|w| w.set_maxcnt(LONG_REPLY as _));
         UART.events_dma().rx().end().write_value(0);
         compiler_fence(Ordering::SeqCst);
         UART.tasks_flushrx().write_value(1);
-        if !wait(STOP_US, || UART.events_dma().rx().end().read() != 0).await {
-            return Err(());
+        if !stop_confirmed(|| UART.events_dma().rx().end().read() != 0).await {
+            return Err(3);
         }
         compiler_fence(Ordering::SeqCst);
         let empty = rx.amount().read().amount() == 0;
         self.release();
-        Ok(if empty { result } else { None })
+        if !empty {
+            return Err(7);
+        }
+        result.ok_or(if done { 7 } else { 1 })
     }
 
     async fn poll(
@@ -169,72 +181,133 @@ impl Link {
         id: u16,
         cookie: u16,
         ack: bool,
-    ) -> Result<Option<codec::Snapshot>, ()> {
+    ) -> Result<(codec::Snapshot, [u8; CONTROL]), u8> {
         if self.pin.is_low() {
-            return Ok(None);
+            return Err(4);
         }
-        let Some(_clock) = self.clock().await else {
-            return Ok(None);
+        let _clock = self.clock().await.ok_or(5u8)?;
+        let long = codec::extended(cookie, rmk::DIAGNOSTIC_SPLIT.load(Ordering::Relaxed));
+        let pulse = if long {
+            codec::LONG_PULSE
+        } else {
+            codec::SHORT_PULSE
         };
-        // Wake RIGHT via low-power GPIO SENSE. Release before arming RX.
+        if self.pin.is_low() {
+            return Err(4);
+        }
         self.open_drain();
         self.pin.set_low();
-        Timer::after_micros(460).await;
+        Timer::after_micros(pulse).await;
         self.pin.set_high();
         self.pin.set_as_input(Pull::Up);
+        let rise = Instant::now();
         Timer::after_micros(TURN_US).await;
-        if !self.transmit(&codec::query(id, cookie, ack)).await? {
-            return Ok(None);
+        let deadline = Some(rise + Duration::from_micros(2_000));
+        let (snap, payload) = if long {
+            let frame = codec::long_query(id, cookie, ack, hybrid::left_payload());
+            if !self.transmit(&frame, deadline).await.map_err(|_| 3u8)? {
+                return Err(7);
+            }
+            let reply = self.receive::<LONG_REPLY>().await?;
+            let snap = codec::read_reply(&reply, id, cookie).ok_or(2u8)?;
+            (snap, reply[14..14 + CONTROL].try_into().unwrap())
+        } else {
+            if !self
+                .transmit(&codec::query(id, cookie, ack), deadline)
+                .await
+                .map_err(|_| 3u8)?
+            {
+                return Err(7);
+            }
+            let reply = self.receive::<REPLY>().await?;
+            (codec::read_reply(&reply, id, cookie).ok_or(2u8)?, EMPTY)
+        };
+        // A stall while awaiting DMA must not refresh an obsolete sample.
+        let bytes = if long {
+            LONG_QUERY + LONG_REPLY
+        } else {
+            QUERY + REPLY
+        };
+        if rise.elapsed().as_micros() > codec::duration(bytes) + 10_000 {
+            return Err(6);
         }
-        Ok(self
-            .receive::<REPLY>()
-            .await?
-            .and_then(|frame| codec::read_reply(&frame, id, cookie)))
+        Ok((snap, payload))
     }
 
     async fn left(&mut self) -> Result<(), ()> {
         let mut cadence = Cadence::default();
         let mut id = 0u16;
         loop {
-            let cookie = hybrid::left_cookie();
-            if cookie == 0 {
+            let mode = policy::mode();
+            if mode == 1 || !hybrid::allow_wire() {
                 cadence = Cadence::default();
-                Timer::after_millis(DISCOVERY_MS).await;
+                Timer::after_millis(250).await;
                 continue;
             }
+            // Discovery is an unacknowledged compact poll. The merger validates
+            // the returned peer against BLE if present and requires two frames.
+            let cookie = if hybrid::wired_active() {
+                hybrid::left_cookie()
+            } else {
+                0
+            };
             id = id.wrapping_add(1);
-            let started = Instant::now();
-            let result = self
-                .poll(id, cookie, cadence.ack(cookie))
-                .await?
-                .filter(|_| {
-                    started.elapsed().as_micros() <= 20_000 && hybrid::left_cookie() == cookie
-                });
-            let accepted = result.is_some_and(|(seq, keys, cookie, history)| {
-                hybrid::left_receive(seq, keys, cookie, history)
-            });
-            let delay = cadence.finish(result.is_some(), if accepted { cookie } else { 0 });
+            let start = Instant::now();
+            let result = self.poll(id, cookie, cadence.ack(cookie)).await;
+            let elapsed = start.elapsed().as_micros().min(u32::MAX as u64) as u32;
+            let mut accepted = 0;
+            let fault = match result {
+                Ok(((seq, keys, remote, history), payload))
+                    if policy::mode() != 1 && (cookie == 0 || cookie == hybrid::left_cookie()) =>
+                {
+                    if hybrid::left_receive(seq, keys, remote, history) {
+                        accepted = remote;
+                        if cookie != 0 && payload != EMPTY {
+                            hybrid::left_control(payload);
+                        }
+                    }
+                    0
+                }
+                Ok(_) => 6,
+                Err(code) => code,
+            };
+            let delay = cadence.finish(fault == 0, accepted, policy::idle());
+            policy::sample(
+                fault == 0,
+                elapsed,
+                if fault != 3 && cadence.degraded() {
+                    8
+                } else {
+                    fault
+                },
+            );
+            if fault == 3 {
+                return Err(());
+            }
             Timer::after_millis(delay).await;
         }
     }
 
     async fn right(&mut self) -> Result<(), ()> {
         let mut last_sent = None;
+        let mut last_seq = 0;
         let mut sent_at = Instant::now();
+        hybrid::begin_right();
         loop {
-            if hybrid::right_snapshot().2 == 0 || self.pin.is_low() {
+            if !hybrid::allow_wire() || self.pin.is_low() {
                 Timer::after_millis(DISCOVERY_MS).await;
                 continue;
             }
             self.pin.wait_for_low().await;
-            let started = Instant::now();
-            // Start the crystal during the wake pulse. The line can already
-            // be released by the time wait_for_high is armed.
+            let wake = Instant::now();
+            if !hybrid::allow_wire() {
+                continue;
+            }
             let Some(_clock) = self.clock().await else {
                 Timer::after_millis(DISCOVERY_MS).await;
                 continue;
             };
-            if with_timeout(Duration::from_millis(3), self.pin.wait_for_high())
+            if with_timeout(Duration::from_millis(4), self.pin.wait_for_high())
                 .await
                 .is_err()
             {
@@ -242,30 +315,57 @@ impl Link {
                 Timer::after_millis(DISCOVERY_MS).await;
                 continue;
             }
-            if let Some(frame) = self.receive::<QUERY>().await? {
-                let cookie = hybrid::right_snapshot().2;
-                if let Some((id, ack)) = codec::read_query(&frame, cookie) {
-                    Timer::after_micros(TURN_US).await;
-                    let snapshot = hybrid::right_snapshot();
-                    if started.elapsed().as_micros() > 10_000 || cookie != snapshot.2 {
-                        last_sent = None;
-                        continue;
-                    }
-                    if ack && codec::confirms(last_sent, id, cookie, sent_at.elapsed().as_micros())
-                    {
-                        hybrid::right_ack();
-                    }
-                    sent_at = Instant::now();
-                    last_sent = self
-                        .transmit(&codec::reply(id, snapshot))
-                        .await?
-                        .then_some((id, cookie));
+            // The pulse selects the expected DMA width. A wrong guess due to
+            // preemption cannot pass the size tag and CRC checks.
+            let rise = Instant::now();
+            let long = codec::is_long(wake.elapsed().as_micros());
+            let cookie = hybrid::right_snapshot().2;
+            let received = if long {
+                self.receive::<LONG_QUERY>().await.map(|frame| {
+                    codec::read_query(&frame, cookie)
+                        .map(|(id, ack)| (id, ack, frame[6..6 + CONTROL].try_into().unwrap()))
+                })
+            } else {
+                self.receive::<QUERY>().await.map(|frame| {
+                    codec::read_query(&frame, cookie).map(|(id, ack)| (id, ack, EMPTY))
+                })
+            };
+            let (id, ack, payload) = match received {
+                Ok(Some(v)) => v,
+                Err(3) => return Err(()),
+                _ => {
+                    drop(_clock);
+                    Timer::after_millis(16).await;
                     continue;
                 }
+            };
+            Timer::after_micros(TURN_US).await;
+            let n = if long { LONG_QUERY } else { QUERY };
+            let deadline = rise + Duration::from_micros(codec::duration(n) + codec::TX_WINDOW_US);
+            let snap = hybrid::right_snapshot();
+            if !codec::can_answer(n, rise.elapsed().as_micros())
+                || cookie != snap.2
+                || !hybrid::allow_wire()
+            {
+                last_sent = None;
+                continue;
             }
-            // Ignore noise, cut the cost of a miswired or floating input.
-            drop(_clock);
-            Timer::after_millis(16).await;
+            if ack && codec::confirms(last_sent, id, cookie, sent_at.elapsed().as_micros()) {
+                hybrid::right_ack(last_seq);
+            }
+            sent_at = Instant::now();
+            let sent = if long {
+                let response = codec::long_reply(id, snap, hybrid::right_payload());
+                self.transmit(&response, Some(deadline)).await?
+            } else {
+                self.transmit(&codec::reply(id, snap), Some(deadline))
+                    .await?
+            };
+            last_sent = sent.then_some((id, cookie));
+            last_seq = snap.0;
+            if sent && payload != EMPTY && hybrid::allow_wire() {
+                hybrid::right_control(payload);
+            }
         }
     }
 }
@@ -281,7 +381,7 @@ pub async fn run(
         _uart: uart,
         mpsl,
         pin: Flex::new(data),
-        mem: DMA.init([0; REPLY]),
+        mem: DMA.init([0; LONG_REPLY]),
     };
     link.release();
     let _ = if left {

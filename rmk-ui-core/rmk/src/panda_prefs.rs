@@ -74,6 +74,7 @@ pub fn receive_right(bits: u16) {
 pub fn commit_extra() {
     stats::set_gesture_rate(sys::GESTURE_RATE.load(Relaxed));
     stats::set_options(extra());
+    stats::set_link(crate::panda_link::settings());
 }
 pub fn export() -> [u8; 28] {
     let mut v = [0; 28];

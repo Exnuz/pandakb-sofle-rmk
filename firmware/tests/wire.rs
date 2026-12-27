@@ -9,8 +9,8 @@ const SNAP: Snapshot = (65535, 0x3fff_ffff, 123, [0, 29, 255]);
 fn ack_requires_recent_matching_send_even_across_wrap() {
     assert!(!confirms(None, 1, 123, 0));
     let last = Some((65535, 123));
-    assert!(confirms(last, 0, 123, 32_000));
-    assert!(!confirms(last, 0, 123, 32_001));
+    assert!(confirms(last, 0, 123, 78_000));
+    assert!(!confirms(last, 0, 123, 78_001));
     assert!(!confirms(last, 0, 124, 9));
     assert!(!confirms(last, 1, 123, 9));
 }
@@ -51,11 +51,7 @@ fn reject_every_single_bit_corruption() {
 
 #[test]
 fn invalid_matrix_or_history_rejected_even_with_good_crc() {
-    for snap in [
-        (3, 1 << 30, 123, [255; 3]),
-        (3, 1 << 31, 123, [255; 3]),
-        (3, 0, 123, [1, 30, 4]),
-    ] {
+    for snap in [(3, 3 << 30, 123, [255; 3]), (3, 0, 123, [1, 32, 4])] {
         assert!(read_reply(&reply(5, snap), 5, 123).is_none());
     }
 }
@@ -63,17 +59,95 @@ fn invalid_matrix_or_history_rejected_even_with_good_crc() {
 #[test]
 fn fast_confirmation_and_bounded_retry_burst() {
     let mut link = Cadence::default();
-    assert_eq!(link.finish(false, 0), 500);
-    assert_eq!(link.finish(true, 0), 1);
+    assert_eq!(link.finish(false, 0, false), 500);
+    assert_eq!(link.finish(true, 0, false), 1);
     assert!(!link.ack(0));
     assert!(!link.ack(123));
-    assert_eq!(link.finish(true, 123), 1);
+    assert_eq!(link.finish(true, 123, false), 1);
     assert!(link.ack(123));
     assert!(!link.ack(999));
-    assert_eq!(link.finish(false, 0), 1);
+    assert_eq!(link.finish(false, 0, false), 1);
     assert!(!link.ack(123));
-    assert_eq!(link.finish(false, 0), 1);
-    assert_eq!(link.finish(false, 0), 500);
-    assert_eq!(link.finish(true, 321), 1);
+    assert_eq!(link.finish(false, 0, false), 1);
+    assert_eq!(link.finish(false, 0, false), 500);
+    assert_eq!(link.finish(true, 321, false), 1);
     assert!(link.ack(321));
+}
+
+#[test]
+fn discovery_never_applies_unbound_control_or_ack() {
+    assert_eq!(read_query(&query(7, 0, false), 123), Some((7, false)));
+    assert_eq!(read_reply(&reply(7, SNAP), 7, 0), Some(SNAP));
+    assert!(read_query(&query(7, 0, true), 123).is_none());
+    assert!(read_query(&long_query(7, 0, false, [4; CONTROL]), 123).is_none());
+    assert!(read_reply(&long_reply(7, SNAP, [5; CONTROL]), 7, 0).is_none());
+    assert!(!extended(0, false));
+    assert!(!extended(0, true));
+    assert_eq!(EMPTY, [255; 32]);
+    assert!(extended(123, false));
+    assert!(!extended(123, true));
+}
+#[test]
+fn fixed_width_payload_crc_covers_both_directions_and_encoder_markers() {
+    let payload = core::array::from_fn(|i| (i * 7) as u8);
+    for marker in [30u8, 31] {
+        let snap = (44, 1 << marker, 2, [marker, 14, marker]);
+        let a = long_query(78, 2, true, payload);
+        let b = long_reply(78, snap, payload);
+        assert!(is_long(LONG_PULSE));
+        assert!(!is_long(SHORT_PULSE));
+        assert_eq!(read_query(&a, 2), Some((78, true)));
+        assert_eq!(read_reply(&b, 78, 2), Some(snap));
+        assert_eq!(a[6..6 + CONTROL], payload);
+        assert_eq!(b[14..14 + CONTROL], payload);
+        let short: [u8; QUERY] = a[..QUERY].try_into().unwrap();
+        assert_eq!(read_query(&short, 2), None);
+        for i in 0..a.len() * 8 {
+            let mut f = a;
+            f[i / 8] ^= 1 << (i % 8);
+            assert!(read_query(&f, 2).is_none());
+        }
+        for i in 0..b.len() * 8 {
+            let mut f = b;
+            f[i / 8] ^= 1 << (i % 8);
+            assert!(read_reply(&f, 78, 2).is_none());
+        }
+    }
+}
+#[test]
+fn slot_accounts_for_full_reply_and_rejects_late_tx() {
+    for (q, r) in [(QUERY, REPLY), (LONG_QUERY, LONG_REPLY)] {
+        let earliest_left_finish = TURN_US + duration(q) + duration(r) + TURN_US / 2 + RX_MARGIN_US;
+        for delay in (0..=12000).step_by(50) {
+            let start = 2 * TURN_US + duration(q) + delay;
+            if can_answer(q, start) {
+                // Even with a 1 ms timestamp skew, leave end-of-frame headroom.
+                assert!(start + 1000 + duration(r) < earliest_left_finish);
+            }
+            if delay > 3000 {
+                assert!(!can_answer(q, start));
+            }
+        }
+        assert!(can_answer(q, 2 * TURN_US + duration(q) + 250));
+    }
+}
+#[test]
+fn adaptive_idle_and_recovery() {
+    let mut c = Cadence::default();
+    for _ in 0..3 {
+        assert_eq!(c.finish(false, 0, true), 500);
+    }
+    assert_eq!(c.finish(false, 0, true), 2000);
+    assert_eq!(c.finish(true, 0, true), 1);
+    assert_eq!(c.finish(true, 3, true), 23);
+    assert!(c.ack(3));
+    for _ in 0..3 {
+        assert_eq!(c.finish(false, 0, false), 1);
+        assert_eq!(c.finish(true, 3, false), 1);
+    }
+    assert_eq!(c.finish(false, 0, false), 750);
+    assert!(c.degraded());
+    assert!(!c.ack(3));
+    assert_eq!(c.finish(true, 0, false), 1);
+    assert!(!c.degraded());
 }

@@ -7,6 +7,7 @@ use core::{
 };
 use embassy_sync::{blocking_mutex::Mutex, signal::Signal};
 const EMPTY: Progress = Progress {
+    link: [0; 11],
     options: [0; 16],
     left_keys: 0,
     right_keys: 0,
@@ -50,6 +51,7 @@ pub fn set_primary(primary: bool) {
     PRIMARY.store(primary, Relaxed);
     if primary && LOADED.load(Relaxed) && !APPLIED.swap(true, Relaxed) {
         let progress = STORED.lock(|value| value.get());
+        crate::panda_link::restore(progress.link);
         crate::panda_prefs::restore_extra(progress.options);
         crate::panda_system::GESTURE_RATE.store(progress.gesture_rate, Relaxed);
         STATE.lock(|state| state.borrow_mut().restore(progress));
@@ -112,6 +114,10 @@ pub fn record(usage: u8, mods: u8, time: u32) {
         });
         changed(time);
     }
+}
+pub fn set_link(data: [u8; 11]) {
+    STATE.lock(|s| s.borrow_mut().progress.link = data);
+    changed(now());
 }
 pub fn set_options(options: [u8; 16]) {
     STATE.lock(|s| s.borrow_mut().progress.options = options);
@@ -209,6 +215,7 @@ pub async fn restore<F: embedded_storage_async::nor_flash::ReadNorFlash>(flash: 
     STORED.lock(|stored| stored.set(progress));
     LOADED.store(true, Relaxed);
     if PRIMARY.load(Relaxed) && !APPLIED.swap(true, Relaxed) {
+        crate::panda_link::restore(progress.link);
         crate::panda_prefs::restore_extra(progress.options);
         crate::panda_system::GESTURE_RATE.store(progress.gesture_rate, Relaxed);
         STATE.lock(|state| state.borrow_mut().restore(progress));
