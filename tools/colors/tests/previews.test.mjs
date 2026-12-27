@@ -5,8 +5,8 @@ import {sampleColor} from '../web/previews.mjs';
 import {frames} from '../web/oled.mjs';
 
 test('Each selectable OLED sample contains a complete 32 by 128 frame',()=>{
-  assert.equal(frames.length,28);
-  assert.equal(new Set(frames.slice(21)).size,7);
+  assert.equal(frames.length,29);
+  assert.equal(new Set(frames.slice(21)).size,8);
   for(const frame of frames)assert.match(frame,/^[0-9a-f]{1024}$/i);
 });
 test('Simulation respects key zones, Caps and blink without changing the source',()=>{

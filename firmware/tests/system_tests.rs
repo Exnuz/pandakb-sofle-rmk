@@ -337,6 +337,12 @@ pub fn verify() {
         panda_wpm::record(4, mods);
     }
     assert_eq!(panda_wpm::take(), 6);
+    panda_wpm::record_from(4, 2, true);
+    panda_wpm::record_from(5, 0, false);
+    panda_wpm::record_from(6, 1, true);
+    assert_eq!(panda_wpm::take_left(), 1);
+    assert_eq!(panda_wpm::take_left(), 0);
+    assert_eq!(panda_wpm::take(), 2);
     assert_eq!(panda_wpm::take(), 0);
     println!(
         "PASS RC9.14: paired encoders, menu & pairing guard, 60-key test isolation, RGB profiles, time wrap, Vial IDs and text-only WPM"

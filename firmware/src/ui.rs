@@ -216,7 +216,17 @@ fn system_model(
             diagnostics.ble_presses = link_config::radio_presses();
         }
     }
+    let live = if !left && page == 0 && v.page == 0 && hybrid::control_ready()
+        && link_config::settings()[1] == 1
+    {
+        rmk::panda_history::live_matrix(now)
+    } else {
+        None
+    };
+    let (live_keys, live_peak) = live.unwrap_or_default();
     render::SystemModel {
+        live_keys,
+        live_peak,
         diagnostics,
         route_progress: 0,
         key_route: hybrid::last_route(),
@@ -260,7 +270,7 @@ fn system_model(
             award,
             award_ms: age,
             award_value: v.award_value,
-            page: v.page,
+            page: if live.is_some() { 8 } else { v.page },
             gear: system::GEAR.load(Relaxed),
         },
         journal: if page == 29 {
@@ -530,6 +540,7 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
     let mut initialized = false;
     let mut previous = [0xFFu8; 512];
     let mut history = display_update::History::new();
+    let mut left_history = display_update::History::new();
     let mut notice = display_update::RouteNotice::default();
     let mut last_history = None;
     let mut had_control = false;
@@ -619,6 +630,18 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
             live_history[29] = live_history[29].max(shown.min(255) as u8);
             avg = mean;
         }
+        let shown = if left {
+            let speed = rmk::panda_wpm::LEFT_WPM.load(Relaxed);
+            left_history.update(uptime, speed);
+            if page == 0 && link_config::dashboard() == 1 {
+                live_history = left_history.live(speed);
+                speed
+            } else {
+                shown
+            }
+        } else {
+            shown
+        };
         let battery = battery_percent(left);
         let model = render::Model {
             wpm: shown,
@@ -768,7 +791,7 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
                         render::Frame::draw_keyed(&model, &system, tick, cached).hardware()
                     } else {
                         let mut f = render::Frame::new();
-                        f.center("RC9.42", 36, 1);
+                        f.center("RC9.43", 36, 1);
                         f.center(if left { "LEFT" } else { "RIGHT" }, 52, 1);
                         f.hardware()
                     };

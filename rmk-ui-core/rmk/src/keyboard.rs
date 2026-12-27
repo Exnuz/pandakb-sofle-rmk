@@ -1987,7 +1987,10 @@ impl<'a> Keyboard<'a> {
                     .enumerate()
                     .any(|(i, k)| i != slot && *k == usage)
             {
-                crate::panda_wpm::record(usage, modifiers);
+                let left = matches!(self.registered_keys[slot], Some(e)
+                    if matches!(e.pos, KeyboardEventPos::Key(p)
+                        if p.row < 5 && p.col < 6 && (p.row, p.col) != (4, 5)));
+                crate::panda_wpm::record_from(usage, modifiers, left);
                 crate::panda_stats::record(usage, modifiers, Instant::now().as_millis() as u32);
             }
         }

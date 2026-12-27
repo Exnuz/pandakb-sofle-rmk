@@ -143,6 +143,8 @@ pub struct Model<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SystemModel {
     pub diagnostics: Diagnostics,
+    pub live_keys: u64,
+    pub live_peak: u8,
     /// 0 = settled, 1..=16 is the remaining sweep across the link name.
     pub route_progress: u8,
     /// 0 use validated link, 1 BLE, 2 TRRS for the most recent key.
@@ -203,6 +205,8 @@ impl Default for SystemModel {
     fn default() -> Self {
         Self {
             diagnostics: Diagnostics::default(),
+            live_keys: 0,
+            live_peak: 0,
             route_progress: 0,
             key_route: 0,
             control_ready: false,
@@ -303,14 +307,14 @@ pub fn frame_key(left: bool, m: &Model, s: &SystemModel, tick: u64) -> FrameKey 
     let selected = items.get(m.selection as usize).copied().unwrap_or("");
     let mut significant = *s;
     significant.stats = Stats::default();
+    significant.live_keys = 0;
+    significant.live_peak = 0;
     if m.page == 0 {
-        // Compact home alone displays the remote battery estimate.
+        // Voltage and remote battery are only shown on dedicated pages.
         significant.current = 0;
         significant.saved = false;
         significant.dirty = false;
-        if !(left && s.diagnostics.screen() == 1) {
-            significant.right_battery = None;
-        }
+        significant.right_battery = None;
         significant.journal = [0; 2];
         significant.test_count = 0;
         significant.test_row = 255;
@@ -334,9 +338,6 @@ pub fn frame_key(left: bool, m: &Model, s: &SystemModel, tick: u64) -> FrameKey 
     } else if screen == 1 {
         significant.diagnostics = Diagnostics {
             screen,
-            usb: [false, s.diagnostics.usb[1]],
-            mv: s.diagnostics.mv,
-            right_rgb: s.diagnostics.right_rgb,
             ..Default::default()
         };
     } else if screen == 2 {
@@ -345,7 +346,7 @@ pub fn frame_key(left: bool, m: &Model, s: &SystemModel, tick: u64) -> FrameKey 
     let show_tiles = left && m.page == 0 && screen != 2;
     let telemetry = m.page == 0 && !left && (s.split_connected || s.control_ready);
     let award = telemetry && statistics::award_active(s);
-    let speed = telemetry && !award && s.stats.page == 0;
+    let speed = screen == 1 || (telemetry && !award && s.stats.page == 0);
     if telemetry {
         if award {
             significant.stats.award = s.stats.award;
@@ -353,8 +354,12 @@ pub fn frame_key(left: bool, m: &Model, s: &SystemModel, tick: u64) -> FrameKey 
             significant.stats.total = s.stats.total;
             significant.stats.gear = s.stats.gear;
         } else {
-            significant.stats.page = s.stats.page.min(7);
-            match s.stats.page.min(7) {
+            significant.stats.page = if s.stats.page == 8 {
+                8
+            } else {
+                s.stats.page.min(7)
+            };
+            match significant.stats.page {
                 0 => {
                     significant.stats.avg = s.stats.avg;
                     significant.stats.graph_period = s.stats.graph_period;
@@ -364,6 +369,10 @@ pub fn frame_key(left: bool, m: &Model, s: &SystemModel, tick: u64) -> FrameKey 
                     if s.stats.marker {
                         significant.stats.best = s.stats.best;
                     }
+                }
+                8 => {
+                    significant.live_keys = s.live_keys;
+                    significant.live_peak = s.live_peak;
                 }
                 7 => significant.stats.fingers = s.stats.fingers,
                 1 => {
@@ -404,11 +413,7 @@ pub fn frame_key(left: bool, m: &Model, s: &SystemModel, tick: u64) -> FrameKey 
             m.link as u16,
             m.page as u16,
             if m.page != 0 { m.selection as u16 } else { 0 },
-            if m.page == 3 || screen == 1 {
-                m.brightness as u16
-            } else {
-                0
-            },
+            if m.page == 3 { m.brightness as u16 } else { 0 },
             0,
         ],
         system: significant,
@@ -569,43 +574,20 @@ impl Frame {
         }
         self.pair(side, &text, y);
     }
-    fn compact(&mut self, m: &Model, s: &SystemModel) {
-        let d = s.diagnostics;
-        for y in [39, 76] {
-            self.rect(1, y, 30, 1, true);
-        }
-        for i in 0..2 {
-            let y = 13 + i as i16 * 33;
-            let online = i == 0 || s.split_connected || s.wired_active;
-            let (side, usb, bat, rgb) = if i == 0 {
-                ("L", m.usb, m.battery, Some(m.brightness))
-            } else {
-                ("R", d.usb[1], s.right_battery, d.right_rgb)
-            };
-            let mut t = heapless::String::<10>::new();
-            if online && (1000..=9999).contains(&d.mv[i]) {
-                let cv = (d.mv[i] + 5) / 10;
-                write!(t, "{}.{:02}V", cv / 100, cv % 100).ok();
-            } else {
-                t.push_str("--").ok();
-            }
-            for (row, label, value) in [(0, side, None), (9, "BAT", bat), (18, "RGB", rgb)] {
-                if row != 0 {
-                    t.clear();
-                    if !online {
-                        t.push_str("OFF").ok();
-                    } else if row == 9 && usb {
-                        t.push_str("USB").ok();
-                    } else if let Some(v) = value {
-                        write!(t, "{}%", v.min(100)).ok();
-                    } else {
-                        t.push_str("--").ok();
-                    }
-                }
-                self.text(label, 1, y + row, 1, true);
-                self.text(&t, 31 - Self::text_width(&t, 1), y + row, 1, true);
+    fn compact(&mut self, m: &Model) {
+        self.center("WPM", 8, 1);
+        statistics::speed_digits(self, m.wpm, 14);
+        // Keep 15 peak buckets. A 50 WPM floor avoids amplifying idle noise.
+        let values = statistics::bars(m.history);
+        let maximum = values.iter().copied().max().unwrap_or(0);
+        let scale = u16::from(maximum.max(50)).div_ceil(10) * 10;
+        for (i, value) in values.iter().enumerate() {
+            let height = ((u16::from(*value) * 39 + scale / 2) / scale) as i16;
+            if height != 0 {
+                self.rect(1 + i as i16 * 2, 75 - height, 1, height, true);
             }
         }
+        self.rect(1, 76, 30, 1, true);
     }
     fn diagnostic(&mut self, s: &SystemModel) {
         let d = s.diagnostics;
@@ -676,11 +658,11 @@ impl Frame {
                 self.diagnostic(s);
                 return;
             }
-            1 => self.compact(m, s),
+            1 => self.compact(m),
             #[cfg(not(feature = "no-pet"))]
             _ => companion::draw(self, _key.pose),
             #[cfg(feature = "no-pet")]
-            _ => self.compact(m, s),
+            _ => self.compact(m),
         }
         let active = match m.layer {
             0 => 1,

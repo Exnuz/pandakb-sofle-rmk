@@ -511,3 +511,7 @@ async fn write_progress<F: embedded_storage_async::nor_flash::NorFlash>(
         }
     }
 }
+
+pub fn live_matrix() -> (u64, u8) {
+    STATE.lock(|state| state.borrow().live_matrix())
+}

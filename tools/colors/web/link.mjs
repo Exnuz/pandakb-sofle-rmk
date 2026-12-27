@@ -110,7 +110,7 @@ export function attachLink(root,session,run,notify,monitor,board,remember){
   const power=[t('Inherit','Наследовать'),'Auto','Eco','Normal'];
   const labels=[
    [t('Link','Связь'),['Auto',t('BLE only','Только BLE'),t('Prefer wire','Приоритет TRRS')]],
-   [t('Left OLED','Левый OLED'),[t('Panda','Панда'),t('Overview','Обзор'),t('Diagnostics','Диагностика')]],
+   [t('Left OLED','Левый OLED'),[t('Panda','Панда'),t('Overview · WPM + Live (9.43+)','Обзор · WPM + Live (9.43+)'),t('Diagnostics','Диагностика')]],
    [t('Sleep timers','Таймеры сна'),[t('Independent','Раздельные'),t('Follow LEFT','Как на LEFT')]],
    ['RGB LEFT %'],['RGB RIGHT %'],['VDDH LEFT ±mV'],['VDDH RIGHT ±mV'],
    [t('USB power profile','Профиль USB'),power],[t('Battery profile','Профиль батареи'),power],

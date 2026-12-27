@@ -10,7 +10,7 @@ fn fit(f: &mut Frame, text: &str, y: i16, largest: i16) {
 }
 // Fill the 30 inner columns without clipping the outside strokes.
 // Two digits use 14 columns each, three digits use 8 each.
-fn speed_digits(f: &mut Frame, wpm: u16) {
+pub(super) fn speed_digits(f: &mut Frame, wpm: u16, y: i16) {
     let v = wpm.min(999);
     let digits = [v / 100, v / 10 % 10, v % 10];
     let (start, pitch, edges) = if v < 100 {
@@ -25,7 +25,7 @@ fn speed_digits(f: &mut Frame, wpm: u16) {
                 if bits & (4 >> col) != 0 {
                     f.rect(
                         1 + i as i16 * pitch + edges[col],
-                        15 + row as i16 * 4,
+                        y + row as i16 * 4,
                         edges[col + 1] - edges[col],
                         4,
                         true,
@@ -312,6 +312,10 @@ pub(super) fn draw(f: &mut Frame, m: &Model, s: &SystemModel) {
         award(f, s);
         return;
     }
+    if s.stats.page == 8 {
+        live(f, s.live_keys, s.live_peak);
+        return;
+    }
     match s.stats.page.min(7) {
         7 => {
             f.badge("FINGERS", 12, true);
@@ -463,7 +467,7 @@ pub(super) fn draw(f: &mut Frame, m: &Model, s: &SystemModel) {
         }
         _ => {
             f.center("WPM", 9, 1);
-            speed_digits(f, m.wpm);
+            speed_digits(f, m.wpm, 15);
             let mut text = heapless::String::<16>::new();
             f.text(
                 match s.stats.graph_period {
@@ -528,6 +532,138 @@ pub(super) fn draw(f: &mut Frame, m: &Model, s: &SystemModel) {
                 .ok();
             }
             fit(f, &text, 111, 1);
+        }
+    }
+}
+
+// Pixel centers from the Sofle board map, in matrix order. Each half has
+// 29 keys, then one encoder switch which has no cell on this screen.
+#[rustfmt::skip]
+const LIVE_POSITIONS: [(u8, u8); 29] = [
+    (2,30), (6,30), (10,29), (14,28), (19,29), (23,29),
+    (2,35), (6,35), (10,34), (14,33), (19,34), (23,34),
+    (2,40), (6,40), (10,39), (14,38), (19,39), (23,39),
+    (2,45), (6,45), (10,44), (14,43), (19,44), (23,45),
+                    (10,49), (14,48), (19,49), (23,50), (27,52),
+];
+
+fn live(f: &mut Frame, keys: u64, peak: u8) {
+    f.center("LIVE", 10, 1);
+    f.rect(1, 17, 30, 1, true);
+    f.center("LEFT", 20, 1);
+    f.center("RIGHT", 60, 1);
+    f.rect(1, 97, 30, 1, true);
+    let mut held = 0u8;
+    for (side, mut bits) in [keys as u32, (keys >> 30) as u32].into_iter().enumerate() {
+        for (index, &(x, y)) in LIVE_POSITIONS.iter().enumerate() {
+            let (x, y) = if side == 0 {
+                (x as i16, y as i16)
+            } else {
+                (31 - x as i16, 40 + y as i16)
+            };
+            let inner_thumb = index == 28;
+            if bits & 1 != 0 {
+                held += 1;
+                f.rect(x - 1, y - 1, 3, if inner_thumb { 5 } else { 3 }, true);
+            } else {
+                f.px(x, y, true);
+                if inner_thumb {
+                    f.px(x, y + 2, true);
+                }
+            }
+            bits >>= 1;
+        }
+    }
+    for (label, n, y) in [("HELD", held, 101), ("PEAK", peak.clamp(held, 58), 110)] {
+        let t = count(n.into());
+        f.text(label, 1, y, 1, true);
+        f.text(&t, 31 - Frame::text_width(&t, 1), y, 1, true);
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    fn frame(keys: u64, peak: u8) -> Frame {
+        let mut f = Frame::new();
+        live(&mut f, keys, peak);
+        f
+    }
+    fn pixel(f: &Frame, x: usize, y: usize) -> bool {
+        f.pixels[(y / 8) * 32 + x] & (1 << (y % 8)) != 0
+    }
+
+    #[test]
+    fn live_maps_both_halves_and_excludes_encoder_switches() {
+        let idle = frame(0, 0);
+        let invalid = (1u64 << 29) | (u64::MAX << 59);
+        assert_eq!(frame(invalid, 0).pixels, idle.pixels);
+        let mut used = [[false; 32]; 96];
+        for i in 0..60 {
+            let pos = i % 30;
+            if pos == 29 {
+                continue;
+            }
+            let x = [2, 6, 10, 14, 19, 23, 27][pos % 6 + if pos >= 24 { 2 } else { 0 }];
+            let y = match pos {
+                23 => 45,
+                24..=28 => [49, 48, 49, 50, 52][pos - 24],
+                _ => 28 + 5 * (pos / 6) + [2, 2, 1, 0, 1, 1][pos % 6],
+            };
+            let (x, y) = if i < 30 { (x, y) } else { (31 - x, y + 40) };
+            assert!(pixel(&idle, x, y));
+            let hit = frame(1 << i, 1);
+            let mut expected = frame(0, 1);
+            for row in y - 1..=y + if pos == 28 { 3 } else { 1 } {
+                for col in x - 1..=x + 1 {
+                    assert!(!used[row][col]);
+                    used[row][col] = true;
+                    expected.px(col as i16, row as i16, true);
+                }
+            }
+            expected.rect(26, 101, 5, 5, false);
+            expected.text("1", 28, 101, 1, true);
+            assert_eq!(
+                hit.pixels, expected.pixels,
+                "unexpected pixels for position {i}"
+            );
+        }
+        let all = frame(u64::MAX, 255);
+        let mut expected = Frame::new();
+        for row in [101, 110] {
+            expected.text("58", 24, row, 1, true);
+            for y in row..row + 5 {
+                for x in 24..31 {
+                    assert_eq!(pixel(&all, x, y as usize), pixel(&expected, x, y as usize));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn live_snapshot_duplicate_release_orders_and_peak_reset() {
+        let a = 1 << 28;
+        let b = 1 << 58;
+        let idle = frame(0, 0);
+        for (first, last) in [(a, b), (b, a)] {
+            let both = frame(first | last, 2);
+            assert_eq!(both.pixels, frame(first | last | first, 2).pixels);
+            let single = frame(last, 2);
+            assert_ne!(both.pixels, single.pixels);
+            for (key, x, y) in [(a, 27, 52), (b, 4, 92)] {
+                assert!(pixel(&both, x - 1, y));
+                assert_eq!(pixel(&single, x - 1, y), key == last);
+            }
+            let released = frame(0, 2);
+            for y in 0..128 {
+                for x in 0..32 {
+                    if !(110..115).contains(&y) {
+                        assert_eq!(pixel(&released, x, y), pixel(&idle, x, y));
+                    }
+                }
+            }
+            assert_ne!(released.pixels, idle.pixels);
+            assert_eq!(frame(0, 0).pixels, idle.pixels);
         }
     }
 }

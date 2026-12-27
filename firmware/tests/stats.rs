@@ -798,3 +798,24 @@ fn sync_does_not_import_undated_peaks_or_evict_idle_days() {
     assert_eq!(s.progress.days.map(|d| d.day), [201, 203, 202, 200]);
     assert_eq!(s.progress.days[0].chars, 2);
 }
+
+#[test]
+fn live_owners_and_reset() {
+    for order in [[0, 5], [5, 0]] {
+        let mut s = State::new();
+        for row in [4, 9] { s.key(row, 5, true, 1); }
+        assert_eq!(s.live_matrix(), (0, 0));
+        s.key(0, 0, true, 2);
+        s.key(0, 0, true, 3);
+        s.resync_key(5, 0, true, 4);
+        assert_eq!(s.live_matrix(), (1 | (1 << 30), 2));
+        s.key(order[0], 0, false, 5);
+        assert_eq!(s.live_matrix(), (1 << (order[1]*6), 2));
+        s.reset(6);
+        assert_eq!(s.live_matrix(), (1 << (order[1]*6), 1));
+        s.key(order[1], 0, false, 7);
+        s.key(5, 1, true, 8);
+        s.release_right();
+        assert_eq!(s.live_matrix(), (0, 1));
+    }
+}

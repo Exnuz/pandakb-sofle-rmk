@@ -19,6 +19,7 @@ pub(crate) fn current_wpm() -> u16 {
 pub struct WpmProcessor {
     wpm: u16,
     estimator: crate::panda_wpm::Estimator,
+    left_estimator: crate::panda_wpm::Estimator,
 }
 
 impl Default for WpmProcessor {
@@ -32,6 +33,7 @@ impl WpmProcessor {
         Self {
             wpm: 0,
             estimator: crate::panda_wpm::Estimator::new(),
+            left_estimator: crate::panda_wpm::Estimator::new(),
         }
     }
 
@@ -39,6 +41,8 @@ impl WpmProcessor {
         crate::panda_stats::tick(embassy_time::Instant::now().as_millis() as u32);
         let avg_wpm = self.estimator.sample(crate::panda_wpm::take());
 
+        let left = self.left_estimator.sample(crate::panda_wpm::take_left());
+        crate::panda_wpm::LEFT_WPM.store(left, Ordering::Relaxed);
         if avg_wpm != self.wpm {
             self.wpm = avg_wpm;
             CURRENT_WPM.store(self.wpm, Ordering::Relaxed);

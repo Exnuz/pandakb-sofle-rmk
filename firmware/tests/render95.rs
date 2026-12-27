@@ -1,4 +1,4 @@
-//! Standalone tests/preview of the actual RC9.42 renderer, without USB/BLE devices.
+//! Standalone tests/preview of the actual RC9.43 renderer, without USB/BLE devices.
 #![allow(dead_code, unexpected_cfgs)]
 extern crate self as embassy_time;
 pub struct Instant;
@@ -820,7 +820,7 @@ fn export_actual_framebuffer_preview() {
         examples.push((label, s, 0, 0, page, 100));
     }
     let mut html = String::from(
-        "<!doctype html><meta charset='utf-8'><title>RC9.42 actual framebuffer preview</title><style>body{background:#121720;color:#e8f1fa;font:14px system-ui;margin:28px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}.card{background:#1d2633;border-radius:12px;padding:12px}.pair{display:flex;gap:22px;justify-content:center}svg{width:96px;height:384px;border:6px solid #060a10;image-rendering:pixelated}h2{font-size:14px}</style><h1>RC9.42 · actual Rust framebuffer</h1><p>Top left shows the key path between halves (TRRS, BLE, or --). Bottom shows the host. HOST? means RIGHT awaits fresh status. Q is wire quality. MS is round-trip time in milliseconds. TR and BT count presses delivered by each path, ER counts errors. Default graph shows 15 × 4-second bars. Logical 32×128 view; hardware rotation is tested separately. No hardware connected.</p><div class='grid'>",
+        "<!doctype html><meta charset='utf-8'><title>RC9.43 actual framebuffer preview</title><style>body{background:#121720;color:#e8f1fa;font:14px system-ui;margin:28px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}.card{background:#1d2633;border-radius:12px;padding:12px}.pair{display:flex;gap:22px;justify-content:center}svg{width:96px;height:384px;border:6px solid #060a10;image-rendering:pixelated}h2{font-size:14px}</style><h1>RC9.43 · actual Rust framebuffer</h1><p>Top left shows the key path between halves (TRRS, BLE, or --). Bottom shows the host. HOST? means RIGHT awaits fresh status. Q is wire quality. MS is round-trip time in milliseconds. TR and BT count presses delivered by each path, ER counts errors. Default graph shows 15 × 4-second bars. Logical 32×128 view; hardware rotation is tested separately. No hardware connected.</p><div class='grid'>",
     );
     for (label, screen, event, page) in [
         ("Panda · cable connected", 0, 7, 0),
@@ -1084,6 +1084,8 @@ fn preview_913_and_event_frames() {
         assert_ne!(frame.pixels, frames[6]);
         frames.push(frame.pixels);
     }
+    let left_history =
+        core::array::from_fn(|i| [9, 12, 16, 30, 37, 32, 14, 7, 10, 19, 23, 34, 46, 39, 28][i / 2]);
     for (screen, event) in [(1, 0), (2, 0), (0, 7), (0, 8), (0, 9)] {
         let mut sample = settings();
         sample.wired_active = event < 8;
@@ -1092,7 +1094,8 @@ fn preview_913_and_event_frames() {
         sample.diagnostics = sample_diagnostics(screen);
         sample.stats.event = event;
         sample.stats.event_ms = 600;
-        let mut m = model(&[0; 30]);
+        let mut m = model(&left_history);
+        m.wpm = 28;
         m.mode = 4;
         m.usb = true;
         let frame = Frame::draw_with_system(true, &m, &sample, 500);
@@ -1108,7 +1111,8 @@ fn preview_913_and_event_frames() {
         if !usb {
             sample.diagnostics.mv[0] = 4070;
         }
-        let mut m = model(&[0; 30]);
+        let mut m = model(&left_history);
+        m.wpm = 28;
         m.page = page;
         m.usb = usb;
         m.brightness = 0;
@@ -1116,6 +1120,16 @@ fn preview_913_and_event_frames() {
         assert!(!frames.contains(&frame.pixels));
         frames.push(frame.pixels);
     }
+    let mut live = settings();
+    live.stats.page = 8;
+    live.live_keys = (1 << 14) | (1 << 44);
+    live.live_peak = 3;
+    let mut right = model(&h);
+    right.battery = Some(76);
+    let frame = Frame::draw_with_system(false, &right, &live, 500);
+    assert_eq!(frames.len(), 28);
+    assert!(!frames.contains(&frame.pixels));
+    frames.push(frame.pixels);
     if let Ok(path) = std::env::var("SOFLE_WEB_FRAMES") {
         use std::fmt::Write;
         let mut module = String::from(
@@ -1178,7 +1192,7 @@ fn diagnostic_screen_and_compact_are_distinct_and_keep_host_footer() {
         );
         let key = frame_key(true, &m, &s, 1);
         if mode == 1 {
-            s.right_battery = None;
+            m.wpm = 100;
         } else if mode == 2 {
             s.diagnostics.wire_presses = 0;
         } else {
@@ -1419,123 +1433,149 @@ fn left_grid_has_single_pixel_gutters_and_clear_modifier_insets() {
 }
 
 #[test]
-fn compact_is_independent_of_wpm_and_tracks_actual_light_and_usb() {
+fn compact_tracks_local_wpm_usb_and_ignores_hidden_diagnostics() {
     let hist = [0; 30];
     let mut m = model(&hist);
     let mut s = settings();
     s.diagnostics = sample_diagnostics(1);
     s.right_battery = Some(81);
     m.usb = true;
-    m.brightness = 0;
     let key = frame_key(true, &m, &s, 0);
     let original = Frame::draw_keyed(&m, &s, 0, &key);
     let mut expected = Frame::new();
-    expected.text("USB", 20, 22, 1, true);
-    expected.text("0%", 24, 31, 1, true);
+    expected.text("USB", 20, 1, 1, true);
+    expected.center("WPM", 8, 1);
+    expected.rect(1, 76, 30, 1, true);
     assert_eq!(
-        region(&original, 16, 22, 15, 5),
-        region(&expected, 16, 22, 15, 5)
+        region(&original, 17, 1, 14, 5),
+        region(&expected, 17, 1, 14, 5)
     );
     assert_eq!(
-        region(&original, 16, 31, 15, 5),
-        region(&expected, 16, 31, 15, 5)
+        region(&original, 0, 8, 32, 5),
+        region(&expected, 0, 8, 32, 5)
     );
-    for y in [77, 87, 97, 107, 117, 127] {
-        assert!(!region(&original, 0, y, 32, 1).contains(&true));
-    }
+    assert_eq!(
+        region(&original, 0, 34, 32, 44),
+        region(&expected, 0, 34, 32, 44)
+    );
     for x in [0, 31] {
         assert!(!region(&original, x, 0, 1, 128).contains(&true));
     }
-    let mut changed = s;
-    changed.diagnostics.right_rgb = Some(100);
-    assert_ne!(key, frame_key(true, &m, &changed, 0));
-    expected.text("100%", 16, 64, 1, true);
-    assert_eq!(
-        region(
-            &Frame::draw_with_system(true, &m, &changed, 0),
-            16,
-            64,
-            15,
-            5
-        ),
-        region(&expected, 16, 64, 15, 5)
-    );
-    changed.diagnostics.mode = 2;
-    assert_eq!(
-        frame_key(true, &m, &changed, 0),
-        frame_key(
-            true,
-            &m,
-            &SystemModel {
-                diagnostics: render::Diagnostics {
-                    mode: 0,
-                    ..changed.diagnostics
-                },
-                ..changed
-            },
-            0
-        )
-    );
-    assert_ne!(frame_key(true, &m, &changed, 0), key);
-    m.wpm = 999;
+    s.diagnostics.right_rgb = Some(100);
+    s.diagnostics.usb[1] = true;
+    s.diagnostics.mv = [0, 0];
+    s.diagnostics.mode = 2;
+    s.right_battery = None;
+    m.brightness = 100;
+    s.live_keys = u64::MAX;
+    s.live_peak = 58;
     assert_eq!(key, frame_key(true, &m, &s, 0));
     assert_eq!(
         original.pixels,
         Frame::draw_with_system(true, &m, &s, 0).pixels
     );
-    for i in 0..2 {
-        let mut changed = s;
-        changed.diagnostics.mv[i] += 20;
-        assert_ne!(key, frame_key(true, &m, &changed, 0));
-        assert_ne!(
-            original.pixels,
-            Frame::draw_with_system(true, &m, &changed, 0).pixels
-        );
-    }
-    s.diagnostics.usb[1] = true;
+    m.wpm = 100;
     assert_ne!(key, frame_key(true, &m, &s, 0));
-    let on_usb = Frame::draw_with_system(true, &m, &s, 0);
-    assert_ne!(original.pixels, on_usb.pixels);
-    s.right_battery = None;
-    assert_eq!(
-        on_usb.pixels,
-        Frame::draw_with_system(true, &m, &s, 0).pixels
-    );
-    m.brightness = 20;
+    let fast = Frame::draw_with_system(true, &m, &s, 0);
     assert_ne!(
-        on_usb.pixels,
-        Frame::draw_with_system(true, &m, &s, 0).pixels
+        region(&fast, 0, 14, 32, 20),
+        region(&original, 0, 14, 32, 20)
+    );
+    assert_eq!(
+        region(&fast, 0, 34, 32, 94),
+        region(&original, 0, 34, 32, 94)
+    );
+    let fast_key = frame_key(true, &m, &s, 0);
+    m.usb = false;
+    assert_ne!(fast_key, frame_key(true, &m, &s, 0));
+    assert_ne!(
+        region(&fast, 17, 1, 14, 5),
+        region(&Frame::draw_with_system(true, &m, &s, 0), 17, 1, 14, 5)
     );
 }
 
 #[test]
-fn compact_differentiates_disconnected_wired_and_missing_measurement() {
-    let hist = [0; 30];
-    let m = model(&hist);
+fn compact_peak_buckets_round_and_stay_inside_the_plot() {
     let mut s = settings();
     s.diagnostics = sample_diagnostics(1);
-    s.diagnostics.usb[1] = false;
-    s.right_battery = None;
-    s.split_connected = false;
-    s.wired_active = false;
-    let frame = |s: &SystemModel| Frame::draw_with_system(true, &m, s, 0);
-    let off = frame(&s);
-    let mut expected = Frame::new();
-    expected.text("OFF", 20, 55, 1, true);
-    assert_eq!(
-        region(&off, 16, 55, 15, 5),
-        region(&expected, 16, 55, 15, 5)
-    );
-    s.wired_active = true;
-    let unknown = frame(&s);
-    assert_ne!(region(&off, 16, 55, 15, 5), region(&unknown, 16, 55, 15, 5));
-    s.right_battery = Some(89);
-    assert_ne!(
-        region(&unknown, 16, 55, 15, 5),
-        region(&frame(&s), 16, 55, 15, 5)
-    );
+    let baseline = frame_key(true, &model(&[0; 30]), &s, 0);
+    for (peak, scale) in [
+        (1, 50),
+        (49, 50),
+        (50, 50),
+        (51, 60),
+        (59, 60),
+        (60, 60),
+        (61, 70),
+        (255, 260),
+    ] {
+        for slot in 0..30 {
+            let mut hist = [0; 30];
+            hist[slot] = peak;
+            let m = model(&hist);
+            let key = frame_key(true, &m, &s, 0);
+            assert_ne!(key, baseline);
+            let f = Frame::draw_keyed(&m, &s, 0, &key);
+            let height = (usize::from(peak) * 39 + scale / 2) / scale;
+            for x in 0..32 {
+                for y in 34..76 {
+                    assert_eq!(
+                        pixel(&f, x, y),
+                        x == 1 + slot / 2 * 2 && (75 - height..75).contains(&y)
+                    );
+                }
+            }
+        }
+    }
 }
 
+#[test]
+fn live_cache_tracks_hold_peak_release_and_telemetry_reset() {
+    let m = model(&[0; 30]);
+    let mut s = settings();
+    s.stats.page = 8;
+    let mut previous = None;
+    for (keys, peak) in [(0, 0), (1, 1), (3, 2), (2, 2), (0, 2), (0, 3)] {
+        s.live_keys = keys;
+        s.live_peak = peak;
+        let key = frame_key(false, &m, &s, 0);
+        let f = Frame::draw_keyed(&m, &s, 0, &key);
+        if let Some((old, pixels)) = previous {
+            assert_ne!(old, key);
+            assert_ne!(pixels, f.pixels);
+        }
+        previous = Some((key, f.pixels));
+    }
+    let live = frame_key(false, &m, &s, 0);
+    for page in [0, 1, 2, 3, 4, 5, 6, 7, 9, 255] {
+        s.stats.page = page;
+        let other = frame_key(false, &m, &s, 0);
+        assert_ne!(other, live);
+        s.live_keys = 1;
+        s.live_peak = 9;
+        assert_eq!(other, frame_key(false, &m, &s, 0));
+        s.live_keys = 0;
+        s.live_peak = 3;
+    }
+    s.stats.page = 8;
+    assert_eq!(live, frame_key(false, &m, &s, 0));
+    s.split_connected = false;
+    let stale = frame_key(false, &m, &s, 0);
+    let waiting = Frame::draw_keyed(&m, &s, 0, &stale);
+    s.live_keys = 3;
+    s.live_peak = 10;
+    assert_eq!(stale, frame_key(false, &m, &s, 0));
+    assert_eq!(
+        waiting.pixels,
+        Frame::draw_with_system(false, &m, &s, 0).pixels
+    );
+    s.control_ready = true;
+    assert_ne!(stale, frame_key(false, &m, &s, 0));
+    assert_ne!(
+        waiting.pixels,
+        Frame::draw_with_system(false, &m, &s, 0).pixels
+    );
+}
 #[test]
 fn latency_is_sampled_and_expired_immediately_without_wire() {
     let mut meter = display_update::WireMeter::default();
@@ -1588,4 +1628,43 @@ fn layer_fade_duration_handles_zero_and_timer_wrap() {
         let end = start.wrapping_add(u32::from(duration_ms));
         assert_eq!(blend.step(end, 2, true, None, duration_ms), 100);
     }
+}
+
+#[test]
+fn paired_oled_preview() {
+    let Ok(path) = std::env::var("SOFLE_LIVE_FRAMES") else { return };
+    let mut frames = Vec::new();
+    let mut s = settings();
+    s.diagnostics = sample_diagnostics(1);
+    s.diagnostics.usb = [false; 2];
+    s.stats.page = 8;
+    let mut h = [12,24,30,18,6,0,18,24,36,30,12,24,18,12,30,42,36,18,24,36,30,18,6,12,36,24,30,18,12,0];
+    let mut events = Vec::new();
+    for (i,key) in [13,44,14,45,9,47,10,26,43,16,8,7,9,13,39,14,8,44,21,22,14,13,10,45,40,58,43,46,16,10,44,8,13,14,9,10,15,7,38,16,44,14].into_iter().enumerate() {
+        let start = 300 + 190*i as u64;
+        events.push((start, start + 140 + i as u64%3*60, key));
+    }
+    events.extend([(8700,10200,18),(9100,10500,12),(9400,9900,45),(10800,11400,58)]);
+    for tick in (0u64..12000).step_by(100) {
+        let mut keys = 0u64;
+        let mut speed = 0;
+        for &(start,end,key) in &events {
+            if (start..end).contains(&tick) { keys |= 1u64 << key; }
+            if key < 29 && key != 12 && key != 18 && (start..start+2000).contains(&(tick/250*250)) {
+                speed += 6;
+            }
+        }
+        if tick % 2000 == 0 { h.rotate_left(1); h[29] = 0; }
+        h[29] = h[29].max(speed);
+        let mut m = model(&h);
+        m.mods = u8::from(keys & (1<<18) != 0) | (u8::from(keys & (1<<12) != 0)<<1);
+        m.wpm = speed as u16;
+        s.live_keys = keys;
+        s.live_peak = s.live_peak.max(keys.count_ones() as u8);
+        frames.extend_from_slice(&Frame::draw_with_system(true,&m,&s,tick).pixels);
+        m.battery = Some(76);
+        frames.extend_from_slice(&Frame::draw_with_system(false,&m,&s,tick).pixels);
+    }
+    assert_eq!(frames.len(),120*1024);
+    std::fs::write(path,frames).unwrap();
 }

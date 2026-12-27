@@ -3,5 +3,5 @@ linker = "rust-lld"
 [build]
 target = "thumbv7em-none-eabihf"
 [env]
-DEFMT_LOG = "warn"
+DEFMT_LOG = "error"
 KEYBOARD_TOML_PATH = { value = "keyboard.toml", relative = true }

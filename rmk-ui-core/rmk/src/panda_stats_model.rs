@@ -151,6 +151,7 @@ pub struct State {
     has_text: bool,
     active_remainder: u32,
     held: u64,
+    live_peak: u8,
     paw_time: [u32; 2],
     paw_known: u8,
     action: u8,
@@ -203,6 +204,7 @@ impl State {
             has_text: false,
             active_remainder: 0,
             held: 0,
+            live_peak: 0,
             paw_time: [0; 2],
             paw_known: 0,
             action: 0,
@@ -246,7 +248,10 @@ impl State {
         let options = self.progress.options;
         let rate = self.progress.gesture_rate;
         let clock = self.day_clock;
+        let held = self.held;
         *self = Self::new();
+        self.held = held;
+        self.live_peak = self.live_matrix().0.count_ones() as u8;
         if let Some((day, ms)) = clock {
             self.set_clock(day, ms);
         }
@@ -462,6 +467,7 @@ impl State {
         let bit = 1u64 << (row * 6 + col);
         if pressed {
             self.held |= bit;
+            self.live_peak = self.live_peak.max(self.live_matrix().0.count_ones() as u8);
         } else {
             self.held &= !bit;
         }
@@ -480,6 +486,7 @@ impl State {
         }
         if pressed {
             self.held |= bit;
+            self.live_peak = self.live_peak.max(self.live_matrix().0.count_ones() as u8);
             if !was_down {
                 let count = &mut self.heat[row as usize * 6 + col as usize];
                 *count = count.saturating_add(1);
@@ -571,6 +578,10 @@ impl State {
             (self.progress.page + 7) % 8
         };
         self.revision = self.revision.wrapping_add(1);
+    }
+    pub fn live_matrix(&self) -> (u64, u8) {
+        // Two 5x6 halves. Exclude the two encoder switches.
+        (self.held & (0x1fff_ffff | (0x1fff_ffffu64 << 30)), self.live_peak)
     }
     pub fn release_right(&mut self) {
         self.held &= (1u64 << 30) - 1;

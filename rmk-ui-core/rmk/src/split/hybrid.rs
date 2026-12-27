@@ -361,6 +361,10 @@ pub async fn control_left() {
                     .await
                 && standalone()
             {
+                let mut msg = msg;
+                if let SplitMessage::LinkHistory { part: 2, ref mut samples, .. } = msg {
+                    samples[11..].copy_from_slice(&epoch.token().to_le_bytes());
+                }
                 let _ = OUT.try_send(msg);
             }
         }
@@ -378,7 +382,8 @@ pub async fn control_left() {
 pub async fn control_right() {
     loop {
         wait_standalone().await;
-        // Preserve the last complete screen on a live BLE→wire handoff.
+        // Preserve the graph but never carry held positions across sessions.
+        crate::panda_history::reset_matrix();
         let mut epoch = super::panda_sync::WireEpoch::default();
         let mut palette = super::panda_sync::PaletteRx::new();
         palette.enable_delta(true);
@@ -417,6 +422,8 @@ pub async fn control_right() {
                 && standalone()
             {
                 match message {
+                    SplitMessage::LinkHistory { part: 2, samples, .. }
+                        if !crate::panda_history::wire_matches(&samples, epoch.token()) => {}
                     SplitMessage::WireOpen(token) if token != 0 => {
                         if epoch.open(token) {
                             OUT.clear();

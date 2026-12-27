@@ -224,6 +224,7 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                             link = matches!(split_message,SplitMessage::PandaHello{version,..} if version>=0x0914);
                             extended_link = matches!(split_message,SplitMessage::PandaHello{version,..} if version>=0x091a);
                             super::hybrid::set_legacy(!link);
+                            crate::panda_history::reset_matrix();
                             crate::DIAGNOSTIC_SPLIT
                                 .store(true, core::sync::atomic::Ordering::Relaxed);
                             let fresh = matches!(split_message,SplitMessage::PandaHello{version,..} if version>=0x090d);
@@ -565,6 +566,13 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
     }
 }
 
+fn apply_stats(snapshot: crate::panda_stats::Snapshot, time: u32) {
+    if snapshot.page != 0 {
+        crate::panda_history::clear_matrix();
+    }
+    crate::panda_stats::receive(snapshot, time);
+}
+
 /// The same allowlist and receiver state machine serve both links. Peer
 /// clearing, firmware and host controls cannot arrive over the wire.
 pub(super) fn apply_control(
@@ -576,6 +584,9 @@ pub(super) fn apply_control(
     match message {
         SplitMessage::LinkConfig { data, route } => {
             crate::panda_link::receive_config(data);
+            if crate::panda_link::settings()[1] != 1 {
+                crate::panda_history::clear_matrix();
+            }
             #[cfg(feature = "_ble")]
             super::hybrid::receive_route(route);
         }
@@ -586,7 +597,9 @@ pub(super) fn apply_control(
             average,
             period,
         } => {
-            crate::panda_history::receive(part, epoch, samples, average, period);
+            if part != 2 || crate::panda_link::settings()[1] == 1 {
+                crate::panda_history::receive(part, epoch, samples, average, period);
+            }
         }
         SplitMessage::PandaSystemSettings {
             clock,
@@ -639,7 +652,7 @@ pub(super) fn apply_control(
             counts,
         } => {
             if let Some((snapshot, time)) = stats_rx.fingers(epoch, part, counts) {
-                crate::panda_stats::receive(snapshot, time);
+                apply_stats(snapshot, time);
             }
         }
         SplitMessage::PandaStatsCore {
@@ -663,7 +676,7 @@ pub(super) fn apply_control(
                 ..Default::default()
             };
             if let Some((snapshot, time)) = stats_rx.core(epoch, core) {
-                crate::panda_stats::receive(snapshot, time);
+                apply_stats(snapshot, time);
             }
         }
         SplitMessage::PandaStatsExtra {
@@ -682,7 +695,7 @@ pub(super) fn apply_control(
                 combo_best,
                 session_best,
             ) {
-                crate::panda_stats::receive(snapshot, time);
+                apply_stats(snapshot, time);
             }
         }
         SplitMessage::PandaStatsLive {
@@ -703,7 +716,7 @@ pub(super) fn apply_control(
                 award_ms,
                 now,
             ) {
-                crate::panda_stats::receive(snapshot, time);
+                apply_stats(snapshot, time);
             }
         }
         SplitMessage::PandaTestState {

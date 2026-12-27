@@ -26,6 +26,8 @@ pub(super) struct PandaSync {
     config: Option<([u8; 12], u8)>,
     config_due: Instant,
     history_due: Instant,
+    matrix: crate::panda_history::MatrixTx,
+    matrix_poll: bool,
     last_graph: Option<([u8; 30], u16, u8)>,
     graph_refresh: Instant,
     history: [Option<SplitMessage>; 2],
@@ -76,6 +78,8 @@ impl PandaSync {
             config: None,
             config_due: Instant::now(),
             history_due: Instant::now(),
+            matrix: Default::default(),
+            matrix_poll: true,
             last_graph: None,
             graph_refresh: Instant::now(),
             history: [None; 2],
@@ -168,6 +172,7 @@ impl PandaSync {
             } else {
                 visible
             };
+            let mut live = false;
             if self.link {
                 let t = Instant::now();
                 #[cfg(feature = "_ble")]
@@ -184,7 +189,17 @@ impl PandaSync {
                     self.config = Some((data, route));
                     return SplitMessage::LinkConfig { data, route };
                 }
-                if t >= self.history_due {
+                if crate::panda_history::live_enabled(
+                    crate::panda_system::RIGHT_VERSION.load(Relaxed),
+                    data[1],
+                    crate::panda_stats::current_page(),
+                ) {
+                    live = crate::panda_system::DISPLAY.load(Relaxed)
+                        && crate::panda_link::right_oled();
+                    self.last_graph = None;
+                    self.history = [None; 2];
+                    self.history_due = t;
+                } else if t >= self.history_due {
                     self.history_due = t + Duration::from_secs(1);
                     if crate::panda_stats::snapshot(t.as_millis() as u32).page == 0
                         && crate::panda_system::DISPLAY.load(Relaxed)
@@ -293,6 +308,22 @@ impl PandaSync {
                     return message;
                 }
             }
+            // One fresh image per poll, after pending settings, palette and stats.
+            if self.matrix_poll {
+                self.matrix_poll = false;
+                if let Some((epoch, samples)) = self.matrix.sample(
+                    Instant::now().as_millis() as u32,
+                    live.then(crate::panda_stats::live_matrix),
+                ) {
+                    return SplitMessage::LinkHistory {
+                        part: 2,
+                        epoch,
+                        samples,
+                        average: 0,
+                        period: 0,
+                    };
+                }
+            }
             for next in &mut self.history {
                 if let Some(frame) = next.take() {
                     return frame;
@@ -311,6 +342,7 @@ impl PandaSync {
             }
             let now = Instant::now();
             self.poll_at = now + Duration::from_millis(delay);
+            self.matrix_poll = true;
             if self.hello_attempts < 3 && now >= self.hello_at {
                 self.hello_attempts += 1;
                 self.hello_at = now + Duration::from_secs(1);
