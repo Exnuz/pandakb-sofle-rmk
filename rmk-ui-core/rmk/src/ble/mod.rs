@@ -902,16 +902,17 @@ async fn serve_keyboard_connection<
             #[cfg(not(all(feature = "dongle", feature = "host")))]
             let report = BLE_REPORT_CHANNEL.receive().await;
             let generation = crate::state::route_generation();
-            let slot = repairs.supersede(&report, generation);
             if let Err(e) = ble_hid_server.write_report(&report).await {
                 error!("Failed to send report: {:?}", e);
                 #[cfg(all(feature = "dongle", feature = "host"))]
                 if dongle_link { continue; }
-                let level = direct_repair::retry(&mut ble_hid_server, report, generation).await;
-                if !repairs.pending() {
+                let waiting = repairs.pending();
+                repairs.failed(&mut ble_hid_server, report, generation).await;
+                if !waiting {
                     retry_at = embassy_time::Instant::now() + Duration::from_millis(80);
                 }
-                repairs.retain(slot, level);
+            } else {
+                repairs.supersede(&report, generation);
             }
         }
     };

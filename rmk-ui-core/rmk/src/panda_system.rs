@@ -1,6 +1,20 @@
 //! Shared local display preferences and the public menu schema.
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering::Relaxed};
-pub const VERSION: u16 = 0x0935;
+pub const VERSION: u16 = 0x0939;
+// The boot label and protocol version must always refer to the same build.
+pub const BOOT_LABEL: &str = {
+    let major = (VERSION >> 8) as u8;
+    let minor = VERSION as u8;
+    core::assert!(major < 10 && minor < 100);
+    const LABEL: [u8; 6] = [
+        b'R', b'C', b'0' + (VERSION >> 8) as u8, b'.',
+        b'0' + VERSION as u8 / 10, b'0' + VERSION as u8 % 10,
+    ];
+    match core::str::from_utf8(&LABEL) {
+        Ok(label) => label,
+        Err(_) => core::panic!("invalid boot label"),
+    }
+};
 pub static DEBOUNCE: AtomicU8 = AtomicU8::new(0);
 pub fn debounce_ms(default: u16) -> u16 {
     match DEBOUNCE.load(Relaxed) {
@@ -68,7 +82,28 @@ pub static MENU_TIMEOUT: AtomicU8 = AtomicU8::new(0);
 pub static CONTRAST: AtomicU8 = AtomicU8::new(95);
 pub static DISPLAY: AtomicBool = AtomicBool::new(true);
 pub static ANIMATION: AtomicU8 = AtomicU8::new(0);
-pub static LAST_ACTIVITY: AtomicU32 = AtomicU32::new(0);
+// Keep absolute local uptime. Only the split protocol and timeout consumers
+// need a 32-bit timestamp. Keep very old stamps stable between heartbeats,
+// moving them forward by whole 2^30 ms blocks before their age can wrap.
+static LAST_ACTIVITY: embassy_sync::blocking_mutex::Mutex<
+    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+    core::cell::Cell<u64>,
+> = embassy_sync::blocking_mutex::Mutex::new(core::cell::Cell::new(0));
+pub(crate) fn record_activity(at: u64) {
+    LAST_ACTIVITY.lock(|v| v.set(at));
+}
+pub fn activity_at(now: u64) -> u32 {
+    let age = now.saturating_sub(LAST_ACTIVITY.lock(|v| v.get()));
+    let age = if age >= 1 << 31 {
+        (1 << 30) | (age & ((1 << 30) - 1))
+    } else {
+        age
+    };
+    (now as u32).wrapping_sub(age as u32)
+}
+pub(crate) fn activity() -> u32 {
+    activity_at(embassy_time::Instant::now().as_millis())
+}
 pub static TEST: AtomicBool = AtomicBool::new(false);
 pub static TEST_COUNT: AtomicU8 = AtomicU8::new(0);
 pub static TEST_ROW: AtomicU8 = AtomicU8::new(255);

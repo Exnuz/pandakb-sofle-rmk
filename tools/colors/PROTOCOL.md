@@ -238,3 +238,21 @@ Only when BA page 253 byte 23 equals 53, byte 24 gives measured RIGHT
 OLED FPS (255 unavailable). LE16 at 25 and 27 give sample age and initial
 sync latency in milliseconds (65535 unavailable). LE16 at 29 counts
 queue overflows. Zero is valid for each field. No typed content is included.
+
+## RC9.57 diagnostics and backup consistency
+
+BA page 253 retains byte 23 = 53. Byte 31 = 57 enables read-only BA
+page 252. Its byte 3 is 57. Byte 4 bits 0 and 1 report available BLE and
+qualified TRRS paths respectively. Byte 5 reports a recent RIGHT input (key or encoder)
+(1 BLE, 2 TRRS, 0 unknown or expired after 2 seconds). The next poll can
+show another path. A connected cable alone does not establish a key route.
+LE16 at 6 and 8 count LEFT rejected TRRS control mailbox inserts on RX and
+TX since boot. Byte 10 = 1 enables the corresponding RIGHT counts at 11
+and 13, only while standalone TRRS telemetry is fresh (<4 s). Each counter
+saturates at 65535. Page 253 at 29 remains the separate key FIFO count.
+Age at 25 now includes elapsed time since LEFT received the sample.
+
+Colors checks all eight layer digests and settings revisions around backup
+reads. On conflicting external edits, export local changes before reconnecting
+to read a new baseline. A failed validation must never trigger a write.
+The last confirmed link settings remain exportable after disconnect.

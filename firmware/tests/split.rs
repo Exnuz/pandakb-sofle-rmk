@@ -808,3 +808,27 @@ fn ui53_retry_echo_session_and_deadlines() {
     assert_eq!(sync::stats_period(0, true, false), 500);
     assert_eq!(sync::stats_period(1, true, true), 100);
 }
+
+#[test]
+fn retry57_deadlines_coalesce_and_end_with_session() {
+    let t = u64::MAX - 5;
+    let mut r = sync::UiRetry::default();
+    r.sent(1, false, t);
+    r.sent(2, false, t);
+    r.sent(1, true, t + 1);
+    assert_eq!(r.deadline(), Some(4));
+    assert_eq!(r.take_due(3), 0);
+    assert_eq!(r.take_due(4), 2);
+    assert_eq!(r.take_due(5), 0);
+    r.sent(2, false, 4);
+    assert_eq!(r.take_due(23), 0);
+    assert_eq!(r.take_due(24), 2);
+    r.sent(2, false, 24);
+    assert_eq!(r.deadline(), None);
+    r.sent(4, false, 25);
+    r.sent(4, true, 28);
+    assert_eq!(r.take_due(35), 0);
+    r.sent(8, false, 40);
+    assert!(sync::UiRetry::default().deadline().is_none());
+    assert_eq!(r.take_due(51), 8);
+}

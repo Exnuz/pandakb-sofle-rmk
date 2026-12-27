@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { Colors, newProject } from '../web/protocol.mjs';
-import {deviceBundle} from '../web/extended.mjs';
+import {deviceBundle,validateDeviceBundle} from '../web/extended.mjs';
 import {profileBundle} from '../web/editor.mjs';
 import { draftKey } from '../web/drafts.mjs';
 
@@ -614,4 +614,59 @@ test('failed cross-platform detection leaves the connection backup, project and 
  assert.equal(color(),'rgb(18,52,86)');
  e.get('undo').onclick();assert.equal(color(),'rgb(32,32,32)');
  e.get('redo').onclick();assert.equal(color(),'rgb(18,52,86)');
+});
+
+test('invalid live controls block preview and save until repaired without closing the session',async t=>{
+ const {elements:e,calls}=await createApp(t,newProject('rmk'),undefined,{extended:true,advanced:true,detectPlatform:'rmk'});
+ await e.get('detect').onclick();await e.get('preview').onclick();
+ for(const [id,bad] of [['sys-21','0'],['slot-brightness',''],['sys-3',''],['pref-hue','300']]){
+   const field=e.get(id),original=field.value;
+   assert.equal(e.get('save-all').disabled,false);
+   field.value=bad;field.oninput();field.onchange();
+   for(const action of ['preview-device','preview-preferences','preview','apply','save-all','save']){
+     assert.equal(e.get(action).disabled,true,action);await e.get(action).onclick();
+   }
+   if(id==='sys-21'){
+     e.get('slot-edit').value='1';e.get('slot-edit').onchange();
+     assert.equal(e.get('save-all').disabled,true);
+   }
+   assert.equal(field.value,bad);assert.equal(calls.closed,0);assert.equal(calls.all,undefined);
+   assert.equal(calls.extensions,undefined);assert.equal(calls.preferences,undefined);
+   assert.equal(calls.previewed.length,1);assert.equal(calls.saved.length,0);assert.equal(calls.applied.length,0);
+   field.value=original;field.onchange();
+ }
+ await e.get('save-all').onclick();assert.equal(calls.all.length,4);
+});
+test('contradictory device import leaves project, history, connection and active slot untouched',async t=>{
+ const {elements:e,calls,blobs}=await createApp(t,newProject('rmk'),undefined,{extended:true,advanced:true,detectPlatform:'rmk'});
+ await e.get('detect').onclick();e.get('backup').onclick();
+ const profile=JSON.parse(await blobs.at(-1).text());
+ profile.slots.active=2;profile.system[0]=2;profile.project.layers[0][0].flags=1;
+ for(let i=0;i<5;i++){
+   profile.slots.slots[2][i]^=1;
+   e.get('file').files=[{text:async()=>JSON.stringify(profile)}];await e.get('file').onchange();
+   assert.match(e.get('status').textContent,/Active RGB slot/);
+   assert.equal(e.get('undo').disabled,true);assert.equal(calls.closed,0);
+   assert.equal(e.get('slot-active').value,'0');assert.equal(e.get('sys-0').value,'0');
+   profile.slots.slots[2][i]^=1;
+ }
+ await e.get('preview').onclick();assert.equal(calls.previewed[0].layers[0][0].flags,0);
+});
+
+test('keeping local device edits across a profile switch exports a coherent, reimportable slot bank',async t=>{
+ const {elements:e,blobs,dialogs}=await createApp(t,newProject('rmk'),undefined,{extended:true,advanced:true,detectPlatform:'rmk'});
+ await e.get('detect').onclick();
+ e.get('sys-0').value='1';e.get('sys-0').onchange();
+ Colors.prototype.refreshStatus=async function(){
+   this.statusSnapshot.profile=this.slotsSnapshot.active=2;
+   this.statusSnapshot.preferences.brightness=this.slotsSnapshot.slots[2][1]=75;
+ };
+ document.documentElement={lang:'en'};
+ await e.get('refresh-status').onclick();assert.match(dialogs.messages.at(-1),/Settings differ/);
+ e.get('export-device').onclick();
+ const local=validateDeviceBundle(JSON.parse(await blobs.at(-1).text()),'rmk');
+ assert.equal(local.system[0],1);assert.equal(local.preferences.brightness,20);
+ dialogs.answer=false;await e.get('refresh-status').onclick();e.get('export-device').onclick();
+ const live=validateDeviceBundle(JSON.parse(await blobs.at(-1).text()),'rmk');
+ assert.equal(live.slots.active,2);assert.equal(live.preferences.brightness,75);
 });

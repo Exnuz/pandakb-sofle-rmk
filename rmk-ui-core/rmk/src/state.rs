@@ -7,6 +7,14 @@ use rmk_types::ble::BleStatus;
 use rmk_types::connection::{ConnectionStatus, ConnectionType, UsbState};
 
 use crate::RawMutex;
+#[path = "host_input.rs"]
+pub(crate) mod host_input;
+static DESTINATION: Mutex<RawMutex, Cell<host_input::Destination>> =
+    Mutex::new(Cell::new(host_input::Destination::new()));
+static SWITCHED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub(crate) fn take_switch() -> bool {
+    SWITCHED.swap(false, core::sync::atomic::Ordering::AcqRel)
+}
 use crate::event::{ConnectionStatusChangeEvent, publish_event};
 
 #[path = "host_leds.rs"]
@@ -93,6 +101,15 @@ pub(crate) fn update_status(f: impl FnOnce(&mut ConnectionStatus)) {
             || (new.decide_active() == Some(ConnectionType::Ble)
                 && prev.ble.profile != new.ble.profile);
         if route_changed {
+            DESTINATION.lock(|s| {
+                let mut dest = s.get();
+                if dest.select(new.decide_active(), new.ble.profile) {
+                    #[cfg(all(feature = "split", feature = "_ble"))]
+                    crate::split::hybrid::switch_destination();
+                    SWITCHED.store(true, core::sync::atomic::Ordering::Release);
+                }
+                s.set(dest);
+            });
             ROUTE_GENERATION.fetch_add(1, core::sync::atomic::Ordering::Release);
         }
         c.set(new);

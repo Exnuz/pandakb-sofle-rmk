@@ -231,6 +231,10 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                             hybrid = matches!(split_message,SplitMessage::PandaHello{version,..} if version>=0x090e);
                             link = matches!(split_message,SplitMessage::PandaHello{version,..} if version>=0x0914);
                             timed = matches!(split_message,SplitMessage::PandaHello{version,..} if version>=0x0935);
+                            super::hybrid::GAP_TIMING.store(
+                                matches!(split_message,SplitMessage::PandaHello{version,..} if version>=0x0939),
+                                core::sync::atomic::Ordering::Relaxed,
+                            );
                             extended_link = matches!(split_message,SplitMessage::PandaHello{version,..} if version>=0x091a);
                             super::hybrid::set_legacy(!link);
                             crate::panda_lighting::reset_ripple();
@@ -557,10 +561,7 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                     debug!("Writing split message {:?} to central", e);
                     if matches!(e, SplitMessage::Key(_)) {
                         crate::panda_lighting::wake();
-                        crate::panda_system::LAST_ACTIVITY.store(
-                            embassy_time::Instant::now().as_millis() as u32,
-                            core::sync::atomic::Ordering::Relaxed,
-                        );
+                        crate::panda_system::record_activity(embassy_time::Instant::now().as_millis());
                     }
                     if matches!(
                         e,
@@ -688,16 +689,20 @@ pub(super) fn apply_control(
         } => {
             use crate::panda_system as system;
             use core::sync::atomic::Ordering::Relaxed;
-            let local = embassy_time::Instant::now().as_millis() as u32;
+            let uptime = embassy_time::Instant::now().as_millis();
+            let local = uptime as u32;
             system::PHASE_OFFSET.store(clock.wrapping_sub(local), Relaxed);
+            let current = system::activity_at(uptime);
             let activity = super::panda_sync::merge_activity(
                 local,
-                system::LAST_ACTIVITY.load(Relaxed),
+                current,
                 clock,
                 activity,
             );
             if crate::panda_link::shared() {
-                system::LAST_ACTIVITY.store(activity, Relaxed);
+                if activity != current {
+                    system::record_activity(uptime - u64::from(local.wrapping_sub(activity)));
+                }
             } else if flags & 5 == 5 {
                 crate::panda_stats::wake_page(local);
             }

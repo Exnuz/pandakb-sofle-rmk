@@ -20,6 +20,7 @@ mod split {
     pub mod hybrid {
         pub static ACTIVE: core::sync::atomic::AtomicBool =
             core::sync::atomic::AtomicBool::new(false);
+        pub fn last_route() -> u8 { 1 }
         pub fn wired_active() -> bool {
             ACTIVE.load(core::sync::atomic::Ordering::Relaxed)
         }
@@ -294,6 +295,100 @@ fn image(path: &str, f: &render::Frame) {
     }
     std::fs::write(path, bytes).unwrap();
 }
+#[test]
+fn live_sender_tracks_right_supply_and_ba253_ages_only_fresh_samples() {
+    let _fixture = UI_FIXTURE.lock().unwrap();
+    use panda_link as link;
+    let saved = link::settings();
+    let clock = CLOCK.swap(100, Relaxed);
+    let usb = pac::VBUS.swap(true, Relaxed);
+    let power = system::POWER.swap(0, Relaxed);
+    let version = system::RIGHT_VERSION.swap(0x0935, Relaxed);
+    let radio = DIAGNOSTIC_SPLIT.swap(true, Relaxed);
+    link::set_role(true);
+    link::restore([0; 11]);
+    link::forget_peer();
+    assert!(link::right_live_eco());
+    link::receive_report([1, 13, 0, 0, 0, 0, 0, 0]);
+    for age in [3999, 4000, 4001] {
+        CLOCK.store(100 + age, Relaxed);
+        assert_eq!(link::right_live_eco(), age >= 4000);
+    }
+    link::receive_report([1, 12, 0, 0, 0, 0, 0, 0]);
+    assert!(link::right_live_eco());
+    let mut cfg = link::settings();
+    cfg[2] = 1;
+    link::restore(cfg);
+    assert!(!link::right_live_eco());
+    pac::VBUS.store(false, Relaxed);
+    link::receive_report([1, 13, 0, 0, 0, 0, 0, 0]);
+    assert!(link::right_live_eco());
+    cfg[2] = 0;
+    cfg[7] = 2;
+    cfg[8] = 3;
+    link::restore(cfg);
+    assert!(link::right_live_eco());
+    link::forget_peer();
+    assert!(!link::right_live_eco());
+    let mut req = [0; 32];
+    req[..3].copy_from_slice(&[2, 0xba, 253]);
+    let read = || {
+        let mut reply = [0; 32];
+        assert!(link::packet(&req, &mut reply));
+        (reply[24], u16::from_le_bytes([reply[25], reply[26]]))
+    };
+    for sample in [55u16, 65534, 65535] {
+        CLOCK.store(5000, Relaxed);
+        link::ui_metrics(29, sample, Some(217), 12, true);
+        for dt in [0u16, 1, 2, 4999, 5000, 5001] {
+            CLOCK.store(5000 + u32::from(dt), Relaxed);
+            assert_eq!(read(), if dt < 5000 { (29, sample.saturating_add(dt)) } else { (255, 65535) });
+        }
+    }
+    link::ui_metrics(20, 1, None, 2, true);
+    link::forget_peer();
+    assert_eq!(read(), (255, 65535));
+    link::reset_ui_metrics();
+    link::restore(saved);
+    pac::VBUS.store(usb, Relaxed);
+    CLOCK.store(clock, Relaxed);
+    system::POWER.store(power, Relaxed);
+    system::RIGHT_VERSION.store(version, Relaxed);
+    DIAGNOSTIC_SPLIT.store(radio, Relaxed);
+}
+fn check_wire_counters() {
+    assert_eq!(system::BOOT_LABEL, format!("RC{}.{:02}", system::VERSION >> 8, system::VERSION & 255));
+    let saved_clock = CLOCK.swap(100,Relaxed);
+    let mut q = [0; 32];
+    let mut out = q;
+    q[..3].copy_from_slice(&[2,0xba,252]);
+    split::hybrid::ACTIVE.store(true,Relaxed);
+    DIAGNOSTIC_SPLIT.store(true,Relaxed);
+    panda_link::control_drop(false);
+    panda_link::control_drop(true);
+    panda_link::control_drop(true);
+    panda_link::right_counts(Some(0x00040003));
+    assert!(panda_link::packet(&q,&mut out));
+    assert_eq!(&out[3..11], &[57,3,1,1,0,2,0,0]);
+    DIAGNOSTIC_SPLIT.store(false,Relaxed);
+    for dt in [3999,4000,4001] {
+        panda_link::right_counts(Some(0x00040003));
+        CLOCK.fetch_add(dt,Relaxed);
+        assert!(panda_link::packet(&q,&mut out));
+        assert_eq!(out[10],u8::from(dt<4000));
+        if dt<4000 { assert_eq!(&out[11..15], &[3,0,4,0]); }
+    }
+    panda_link::right_counts(Some(1));
+    panda_link::reset_ui_metrics();
+    assert!(panda_link::packet(&q,&mut out));
+    assert_eq!(out[10],0);
+    for _ in 0..65536 { panda_link::control_drop(false); }
+    assert_eq!(panda_link::control_counts(),0x0002ffff);
+    CLOCK.store(saved_clock,Relaxed);
+    split::hybrid::ACTIVE.store(false,Relaxed);
+    DIAGNOSTIC_SPLIT.store(true,Relaxed);
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--rgb-vectors") {
         rc4::vectors();
@@ -540,5 +635,6 @@ fn main() {
     assert!(l::receive_ripple(next,1900));
     assert!(!l::receive_ripple(packet,2000));
     assert_eq!(pixels(2000),[[0u8;3];36]);
-    println!("PASS RC9.53 PEAK, diagnostics, ripple recovery and wrap");
+    check_wire_counters();
+    println!("PASS RC9.57 PEAK, diagnostics, ripple recovery and wrap");
 }

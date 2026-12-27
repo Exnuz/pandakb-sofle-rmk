@@ -213,11 +213,8 @@ export class Colors {
       if(this.capability.advanced && capability[15]===1)this.capability.link=capability[16]===1?2:1;
       this.linkSettings=null;this.linkStats=null;this.linkUnsaved=false;this.linkEdited=false;
       const snapshot = await this.readPalette();
-      if (this.capability.extended) await this.statusRequest();
-      if(this.capability.advanced)await this.extensionsRequest();
-      if(this.capability.link){
-        const {values}=await this.linkRequest();this.linkSettings=values;await this.metricsRequest();
-      }
+      if(this.capability.extended)await this.readCoherentSettings(snapshot);
+      if(this.capability.link)await this.metricsRequest();
       this.snapshot = structuredClone(snapshot);
       this.verified = true;
       this.acceptSettings();
@@ -261,11 +258,7 @@ export class Colors {
       // A status refresh can adopt settings, never the palette. Compare all
       // layers at one live revision even after a reset reuses the same number.
       await this.checkSettings();
-      const revision=this.statusSnapshot.revision;
-      for(let layer=0;layer<8;layer++){
-        const reply=await this.transport.exchange([2,0xae,layer],r=>r[0]===2&&r[1]===0xae&&r[2]===layer);
-        if(u32(reply,7)!==revision||u32(reply,3)!==layerDigest(this.snapshot.layers[layer]))throw conflict();
-      }
+      await this.verifyPalette(this.snapshot,this.statusSnapshot.revision);
     }else{
       // Legacy devices have no revision. Check every affected byte before
       // writing anything, including adjacent LEDs in a shared block.
@@ -403,6 +396,12 @@ export class Colors {
       this.linkStats.live={depth:p[4],repairs:u32(p,5),switches:u32(p,9),maxWire:n(13),maxBle:n(15),ble:n(17),gaps:u32(p,19)};
       if(p[23]===53){
         const ms=i=>n(i)===65535?null:n(i);
+        if(p[31]===57){
+          const q=await this.transport.exchange([2,0xba,252],r=>r[0]===2&&r[1]===0xba&&r[2]===252&&r[3]===57);
+          const counts=i=>({rx:q[i]|q[i+1]<<8,tx:q[i+2]|q[i+3]<<8});
+          this.linkStats.paths={ble:!!(q[4]&1),trrs:!!(q[4]&2),last:q[5]===2?'TRRS':q[5]===1?'BLE':null,
+            left:counts(6),right:q[10]===1?counts(11):null};
+        }
         this.linkStats.display={fps:p[24]===255?null:p[24],ageMs:ms(25),initialSyncMs:ms(27),overflows:n(29)};
       }
     }
@@ -486,12 +485,41 @@ export class Colors {
       this.linkSettings=values;this.linkUnsaved=true;
     });
   }
+  async verifyPalette(project,revision){
+    for(let layer=0;layer<8;layer++){
+      const reply=await this.transport.exchange([2,0xae,layer],r=>r[0]===2&&r[1]===0xae&&r[2]===layer);
+      if(u32(reply,7)!==revision||u32(reply,3)!==layerDigest(project.layers[layer]))
+        throw new SettingsConflict('Palette changed on the keyboard. Export local edits and reconnect before applying.');
+    }
+  }
+  async readCoherentSettings(project){
+    // Stage reads separately. A failed refresh must leave the entire prior baseline intact.
+    const staged=new Colors(this.transport,this.platform);
+    staged.capability=this.capability;
+    const before=await staged.statusRequest();
+    const conflict=()=>new SettingsConflict('Settings changed or unavailable during read. Read again.');
+    if(this.capability.advanced){
+      const {slots}=await staged.extensionsRequest();
+      if(staged.slotsRevision!==before.revision||slots.active!==before.profile||
+         !sameProject(slots.slots[slots.active],Object.values(before.preferences).slice(0,5)))throw conflict();
+    }
+    await staged.verifyPalette(project,before.revision);
+    const link=this.capability.link?await staged.linkRequest():null;
+    if(link&&(!link.ready||link.revision!==staged.systemRevision))throw conflict();
+    const after=await staged.statusRequest();
+    if(after.revision!==before.revision||after.profile!==before.profile||
+       !sameProject(after.preferences,before.preferences))throw conflict();
+    if(link){
+      if(this.linkSettings&&!sameProject(this.linkSettings,link.values))this.linkChanged=true;
+      this.linkSettings=link.values;
+    }
+    for(const key of ['statusSnapshot','slotsSnapshot','slotsRevision','systemSnapshot','systemRevision'])this[key]=staged[key];
+    return after;
+  }
   async refreshStatus(){
     return this.operation('status','none',async()=>{
       this.requireBaseline();
-      if(this.capability?.advanced)await this.extensionsRequest();
-      if(this.capability?.link)await this.refreshLinkSettings();
-      const status=await this.statusRequest();
+      const status=await this.readCoherentSettings(this.snapshot);
       this.acceptSettings();
       return status;
     });

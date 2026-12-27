@@ -23,8 +23,11 @@ class MetricsTests(unittest.TestCase):
         metrics = {'roles': {
             role: {'flash': {'address_span_bytes': flash},
                    'ram': {'static_address_span_bytes': ram}, 'elf_sha256': role}
-            for role, (flash, ram) in regression.PREVIOUS.items()}}
+            for role, (flash, ram) in regression.RC953.items()}}
         self.assertTrue(all(v['within_budget'] for v in regression.compare(metrics).values()))
+        for extra in (-1, 0, 1):
+            metrics['roles']['right']['ram']['static_address_span_bytes'] = regression.RC953['right'][1] + regression.STEP953[1] + extra
+            self.assertEqual(regression.compare(metrics)['right']['within_budget'], extra <= 0)
         metrics['roles']['dongle']['ram']['static_address_span_bytes'] += regression.STEP[1] + 1
         self.assertFalse(regression.compare(metrics)['dongle']['within_budget'])
 

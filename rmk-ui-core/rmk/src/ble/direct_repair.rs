@@ -31,8 +31,8 @@ pub(crate) async fn retry(
     Some(report)
 }
 
-// One coalescing slot per HID characteristic. A newer report invalidates
-// the older retry even when it contains a non-replayable relative action.
+// One coalescing slot per HID characteristic. A failed non-replayable
+// press does not prove that the host received a pending release.
 #[derive(Default)]
 pub(crate) struct Pending {
     generation: u32,
@@ -40,6 +40,20 @@ pub(crate) struct Pending {
     cursor: usize,
 }
 impl Pending {
+    pub async fn failed(
+        &mut self,
+        writer: &mut impl HidWriterTrait<ReportType = Report>,
+        report: Report,
+        generation: u32,
+    ) {
+        if matches!(&report, Report::MediaKeyboardReport(r) if r.usage_id != 0)
+            || matches!(&report, Report::SystemControlReport(r) if r.usage_id != 0)
+        {
+            return;
+        }
+        let slot = self.supersede(&report, generation);
+        self.retain(slot, retry(writer, report, generation).await);
+    }
     pub fn supersede(&mut self, r: &Report, generation: u32) -> usize {
         if self.generation != generation {
             self.slots.fill(None);

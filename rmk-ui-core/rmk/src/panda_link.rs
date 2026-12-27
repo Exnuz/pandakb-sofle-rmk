@@ -9,7 +9,8 @@ static READY: AtomicBool = AtomicBool::new(false);
 static LEFT: AtomicBool = AtomicBool::new(true);
 static PEER: AtomicU8 = AtomicU8::new(0);
 static SEEN: AtomicBool = AtomicBool::new(false);
-static LAST: AtomicU32 = AtomicU32::new(0);
+static LAST: embassy_sync::blocking_mutex::Mutex<crate::RawMutex, core::cell::Cell<u64>> =
+    embassy_sync::blocking_mutex::Mutex::new(core::cell::Cell::new(0));
 // LEFT requests the extended report via the unused config flag 7.
 // Older LEFT boards always receive the original v1 report.
 pub static APPLIED_RGB: AtomicU8 = AtomicU8::new(0);
@@ -231,14 +232,23 @@ pub fn power(usb: bool, base: u8) -> u8 {
         v => v - 1,
     }
 }
+/// Mirror RIGHT's display timer supply. Independent timers use RIGHT's
+/// VBUS report (battery profile while missing), shared timers use LEFT.
+pub(crate) fn right_live_eco() -> bool {
+    let usb = usb(shared());
+    let mode = power(usb, sys::POWER.load(Relaxed));
+    mode == 1 || (mode == 0 && !usb)
+}
 pub fn notification_ms() -> u32 {
     [0, 900, 1800, 3000][get(9) as usize]
 }
 pub fn idle() -> bool {
-    ui::PAGE.load(Relaxed) == 0 && now().wrapping_sub(sys::LAST_ACTIVITY.load(Relaxed)) > 5000
+    let t = embassy_time::Instant::now().as_millis();
+    ui::PAGE.load(Relaxed) == 0 && (t as u32).wrapping_sub(sys::activity_at(t)) > 5000
 }
 fn fresh() -> bool {
-    SEEN.load(Relaxed) && now().wrapping_sub(LAST.load(Relaxed)) < 4000
+    SEEN.load(Relaxed)
+        && embassy_time::Instant::now().as_millis().wrapping_sub(LAST.lock(|v| v.get())) < 4000
 }
 /// A new HELLO may precede the first telemetry frame after reconnect.
 pub fn forget_peer() {
@@ -254,7 +264,7 @@ pub fn forget_peer() {
 }
 fn observe(flags: u8) {
     PEER.store(flags, Relaxed);
-    LAST.store(now(), Relaxed);
+    LAST.lock(|v| v.set(embassy_time::Instant::now().as_millis()));
     SEEN.store(true, Relaxed);
 }
 pub fn usb(left: bool) -> bool {
@@ -351,6 +361,28 @@ static PING_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PROBE: AtomicBool = AtomicBool::new(false);
 static BLE_MS: AtomicU16 = AtomicU16::new(0);
 static MAX_BLE: AtomicU16 = AtomicU16::new(0);
+// Independent of the keyboard edge FIFO. RX/TX count rejected mailbox
+// inserts only. Queue backpressure and intentional session clears are not drops.
+static CONTROL_RX: AtomicU16 = AtomicU16::new(0);
+static CONTROL_TX: AtomicU16 = AtomicU16::new(0);
+static RIGHT_DROPS: AtomicU32 = AtomicU32::new(0);
+static RIGHT_DROPS_AT: embassy_sync::blocking_mutex::Mutex<crate::RawMutex, core::cell::Cell<Option<u64>>> =
+    embassy_sync::blocking_mutex::Mutex::new(core::cell::Cell::new(None));
+pub fn control_drop(tx: bool) {
+    let count = if tx { &CONTROL_TX } else { &CONTROL_RX };
+    let _ = count.try_update(Relaxed, Relaxed, |n| Some(n.saturating_add(1)));
+}
+pub fn control_counts() -> u32 {
+    u32::from(CONTROL_RX.load(Relaxed)) | (u32::from(CONTROL_TX.load(Relaxed)) << 16)
+}
+pub fn right_counts(value: Option<u32>) {
+    RIGHT_DROPS_AT.lock(|at| {
+        at.set(value.map(|n| {
+            RIGHT_DROPS.store(n, Relaxed);
+            embassy_time::Instant::now().as_millis()
+        }));
+    });
+}
 static OVERFLOW: AtomicU16 = AtomicU16::new(0);
 static UI_FPS: AtomicU8 = AtomicU8::new(255);
 static UI_AGE: AtomicU16 = AtomicU16::new(65535);
@@ -363,6 +395,7 @@ pub fn queue_overflow() {
     let _ = OVERFLOW.try_update(Relaxed, Relaxed, |v| Some(v.saturating_add(1)));
 }
 pub fn reset_ui_metrics() {
+    right_counts(None);
     UI_SYNC.store(65535, Relaxed);
     UI_FPS.store(255, Relaxed);
     PROBE.store(false, Relaxed);
@@ -485,7 +518,7 @@ pub fn scan(us: u64, _edge: bool) {
 pub fn config_frame() -> [u8; 12] {
     let mut d = [0; 12];
     d[..11].copy_from_slice(&settings());
-    d[11] = 0x80 | u8::from(supply_usb()) | (u8::from(!idle()) << 1) | (u8::from(shared()) << 2);
+    d[11] = 0xc0 | u8::from(supply_usb()) | (u8::from(!idle()) << 1) | (u8::from(shared()) << 2);
     d
 }
 pub fn receive_config(d: [u8; 12]) {
@@ -634,6 +667,18 @@ pub fn packet(req: &[u8; 32], out: &mut [u8; 32]) -> bool {
                         .min(65535) as u16;
                     out[start + 1..start + 3].copy_from_slice(&age.to_le_bytes());
                 }
+            } else if req[2] == 252 {
+                out[3] = 57;
+                let wire = crate::split::hybrid::wired_active();
+                let ble = crate::DIAGNOSTIC_SPLIT.load(Relaxed);
+                out[4] = u8::from(ble) | (u8::from(wire) << 1);
+                out[5] = crate::split::hybrid::last_route();
+                out[6..10].copy_from_slice(&control_counts().to_le_bytes());
+                let t = embassy_time::Instant::now().as_millis();
+                if wire && !ble && RIGHT_DROPS_AT.lock(|v| v.get().is_some_and(|at| t.wrapping_sub(at) < 4000)) {
+                    out[10] = 1;
+                    out[11..15].copy_from_slice(&RIGHT_DROPS.load(Relaxed).to_le_bytes());
+                }
             } else if req[2] == 253 {
                 out[3] = 49;
                 out[4] = DEPTH.load(Relaxed);
@@ -642,16 +687,22 @@ pub fn packet(req: &[u8; 32], out: &mut [u8; 32]) -> bool {
                 out[13..15].copy_from_slice(&MAX_WIRE.load(Relaxed).to_le_bytes());
                 out[15..17].copy_from_slice(&MAX_BLE.load(Relaxed).to_le_bytes());
                 out[23] = 53;
+                out[31] = 57;
                 out[24..29].fill(255);
                 out[29..31].copy_from_slice(&OVERFLOW.load(Relaxed).to_le_bytes());
                 let radio = crate::DIAGNOSTIC_SPLIT.load(Relaxed);
                 if sys::RIGHT_VERSION.load(Relaxed) >= 0x0935
                     && (radio || crate::split::hybrid::wired_active())
                 {
-                    if metrics_fresh(UI_AT.lock(|v|v.get()),embassy_time::Instant::now().as_millis()) && UI_FPS.load(Relaxed) != 255
+                    let at = UI_AT.lock(|v| v.get());
+                    let t = embassy_time::Instant::now().as_millis();
+                    if metrics_fresh(at, t) && UI_FPS.load(Relaxed) != 255
                     {
                         out[24] = UI_FPS.load(Relaxed);
-                        out[25..27].copy_from_slice(&UI_AGE.load(Relaxed).to_le_bytes());
+                        // Age from receipt in LEFT's clock domain. Saturation
+                        // preserves the unavailable marker sent by RIGHT.
+                        let age = UI_AGE.load(Relaxed).saturating_add(t.wrapping_sub(at) as u16);
+                        out[25..27].copy_from_slice(&age.to_le_bytes());
                         if radio {
                             out[17..19].copy_from_slice(&BLE_MS.load(Relaxed).to_le_bytes());
                         }

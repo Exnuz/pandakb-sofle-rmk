@@ -75,6 +75,19 @@ impl<'a> Keyboard<'a> {
 
         // Process the morse key
         if event.pressed {
+            // Arrival times can be compressed by a repaired frame or
+            // stretched by BLE. Compare two RIGHT edges in RIGHT time.
+            let gap = event.gap().map(|ms| Duration::from_millis(u64::from(ms)));
+            if let Some(previous) = self.held_buffer.find_pos(event.pos).copied()
+                && matches!(previous.state, KeyState::Released(_) | KeyState::EarlyFired(_))
+            {
+                let elapsed = gap.unwrap_or_else(|| event_time.saturating_duration_since(previous.press_time));
+                if elapsed >= Self::morse_timeout(self.keymap, &previous.action, false)
+                    && Self::quick_tap_window(self.keymap, &previous.action).is_none_or(|w| elapsed > w)
+                {
+                    self.handle_morse_timeout(&previous).await;
+                }
+            }
             // Pressed, check the held buffer, update the tap state
             let timeout_time = event_time + Self::morse_timeout(self.keymap, key_action, true);
             match self.held_buffer.find_pos_mut(event.pos) {
@@ -87,7 +100,7 @@ impl<'a> Keyboard<'a> {
                             if !pattern.is_empty()
                                 && pattern.is_all_taps()
                                 && let Some(window) = Self::quick_tap_window(self.keymap, key_action)
-                                && event_time.saturating_duration_since(k.press_time) <= window
+                                && gap.unwrap_or_else(|| event_time.saturating_duration_since(k.press_time)) <= window
                             {
                                 let tap_action = Self::action_from_pattern(self.keymap, key_action, TAP);
                                 if tap_action != Action::No {
@@ -225,6 +238,11 @@ impl<'a> Keyboard<'a> {
                             k.press_time = released_time; // Use release time as the "press_time"
                             let timeout = Self::morse_timeout(self.keymap, &k.action, false);
                             k.timeout_time = k.press_time + timeout;
+                            // Leave one repair interval for an in-flight
+                            // second down. The logical window stays exact.
+                            if source.is_some() && event.gap_repair() {
+                                k.timeout_time = k.timeout_time + Duration::from_millis(80);
+                            }
 
                             // Fire the tap immediately if the hold continuation has the same action
                             if let Some(action) = early_action {

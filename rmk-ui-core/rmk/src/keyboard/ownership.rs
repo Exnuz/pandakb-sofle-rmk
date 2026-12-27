@@ -14,6 +14,15 @@ pub(crate) struct Layers {
     sticky: u32,
 }
 impl Layers {
+    pub fn release_holds(&mut self) -> u32 {
+        let mut clear = 0;
+        for (i, count) in self.counts.iter_mut().enumerate() {
+            if core::mem::take(count) != 0 {
+                clear |= 1 << i;
+            }
+        }
+        clear & !self.sticky
+    }
     pub fn hold(&mut self, layer: u8, down: bool, was_on: bool) -> Option<bool> {
         let count = self.counts.get_mut(layer as usize)?;
         let bit = 1u32 << layer;

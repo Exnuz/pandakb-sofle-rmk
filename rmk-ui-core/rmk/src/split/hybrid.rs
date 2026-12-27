@@ -41,13 +41,30 @@ pub(crate) fn consume_wake() -> bool {
     })
 }
 static ROUTER: Mutex<RawMutex, RefCell<Router>> = Mutex::new(RefCell::new(Router::new()));
+use super::hybrid_model::LeftQueue;
+static LEFT: Mutex<RawMutex, RefCell<LeftQueue>> = Mutex::new(RefCell::new(LeftQueue::new()));
+pub(crate) fn tag_left(mut event: KeyboardEvent) -> KeyboardEvent {
+    if matches!(event.pos, crate::event::KeyboardEventPos::Key(p) if p.row < 5 && p.col < 6) {
+        let ticket = if event.pressed { LEFT.lock(|s| s.borrow_mut().publish()) } else { 0 };
+        event.local = (0x2000 | ticket).to_le_bytes();
+    }
+    event
+}
+pub(crate) fn switch_destination() {
+    LEFT.lock(|s| s.borrow_mut().switch());
+}
 pub(crate) fn host_changed() {
     ROUTER.lock(|s| s.borrow_mut().host_changed());
 }
 pub(crate) fn accept_input(event: &mut KeyboardEvent) -> bool {
     use crate::event::KeyboardEventPos;
     // Include the in-flight publisher and current subscriber read.
-    const _: () = core::assert!(crate::KEYBOARD_EVENT_CHANNEL_SIZE + 2 < 2048);
+    const _: () = core::assert!(crate::KEYBOARD_EVENT_CHANNEL_SIZE + 2 <= 20);
+    let raw = u16::from_le_bytes(event.local);
+    if raw & 0xf000 == 0x2000 && let KeyboardEventPos::Key(pos) = event.pos {
+        event.local = [0; 2];
+        return LEFT.lock(|s| s.borrow_mut().accept(pos.row * 6 + pos.col, event.pressed, raw & 4095));
+    }
     let Some(ticket) = event.take_hybrid() else {
         return true;
     };
@@ -58,13 +75,21 @@ pub(crate) fn accept_input(event: &mut KeyboardEvent) -> bool {
     ROUTER.lock(|s| {
         let mut router = s.borrow_mut();
         if event.pressed {
-            return router.accept_press(id, ticket);
+            if !router.accept_press(id, ticket) {
+                return false;
+            }
+            if !event.resync() {
+                event.set_duration(router.press_gap(ticket));
+            }
+            return true;
         }
         match router.accept_release(id) {
             None => false,
             Some(cleanup) => {
                 if cleanup {
                     event.set_resync(true);
+                } else if crate::panda_system::RIGHT_VERSION.load(Relaxed) >= 0x0939 {
+                    event.allow_gap_repair();
                 }
                 true
             }
@@ -114,6 +139,7 @@ pub(super) fn set_legacy(old: bool) {
         WORK.signal(());
     }
 }
+pub(super) static GAP_TIMING: AtomicBool = AtomicBool::new(false);
 pub(crate) fn record(id: u8, pressed: bool) -> ([u8; 6], [u8; 8], [u16; 2]) {
     let (frame, history, spans, changed) = SOURCE.lock(|s| {
         let mut src = s.borrow_mut();
@@ -122,7 +148,7 @@ pub(crate) fn record(id: u8, pressed: bool) -> ([u8; 6], [u8; 8], [u16; 2]) {
         (
             frame.pack(),
             src.history,
-            src.timing(now()),
+            if GAP_TIMING.load(Relaxed) { src.timing57(now()) } else { src.timing(now()) },
             frame.seq != before,
         )
     });
@@ -137,7 +163,7 @@ pub(crate) fn record(id: u8, pressed: bool) -> ([u8; 6], [u8; 8], [u16; 2]) {
 pub(super) fn image() -> ([u8; 6], [u8; 8], [u16; 2]) {
     SOURCE.lock(|s| {
         let src = s.borrow();
-        (src.frame.pack(), src.history, src.timing(now()))
+        (src.frame.pack(), src.history, if GAP_TIMING.load(Relaxed) { src.timing57(now()) } else { src.timing(now()) })
     })
 }
 
@@ -156,9 +182,9 @@ pub fn begin_right() -> u16 {
     tag
 }
 pub fn right_snapshot() -> (u16, u32, u16, [u8; 8]) {
-    right_image(false)
+    right_image(false, false)
 }
-pub fn right_image(timed: bool) -> (u16, u32, u16, [u8; 8]) {
+pub fn right_image(timed: bool, gap: bool) -> (u16, u32, u16, [u8; 8]) {
     SOURCE.lock(|s| {
         let s = s.borrow();
         (
@@ -166,7 +192,7 @@ pub fn right_image(timed: bool) -> (u16, u32, u16, [u8; 8]) {
             s.frame.held,
             RIGHT_COOKIE.load(Relaxed),
             if timed {
-                super::hybrid_model::timed_history(s.history, s.timing(now()))
+                super::hybrid_model::timed_history(s.history, if gap { s.timing57(now()) } else { s.timing(now()) })
             } else {
                 s.history
             },
@@ -226,6 +252,7 @@ pub fn left_receive(
     cookie: u16,
     history: [u8; 8],
     timed: bool,
+    gap: bool,
 ) -> WireOutcome {
     if !allow_wire()
         || crate::panda_link::mode() == 1
@@ -240,7 +267,9 @@ pub fn left_receive(
         let radio = router.ble;
         router.discover(cookie, now());
         let frame = Frame { seq, held: keys };
-        let active = if timed {
+        let active = if timed && gap {
+            router.wire57(now(), cookie, frame, history)
+        } else if timed {
             router.timed_wire(now(), cookie, frame, history)
         } else {
             router.receive_wire(now(), cookie, frame, history)
@@ -284,7 +313,9 @@ pub(crate) fn left_frame(snap: [u8; 6], history: Option<[u8; 8]>, timed: bool) {
         let prev = r.radio_count;
         let f = Frame::unpack(snap);
         if let Some(hist) = history {
-            if timed {
+            if timed && crate::panda_system::RIGHT_VERSION.load(Relaxed) >= 0x0939 {
+                r.radio57(now(), f, hist);
+            } else if timed {
                 r.timed_radio(now(), f, hist);
             } else {
                 r.observe_radio(now(), f, hist);
@@ -368,12 +399,19 @@ fn payload() -> [u8; 32] {
     }
     bytes
 }
+fn enqueue(message: SplitMessage) {
+    if OUT.try_send(message).is_err() {
+        crate::panda_link::control_drop(true);
+    }
+}
 fn control(data: [u8; 32]) {
     if standalone()
         && data[0] != 255
         && let Ok(msg) = postcard::from_bytes::<SplitMessage>(&data)
     {
-        let _ = IN.try_send(msg);
+        if IN.try_send(msg).is_err() {
+            crate::panda_link::control_drop(false);
+        }
     }
 }
 pub fn pending_control() -> bool {
@@ -422,6 +460,11 @@ pub async fn control_left() {
                         generation,
                         checksum,
                     } => sync.acknowledge(generation, checksum),
+                    SplitMessage::WireDrops57(token, counts)
+                        if epoch.ready() && token == epoch.token() && version >= 0x0939 =>
+                    {
+                        crate::panda_link::right_counts(Some(counts));
+                    }
                     SplitMessage::UiAck53(token, fps, age) if epoch.ready() => {
                         sync.ui_ack(token, fps, age, false)
                     }
@@ -453,7 +496,7 @@ pub async fn control_left() {
             // RIGHT versions announce themselves but do not know WireOpen.
             if version == 0 || (version >= 0x091f && !epoch.ready()) {
                 if version != 0 && Instant::now() >= opening {
-                    let _ = OUT.try_send(SplitMessage::WireOpen(epoch.token()));
+                    enqueue(SplitMessage::WireOpen(epoch.token()));
                     opening = Instant::now() + embassy_time::Duration::from_millis(180);
                 }
                 Timer::after_millis(10).await;
@@ -463,7 +506,7 @@ pub async fn control_left() {
             if Instant::now() >= due || previous != Some(status) {
                 due = Instant::now() + embassy_time::Duration::from_secs(1);
                 previous = Some(status);
-                let _ = OUT.try_send(SplitMessage::ConnectionStatus(status));
+                enqueue(SplitMessage::ConnectionStatus(status));
             } else if let Ok(msg) =
                 embassy_time::with_timeout(embassy_time::Duration::from_millis(30), sync.next())
                     .await
@@ -487,7 +530,7 @@ pub async fn control_left() {
                 {
                     samples[11..].copy_from_slice(&epoch.token().to_le_bytes());
                 }
-                let _ = OUT.try_send(msg);
+                enqueue(msg);
             }
         }
         OUT.clear();
@@ -514,15 +557,15 @@ pub async fn control_right() {
         stats.extended = true;
         stats.fingers_supported = true;
         let mut ack = None;
+        let mut drops_supported = false;
         let mut report = 0;
         let mut due = Instant::now();
         while standalone() {
             if !OUT.is_full() {
                 if let Some(msg) = ack.take() {
-                    let _ = OUT.try_send(msg);
+                    enqueue(msg);
                 } else if crate::panda_link::take_oled_change() {
-                    let _ =
-                        OUT.try_send(SplitMessage::LinkReport(crate::panda_link::report_frame()));
+                    enqueue(SplitMessage::LinkReport(crate::panda_link::report_frame()));
                 } else if Instant::now() >= due {
                     let msg = match report {
                         0 => SplitMessage::PandaHello {
@@ -531,12 +574,13 @@ pub async fn control_right() {
                         },
                         1 => SplitMessage::WireReady(epoch.token()),
                         2 => SplitMessage::LinkReport(crate::panda_link::report_frame()),
+                        4 => SplitMessage::WireDrops57(epoch.token(), crate::panda_link::control_counts()),
                         _ => SplitMessage::BatteryStatus(
                             crate::input_device::battery::current_battery_status().into(),
                         ),
                     };
-                    let _ = OUT.try_send(msg);
-                    report = (report + 1) % 4;
+                    enqueue(msg);
+                    report = (report + 1) % if drops_supported { 5 } else { 4 };
                     if report == 0 {
                         due = Instant::now() + embassy_time::Duration::from_millis(900);
                     }
@@ -547,6 +591,9 @@ pub async fn control_right() {
                     .await
                 && standalone()
             {
+                if let SplitMessage::LinkConfig { data, .. } = message {
+                    drops_supported = epoch.token() != 0 && data[11] & 0x40 != 0;
+                }
                 match message {
                     SplitMessage::Ui53(_, _, session)
                         if session == 0 || session != epoch.token() => {}
@@ -559,6 +606,9 @@ pub async fn control_right() {
                     } if !crate::panda_history::wire_matches(&samples, epoch.token()) => {}
                     SplitMessage::WireOpen(token) if token != 0 => {
                         if epoch.open(token) {
+                            drops_supported = false;
+                            report = 0;
+                            due = Instant::now();
                             OUT.clear();
                             palette = super::panda_sync::PaletteRx::new();
                             palette.enable_delta(true);

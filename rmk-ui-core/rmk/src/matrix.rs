@@ -407,6 +407,8 @@ where
     async fn run(&mut self) -> ! {
         loop {
             let event = self.read_event().await;
+            #[cfg(all(feature = "split", feature = "_ble"))]
+            let event = crate::split::hybrid::tag_left(event);
             publish_event_async(event).await;
         }
     }

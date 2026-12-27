@@ -3,6 +3,17 @@
 mod codec;
 use codec::*;
 
+#[test]
+fn gap_frames_require_both_versioned_peers_and_exact_reply_tag() {
+    let q = request_gap(query(8, 123, true), true, true);
+    assert_eq!(read_query(&q, 123), Some((8, true)));
+    assert!(read_query(&request_gap(query(8, 0, false), true, true), 123).is_none());
+    let image = mark_gap(reply(8, SNAP), true, true);
+    assert_eq!(read_gap(&image, 8, 123, true, true), Some(SNAP));
+    assert!(read_image(&image, 8, 123, true).is_none());
+    assert!(read_gap(&mark_timing(reply(8, SNAP), true), 8, 123, true, true).is_none());
+}
+
 const SNAP: Snapshot = (
     65535,
     0x3fff_ffff,

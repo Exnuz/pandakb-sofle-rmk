@@ -36,7 +36,19 @@ impl crate::event::KeyboardEvent {
         self.local = span.to_le_bytes();
     }
     pub(crate) fn duration(&self) -> Option<u16> {
-        let span = u16::from_le_bytes(self.local);
+        let span = u16::from_le_bytes(self.local) & !0x1000;
         span.checked_sub(1).filter(|_| span <= 4095 && !self.pressed)
+    }
+    pub(crate) fn allow_gap_repair(&mut self) {
+        if self.duration().is_some() {
+            self.local[1] |= 0x10;
+        }
+    }
+    pub(crate) fn gap_repair(&self) -> bool {
+        self.duration().is_some() && self.local[1] & 0x10 != 0
+    }
+    pub(crate) fn gap(&self) -> Option<u16> {
+        let value = u16::from_le_bytes(self.local);
+        value.checked_sub(1).filter(|_| self.pressed && value <= 4095)
     }
 }

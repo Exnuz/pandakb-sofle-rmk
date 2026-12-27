@@ -61,7 +61,9 @@ function adoptSettings(c,force=false){
     extensionsPending=JSON.stringify(extensions)!==JSON.stringify(next);showExtensions();
   }
   if(c.statusSnapshot){
-    if(!keep||(!preferencesEdited&&!preferencesPending&&JSON.stringify(preferences)===protectedPreferences)){preferences=structuredClone(c.statusSnapshot.preferences);protectedPreferences=JSON.stringify(preferences);preferencesEdited=false;}
+    // Keep an edited slot bank and its active preferences together across a physical profile switch.
+    const keptSlots=next&&JSON.stringify(extensions.slots)!==JSON.stringify(next.slots);
+    if(!keep||(!keptSlots&&!preferencesEdited&&!preferencesPending&&JSON.stringify(preferences)===protectedPreferences)){preferences=structuredClone(c.statusSnapshot.preferences);protectedPreferences=JSON.stringify(preferences);preferencesEdited=false;}
     preferencesPending=JSON.stringify(preferences)!==JSON.stringify(c.statusSnapshot.preferences);showPreferences();
     if(next&&preferencesPending){
       extensions=structuredClone(extensions);alignSlot(extensions,preferences);
@@ -127,10 +129,25 @@ for(let i=0;i<5;i++){ $('slot-active').add(new Option(String(i),String(i)));$('s
 for(let i=0;i<28;i++){
  const labels=i>=20?pageNames:systemOptions[i];const label=document.createElement('label'),input=document.createElement(labels?'select':'input');if(labels)labels.forEach((text,n)=>input.add(new Option(text,String(n))));else input.type='number';input.id=`sys-${i}`;input.min=String(i<20 ? (systemFields[i][2]??0):0);input.max=String(i<20 ? systemFields[i][1]:7);
  label.textContent=i<20 ? systemFields[i][0] : `Page order ${i-20}`;label.append(input);$('system-fields').append(label);
- input.onchange=()=>localAction(()=>{if(!extensions)return;const next=structuredClone(extensions);next.system=Array.from({length:28},(_,j)=>Number($(`sys-${j}`).value));validateSystem(next.system);edit(project,preferences,next);});
+ input.onchange=()=>localAction(()=>{if(!extensions)return;const next=structuredClone(extensions);next.system=Array.from({length:28},(_,j)=>{
+   const value=$(`sys-${j}`).value;
+   if(!value.trim())throw new Error('Empty system field');
+   return Number(value);
+ });validateSystem(next.system);edit(project,preferences,next);});
 }
-function showExtensions(){if(!extensions)return;$('slot-active').value=String(extensions.slots.active);const slot=extensions.slots.slots[Number($('slot-edit').value)||0];['mode','brightness','hue','saturation','speed'].forEach((key,i)=>$(`slot-${key}`).value=String(slot[i]));extensions.system.forEach((v,i)=>$(`sys-${i}`).value=String(v));}
-$('slot-edit').onchange=showExtensions;
+function showSlot(){
+  if(!extensions)return;
+  $('slot-active').value=String(extensions.slots.active);
+  const slot=extensions.slots.slots[Number($('slot-edit').value)||0];
+  ['mode','brightness','hue','saturation','speed'].forEach((key,i)=>$('slot-'+key).value=String(slot[i]));
+}
+function showExtensions(previous){
+  if(!extensions)return;
+  if(JSON.stringify(previous?.slots)!==JSON.stringify(extensions.slots))showSlot();
+  if(JSON.stringify(previous?.system)!==JSON.stringify(extensions.system))
+    extensions.system.forEach((v,i)=>$('sys-'+i).value=String(v));
+}
+$('slot-edit').onchange=showSlot;
 for(const key of ['mode','brightness','hue','saturation','speed'])$(`slot-${key}`).onchange=()=>localAction(()=>{if(!extensions)return;const next=structuredClone(extensions);const index=Number($('slot-edit').value);next.slots.slots[index]=['mode','brightness','hue','saturation','speed'].map(k=>{const v=$(`slot-${k}`).value;if(!v.trim())throw new Error('Empty RGB slot field');return Number(v);});validateSlots(next.slots);const prefs={...preferences};if(index===next.slots.active)['mode','brightness','hue','saturation','speed'].forEach((key,i)=>prefs[key]=next.slots.slots[index][i]);edit(project,prefs,next);});
 $('slot-active').onchange=()=>localAction(()=>{if(!extensions)return;const next=structuredClone(extensions);next.slots.active=Number($('slot-active').value);const prefs={...preferences};['mode','brightness','hue','saturation','speed'].forEach((key,i)=>prefs[key]=next.slots.slots[next.slots.active][i]);edit(project,prefs,next);});
 const flagIds = ['flag-num', 'flag-caps', 'flag-scroll', 'flag-blink'];
@@ -189,6 +206,23 @@ function renderDiagnostics() {
   if (transport) rows.push(`USB requests ${transport.requests} · replies ${transport.successes} · ignored ${transport.ignoredReplies} · timeouts ${transport.timeouts} · rejected ${transport.rejections} · send errors ${transport.sendErrors}`,
     `Round trip median ${transport.rttMedianMs == null ? 'no samples' : `${Number(transport.rttMedianMs).toFixed(1)} ms`} · p95 ${transport.rttP95Ms == null ? 'no samples' : `${Number(transport.rttP95Ms).toFixed(1)} ms`}`);
   $('diagnostics').textContent = rows.join('\n');
+}
+// Do not send the last valid model while the user sees different or invalid inputs.
+function settingsMatchForm(){
+  const matches=(id,v)=>{const raw=$(id).value;return !!raw.trim()&&Number(raw)===v;};
+  if(project.platform!=='rmk')return true;
+  if(Object.entries(preferences).some(([k,v])=>!matches('pref-'+k,v)))return false;
+  if(!extensions)return true;
+  const slot=extensions.slots.slots[Number($('slot-edit').value)];
+  return !!slot&&matches('slot-active',extensions.slots.active)&&
+    ['mode','brightness','hue','saturation','speed'].every((k,i)=>matches('slot-'+k,slot[i]))&&
+    extensions.system.every((v,i)=>matches('sys-'+i,v));
+}
+const settingsActions=['preview-device','preview-preferences','apply','preview','save','save-all','export-device','prepare-legacy'];
+function guardSettings(){
+  if(settingsMatchForm())return;
+  for(const id of settingsActions)$(id).disabled=true;
+  const linkSave=$('link-save');if(linkSave)linkSave.disabled=true;
 }
 function render() {
   const focusedLed = document.activeElement?.getAttribute?.('data-led');
@@ -252,6 +286,7 @@ function render() {
   const legacy=$('prepare-legacy');
   legacy.hidden=!client?.capability?.guarded;
   legacy.disabled=legacy.hidden||$('save-all').disabled||!matchesExport(confirmedFull);
+  guardSettings();
   legacy.textContent=document.documentElement?.lang==='ru'?'Подготовить откат до RC9.26':'Prepare RC9.26 downgrade';
   legacy.title=document.documentElement?.lang==='ru'?'Сначала экспортируйте все настройки и подтвердите файл':'Export all settings and confirm the backup first';
   $('device-settings-status').textContent=extensionsPending?'Local device settings are not previewed in RAM.':extensions?'Device settings loaded. Export a file before replacing them.':'Connect RC9.13 firmware or import a device profile to load these fields.';
@@ -270,7 +305,8 @@ function edit(next,nextPreferences=preferences,nextExtensions=extensions,link=nu
   if(link)presentLink?.stage(link);
   const wasApplied=appliedRevision===projectRevision;
   if(paletteChanged)paletteChosen=true;
-  extensions=structuredClone(nextExtensions);if(extChanged){extensionsPending=true;showExtensions();}
+  const previous=extensions;
+  extensions=structuredClone(nextExtensions);if(extChanged){extensionsPending=true;showExtensions(previous);}
   project=next;preferences=structuredClone(nextPreferences);if(prefsChanged){preferencesPending=true;preferencesEdited=true;showPreferences();}
   projectRevision++;modified=true;appliedRevision=paletteChanged?null:wasApplied?projectRevision:null;pendingExport=null;
   if(paletteChanged)autosaveDraft();render();message('Project modified locally. Preview or Apply to update the keyboard.');
@@ -300,7 +336,7 @@ async function operation(action, disconnectOnError = true) {
 function resetPlatform(platform){
   extensions=undefined;protectedExtensions=undefined;extensionsPending=false;backupExtensions=undefined;backupLink=undefined;
   preferences={mode:8,brightness:20,hue:0,saturation:255,speed:128,zone:0,flags:0,timeout:0};preferencesPending=false;preferencesEdited=false;protectedPreferences=JSON.stringify(preferences);showPreferences();
-  projectName='';presentLink?.select(projectName);
+  projectName='';presentLink?.resetReference();presentLink?.select(projectName);
   project = newProject(platform); projectRevision++; paletteChosen=false; history = []; future=[]; selected.clear(); modified = false; appliedRevision = null; backup = undefined;backupPreferences=undefined;
   pendingExport = null;
   lastDiagnostics = undefined;
@@ -434,6 +470,7 @@ $('connect').onclick = () => operation(async () => {
     message('Checking keyboard identity and reading all layers…');
     const snapshot = await candidate.identify(); requireCurrentConnection();
     if(switching){$('platform').value=detected;resetPlatform(detected);}
+    if(!candidate.capability?.link)presentLink?.resetReference();
     backupLink=candidate.linkSettings?.slice();
     backupExtensions=candidate.capability?.advanced?{slots:structuredClone(candidate.slotsSnapshot),system:[...candidate.systemSnapshot]}:undefined;
     if(backup){history=[];future=[];}
@@ -509,6 +546,15 @@ globalThis.addEventListener?.('beforeunload', event => { if (unprotected()) { ev
 refreshDraft();
 refreshLibrary();
 showPreferences();
+for(const id of [...Object.keys(preferences).map(k=>'pref-'+k),'slot-edit','slot-active','slot-mode','slot-brightness','slot-hue','slot-saturation','slot-speed',...Array.from({length:28},(_,i)=>'sys-'+i)]){
+  const field=$(id),change=field.onchange;
+  field.oninput=()=>{if(settingsMatchForm())render();else guardSettings();};
+  field.onchange=()=>{const revision=projectRevision;change();if(revision===projectRevision)render();};
+}
+for(const id of settingsActions){
+  const button=$(id),action=button.onclick;
+  button.onclick=()=>{if(settingsMatchForm())return action();guardSettings();};
+}
 render();
 
 // Preserve drafts and focus ownership by keeping the same controls mounted.

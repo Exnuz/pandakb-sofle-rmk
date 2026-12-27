@@ -599,3 +599,40 @@ pub fn stats_period(page: u8, live: bool, active: bool) -> u64 {
         100
     }
 }
+
+/// Failed UI writes are coalesced by class. A successful WPM write
+/// cannot cancel repair of a different (e.g. power) setting.
+#[derive(Default)]
+pub struct UiRetry {
+    due: u64,
+    pending: u8,
+    retrying: u8,
+    second: u8,
+}
+impl UiRetry {
+    pub fn deadline(&self) -> Option<u64> {
+        (self.pending != 0).then_some(self.due)
+    }
+    pub fn take_due(&mut self, now: u64) -> u8 {
+        if self.pending == 0 || (now.wrapping_sub(self.due) as i64) < 0 {
+            return 0;
+        }
+        let bits = core::mem::take(&mut self.pending);
+        self.retrying |= bits;
+        bits
+    }
+    pub fn sent(&mut self, bit: u8, ok: bool, now: u64) {
+        if ok || (self.retrying & self.second & bit) != 0 {
+            self.pending &= !bit;
+            self.second &= !bit;
+        } else {
+            self.second |= self.retrying & bit;
+            let delay = if self.second & bit == 0 { 10 } else { 20 };
+            if self.pending == 0 || (self.due.wrapping_sub(now) as i64) > delay {
+                self.due = now.wrapping_add(delay as u64);
+            }
+            self.pending |= bit;
+        }
+        self.retrying &= !bit;
+    }
+}

@@ -118,6 +118,8 @@ mod hid {
     }
 }
 mod state {
+    thread_local! { pub static SWITCHED:core::cell::Cell<bool>=const{core::cell::Cell::new(false)}; }
+    pub fn take_switch() -> bool { SWITCHED.replace(false) }
     thread_local! { pub static GENERATION:core::cell::Cell<u32>=const{core::cell::Cell::new(0)}; }
     pub fn route_generation() -> u32 {
         GENERATION.with(|g| g.get())
@@ -205,6 +207,9 @@ pub mod keyboard {
         pub(crate) system: ownership::UsageOwners,
     }
     impl<'a> Keyboard<'a> {
+        pub fn reset_destination(&mut self) {
+            self.base = Default::default();
+        }
         pub fn new(keymap: &'a keymap::KeyMap) -> Self {
             Self {
                 keymap,
@@ -1150,6 +1155,137 @@ fn media_owners_share_levels_and_never_resurrect_actions() {
 #[allow(dead_code)]
 #[path = "../../rmk-ui-core/rmk/src/split/hybrid_model.rs"]
 mod timed_split;
+
+#[path = "../../rmk-ui-core/rmk/src/host_input.rs"]
+mod host_input;
+
+#[test]
+fn host_switch_fences_physical_keys_and_left_publication_through_wrap() {
+    use rmk_types::connection::ConnectionType::{Ble, Usb};
+    for (from, to) in [((Ble,1),(Ble,2)), ((Usb,0),(Ble,1)), ((Ble,1),(Usb,2))] {
+        for reverse in [false, true] {
+            let mut dest = host_input::Destination::new();
+            let mut physical = host_input::Physical::default();
+            let mut left = timed_split::LeftQueue::new();
+            assert!(!dest.select(Some(from.0), from.1));
+            for id in [0, 29, 30, 59, 63] {
+                assert!(physical.accept(id, true));
+                assert!(!physical.accept(id, true));
+            }
+            assert!(!dest.select(None, to.1));
+            assert!(!dest.select(Some(from.0), from.1));
+            assert!(physical.accept(29, false));
+            assert!(physical.accept(29, true));
+            for _ in 0..4089 { left.publish(); }
+            let old = (0..17).map(|_| left.publish()).collect::<Vec<_>>();
+            assert!(!dest.select(None, 0));
+            assert!(dest.select(Some(to.0), to.1));
+            for _ in 0..4096 {
+                left.switch();
+                physical.switch();
+            }
+            let new = left.publish();
+            for (id, t) in old.into_iter().enumerate() {
+                assert!(!left.accept(id as u8, true, t));
+                assert!(!left.accept(id as u8, false, 0));
+            }
+            assert!(left.accept(5, true, new));
+            assert!(physical.accept(5, true));
+            if reverse { assert!(physical.accept(5, false)); }
+            for id in [0, 29, 30, 59, 63] {
+                assert!(!physical.accept(id, true));
+                assert!(!physical.accept(id, false));
+                assert!(physical.accept(id, true));
+                assert!(physical.accept(id, false));
+            }
+            if !reverse { assert!(physical.accept(5, false)); }
+        }
+    }
+}
+
+#[test]
+fn repeated_right_taps_use_release_to_press_gap_after_one_loss_and_clock_wrap() {
+    use timed_split::{Router, Source, timed_history};
+    for wire in [false, true] {
+        for lost in [0, 1, 2, 4] {
+            for gap in [199, 200, 201] {
+                let mut m = map(4, 0x7e10);
+                m.dance = Morse::new_from_vial(action(4), action(0x7e10), Action::No, action(5), m.dance.profile);
+                let mut k = keyboard::Keyboard::new(&m);
+                let mut s = Source::new();
+                let mut r = Router::new();
+                r.hello(17, s.frame, 0);
+                assert!(!r.wire(1, 17, s.frame, s.history));
+                assert!(r.wire(2, 17, s.frame, s.history));
+                for (i, offset) in [0, 12, 12 + gap, 25 + gap].into_iter().enumerate() {
+                    let at = (u64::MAX - 100).wrapping_add(offset);
+                    s.update_at(14, i % 2 == 0, at);
+                    if i == lost { continue; }
+                    let packed = timed_history(s.history, s.timing57(at));
+                    if wire {
+                        assert!(r.wire57(i as u64 + 3, 17, s.frame, packed).accepted());
+                    }
+                    r.radio57(i as u64 + 3, s.frame, packed);
+                }
+                for i in 0..4 {
+                    let (edge, marker) = r.publish_next().unwrap();
+                    let mut e = event::KeyboardEvent::key(7, 2, edge.down);
+                    e.set_hybrid(edge.resync, marker);
+                    let ticket = e.take_hybrid().unwrap();
+                    if e.pressed {
+                        assert!(r.accept_press(edge.id, ticket));
+                        e.set_duration(r.press_gap(ticket));
+                        if i == 2 { assert_eq!(e.gap(), Some(gap as u16)); }
+                    } else {
+                        assert_eq!(r.accept_release(edge.id), Some(false));
+                        e.allow_gap_repair();
+                    }
+                    // Opposite classifications if the arrival clock were used.
+                    clock(if i < 2 { 10 } else if gap < 200 { 240 } else { 15 });
+                    if let Some(key) = k.held_buffer.keys.first().copied()
+                        && key.timeout_time <= Instant::now() {
+                        run(k.handle_morse_timeout(&key));
+                    }
+                    run(k.process_key_action_morse(&KeyAction::Morse(0), e, Instant::now()));
+                }
+                if let Some(key) = k.held_buffer.keys.first().copied() {
+                    clock(1000);
+                    run(k.handle_morse_timeout(&key));
+                }
+                if gap < 200 {
+                    assert_eq!(k.output, [(action(5), true), (action(5), false)]);
+                } else {
+                    assert_eq!(k.output, [(action(4), true), (action(4), false)].repeat(2));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn missing_gap_preserves_logical_cutoff_and_legacy_deadline() {
+    for modern in [false, true] {
+        for elapsed in [199, 200, 201, 279] {
+            let mut m = map(4, 0x7e10);
+            m.dance = Morse::new_from_vial(action(4), action(0x7e10), Action::No, action(5), m.dance.profile);
+            let mut k = keyboard::Keyboard::new(&m);
+            let action_key = KeyAction::Morse(0);
+            let down = event::KeyboardEvent::key(7, 2, true);
+            let mut up = event::KeyboardEvent::key(7, 2, false);
+            up.set_duration(11);
+            if modern { up.allow_gap_repair(); }
+            assert_eq!(up.duration(), Some(10));
+            clock(0);
+            run(k.process_key_action_morse(&action_key, down, Instant::now()));
+            clock(10);
+            run(k.process_key_action_morse(&action_key, up, Instant::now()));
+            assert_eq!(k.held_buffer.keys[0].timeout_time, Instant(if modern {290} else {210}));
+            clock(10 + elapsed);
+            run(k.process_key_action_morse(&action_key, down, Instant::now()));
+            assert_eq!(k.output.len(), if elapsed >= 200 {2} else {0});
+        }
+    }
+}
 
 #[test]
 fn timed_right_release_recovers_borderline_dance_even_with_lost_press() {

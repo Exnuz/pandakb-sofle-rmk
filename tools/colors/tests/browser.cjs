@@ -34,7 +34,8 @@ const path=require('node:path');
         else if(op===184||op===185){r.set([1,5,99],2);if(op===185)r[26]=1;}
         else if(op===186){
           if(!r[2])r[27]=1;
-          else if(r[2]===253){r[3]=49;r[4]=12;r.set([53,24,10,0,45,0,1,1],23);}
+          else if(r[2]===253){r[3]=49;r[4]=12;r.set([53,24,10,0,45,0,1,1,57],23);}
+          else if(r[2]===252)r.set([57,window.noWire?1:3,1,3,0,2,0,0],3);
           else if(r[2]===254)view.setUint32(3,window.noWire?0:70000,true);
           else{r[30]=1;if(r[2]>=3)view.setUint32(4,10,true);}
         }else if(![169,171].includes(op))throw Error('unexpected write '+op);
@@ -68,6 +69,8 @@ const path=require('node:path');
   assert.match(await page.textContent('#link-info'),/70000/);
   assert.match(await page.textContent('#link-info'),/RIGHT OLED FPS 24.*10 ms/);
   assert.match(await page.textContent('#link-info'),/45 ms.*257/);
+  assert.match(await page.textContent('#link-info'),/RIGHT \(<2 .*?\)  BLE/);
+  assert.match(await page.textContent('#link-info'),/RX\/TX   LEFT 3\/2   RIGHT —/);
   // Hold the real same-origin Web Lock from a second tab during a status read.
   const other=await page.context().newPage();
   await other.goto(url);
@@ -115,6 +118,25 @@ const path=require('node:path');
   await page.evaluate(()=>document.querySelector('#link-discard').click());
   await page.waitForFunction(()=>!document.querySelector('#save-all').disabled);
   assert.equal(await page.inputValue('#link-0'),'0');
+  for(const [id,bad] of [['sys-21','0'],['slot-brightness','']]){
+    const set=value=>page.evaluate(([id,value])=>{
+      const field=document.getElementById(id);field.value=value;
+      field.dispatchEvent(new Event('input'));field.dispatchEvent(new Event('change'));
+    },[id,value]);
+    const old=await page.inputValue('#'+id);await set(bad);
+    for(const action of ['preview-device','save-all','link-save','preview-preferences'])assert(await page.isDisabled('#'+action));
+    await set(old);assert(!(await page.isDisabled('#save-all')));
+  }
+  async function exportAll(){
+    const download=page.waitForEvent('download');
+    await page.evaluate(()=>document.querySelector('#export-device').click());
+    return JSON.parse(await require('node:fs/promises').readFile(await (await download).path(),'utf8'));
+  }
+  const live=await exportAll();assert.equal(live.linkReference.length,19);
+  await page.click('#disconnect');
+  assert.deepEqual(await exportAll(),live);
+  await page.click('#detect');await page.waitForSelector('#link-panel');
+  await page.waitForFunction(()=>!document.querySelector('#save-all').disabled);
   assert(await page.isDisabled('#prepare-legacy'));
   await page.evaluate(()=>document.querySelector('#export-device').click());
   await page.evaluate(()=>document.querySelector('#confirm-export').click());

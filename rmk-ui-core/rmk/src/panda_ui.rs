@@ -33,10 +33,10 @@ static TEST_HELD: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 static TEST_SEEN: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 static ESC_AT: AtomicU32 = AtomicU32::new(0);
 pub fn touch() {
-    let tick = now();
+    let tick = embassy_time::Instant::now().as_millis();
     light::wake();
-    LAST_INPUT.store(tick, Relaxed);
-    sys::LAST_ACTIVITY.store(tick, Relaxed);
+    LAST_INPUT.store(tick as u32, Relaxed);
+    sys::record_activity(tick);
 }
 pub fn timeout() {
     if PAGE.load(Relaxed) == 0 {

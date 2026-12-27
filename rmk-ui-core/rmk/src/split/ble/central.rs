@@ -211,7 +211,7 @@ async fn reconnect_pause(
 ) {
     use core::sync::atomic::Ordering::Relaxed;
     let started = embassy_time::Instant::now().as_millis() as u32;
-    let activity = crate::panda_system::LAST_ACTIVITY.load(Relaxed);
+    let activity = crate::panda_system::activity();
     if started.wrapping_sub(activity) < 500 {
         return;
     }
@@ -221,7 +221,7 @@ async fn reconnect_pause(
         attempt,
     );
     loop {
-        if crate::panda_system::LAST_ACTIVITY.load(Relaxed) != activity
+        if crate::panda_system::activity() != activity
             || (embassy_time::Instant::now().as_millis() as u32).wrapping_sub(started) >= delay
         {
             return;

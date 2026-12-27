@@ -41,7 +41,8 @@ export function connectionSummary(mode,s,m,ru=false){
  const t=(en,local)=>ru?local:en;
  const policy=['Auto',t('BLE only','Только BLE'),t('Prefer TRRS','Приоритет TRRS')][mode]??'—';
  const active=s.trrs?(s.ble?'TRRS + BLE':'TRRS'):s.ble?'BLE':t('No link','Нет связи');
- const info=s.trrs?t('TRRS data confirmed.','Передача данных по TRRS подтверждена.'):
+ const info=s.trrs&&m.paths?t('TRRS replies confirmed.','Ответы TRRS подтверждены.'):
+   s.trrs?t('TRRS data confirmed.','Передача данных по TRRS подтверждена.'):
    mode===1?t('Wire polling disabled by settings.','Опрос TRRS выключен в настройках.'):
    m.wireState===6?t('Wire task stopped. Restart LEFT.','Опрос остановлен. Перезапустите LEFT.'):
    m.wireState===5?t('Wire polling inactive. Check firmware versions.','Опрос выключен. Проверьте версии прошивок.'):
@@ -81,6 +82,7 @@ export function attachLink(root,session,run,notify,monitor,board,remember){
  }
  function select(name,copy=false){
    if(projectName===name)return;
+   if(!copy)offlineReference=undefined;
    projectName=name;const previous=draft;slot=null;draft=null;
    try{slot=new LinkDraft(name,localStorage);draft=slot.read();storageWarning='';}
    catch(e){slot=null;warning(e);}
@@ -114,7 +116,7 @@ export function attachLink(root,session,run,notify,monitor,board,remember){
    el('link-note').textContent=language==='ru'?'Черновик загружен. Сначала примените изменения.':'Draft loaded. Preview before saving.';paint();
  }
 
- let bound,values,dirty=false,samples=[],timer,watch=false,loading=false,language;
+ let bound,values,offlineReference,dirty=false,samples=[],timer,watch=false,loading=false,language;
  const el=id=>root.querySelector('#'+id);
  function mount(ru){
   const t=(a,b)=>ru?b:a;
@@ -221,7 +223,8 @@ export function attachLink(root,session,run,notify,monitor,board,remember){
  function paint(){
   el('link-draft').disabled=!draft;
 
-  const m=bound.linkStats,s=bound.statusSnapshot?.splitLink;if(!m||!s)return;
+  const m=bound.linkStats,split=bound.statusSnapshot?.splitLink;if(!m||!split)return;
+  const s=m.paths?{...split,ble:m.paths.ble,trrs:m.paths.trrs}:split;
   const mark=x=>x==null?'—':x?'ON':'OFF',v=x=>x?(x/1000).toFixed(3)+' V':'—';
   const versions=bound.statusSnapshot.versions;
   const version=n=>n?(n>>8)+'.'+(n&255):'—';
@@ -233,7 +236,8 @@ export function attachLink(root,session,run,notify,monitor,board,remember){
     ...(bound.capability.link===2?['TRRS '+(['no reply','probe','on','lost','error','off','stopped'][m.wireState]||'—')+'   Receiver stack '+(m.receiverStack?m.receiverStack+' B':'—')]:[]),
     'LEFT USB '+mark(m.usbLeft)+'   RIGHT USB '+mark(m.usbRight)+'   RIGHT RGB '+mark(m.visibleRight),
     'VDDH   L '+v(m.mvLeft)+'   R '+v(m.mvRight),
-    'TRRS '+mark(s.trrs)+'   BLE '+mark(s.ble)+'   Q '+(m.quality==null?'—':m.quality+'%')+'   RTT '+(s.trrs&&m.rttUs?(m.rttUs/1000).toFixed(1)+' ms':'—'),
+    ...(m.paths?[(language==='ru'?'Последний ввод RIGHT (<2 с)  ':'Last RIGHT input (<2 s)  ')+(m.paths.last??'—')]:[]),
+    (m.paths?(language==='ru'?'Доступно  ':'Available  '):'')+'TRRS '+mark(s.trrs)+'   BLE '+mark(s.ble)+'   Q '+(m.quality==null?'—':m.quality+'%')+'   RTT '+(s.trrs&&m.rttUs?(m.rttUs/1000).toFixed(1)+' ms':'—'),
     'RIGHT → TRRS '+s.wireFirstPresses+'   BLE '+m.radioFirst+'   CRC/invalid '+m.crcOrInvalid+'   timeout '+m.timeouts,
     'Scan max L/R µs   '+m.scanMaxUs+' / '+(m.rightMaxUs??'—')+'   Stack L/R B   '+(m.stackBytes??'—')+' / '+(m.rightStackBytes??'—'),
     'UART '+m.counters.uart+'   DMA '+m.counters.dmaStop+'   late '+m.counters.late+'   clock '+m.counters.clock];
@@ -251,7 +255,12 @@ export function attachLink(root,session,run,notify,monitor,board,remember){
     const d=m.display,ru=language==='ru';
     const ms=value=>value==null?'—':value+' ms';
     lines.push('RIGHT OLED FPS '+(d.fps??'—')+'   '+(ru?'Возраст':'Age')+' '+ms(d.ageMs),
-      (ru?'Первая синхронизация':'Initial sync')+' '+ms(d.initialSyncMs)+'   '+(ru?'Переполнения':'Queue overflows')+' '+d.overflows);
+      (ru?'Первая синхронизация':'Initial sync')+' '+ms(d.initialSyncMs)+'   '+(ru?'Переполнения очереди клавиш':'Key queue overflows')+' '+d.overflows);
+  }
+  if(m.paths){
+    const drops=c=>c?c.rx+'/'+c.tx:'—';
+    lines.push((language==='ru'?'Потери служебных сообщений TRRS':'TRRS control drops')+
+      ' RX/TX   LEFT '+drops(m.paths.left)+'   RIGHT '+drops(m.paths.right));
   }
   el('link-info').textContent=lines.join('\n');
   const g=el('link-graph').getContext('2d');g.fillStyle='#101822';g.fillRect(0,0,650,76);
@@ -272,7 +281,10 @@ export function attachLink(root,session,run,notify,monitor,board,remember){
  const update=(client,busy)=>{
   const c=client?.linkStats?client:null;
   root.hidden=!c;
-  if(!c){bound=null;watch=false;clearTimeout(timer);root.replaceChildren();return;}
+  if(!c){
+    // Retain verified values in memory only, independent of optional draft storage.
+    if(bound)offlineReference=[...bound.linkSettings];
+    bound=null;watch=false;clearTimeout(timer);root.replaceChildren();return;}
   const lang=document.documentElement.lang;
   if(bound===c&&c.linkChanged&&!dirty&&!c.linkUnsaved){
     values=[...c.linkSettings];c.linkChanged=false;mount(lang==='ru');
@@ -313,18 +325,23 @@ export function attachLink(root,session,run,notify,monitor,board,remember){
  update.stage=stage;
  update.select=select;
  update.pending=()=>unsaved;
- update.snapshot=()=>({projectName,draft,unsaved,values:bound?values:undefined,dirty});
+ update.resetReference=()=>{offlineReference=undefined;};
+ update.snapshot=()=>({projectName,draft,unsaved,values:bound?values:offlineReference,dirty});
  update.restore=entry=>{
    if(!entry||entry.projectName!==projectName)return;
    if(JSON.stringify(entry.draft)!==JSON.stringify(draft))store(entry.draft);
    unsaved=entry.unsaved;
-   if(!bound)return;
+   if(!bound){offlineReference=entry.values;return;}
    values=[...(entry.values??(entry.unsaved?entry.draft:null)??bound.linkSettings)];
    dirty=entry.dirty||(!entry.values&&entry.unsaved)||JSON.stringify(values)!==JSON.stringify(bound.linkSettings);
    bound.linkEdited=dirty;
    mount(language==='ru');
  };
  select('');
- update.export=()=>bound&&!unsupported(draft)?fields():draft??undefined;
+ update.export=()=>{
+   if(bound&&!unsupported(draft))return fields();
+   if(draft?.length===11&&offlineReference?.length===19)return [...draft,...offlineReference.slice(11)];
+   return draft??offlineReference;
+ };
  return update;
 }

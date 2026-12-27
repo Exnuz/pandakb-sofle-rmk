@@ -21,7 +21,11 @@ impl Keyboard<'_> {
         self.system = Default::default();
         self.cancel_armed_oneshots();
         self.abort_macro(u16::MAX).await;
-        self.macro_generation = crate::state::route_generation();
+        let generation = crate::state::route_generation();
+        if crate::state::take_switch() {
+            self.reset_destination();
+        }
+        self.macro_generation = generation;
     }
 
     async fn abort_macro(&mut self, mask: u16) {

@@ -112,6 +112,48 @@ pub mod config {
 mod mouse;
 #[path = "../../rmk-ui-core/rmk/src/panda_input.rs"]
 mod panda_input;
+#[path = "../../rmk-ui-core/rmk/src/host_input.rs"]
+pub mod host_input;
+mod state { pub use super::host_input; }
+#[path = "../../rmk-ui-core/rmk/src/keyboard/destination.rs"]
+mod destination;
+
+#[test]
+fn host_switch_drops_drag_repeat_ctrl_letter_and_only_their_owners() {
+    use rmk_types::{connection::ConnectionType::Ble, keycode::HidKeyCode::*};
+    let config = config::MouseKeyConfig::default();
+    for late in [true, false] {
+        let mut dest = host_input::Destination::new();
+        let mut physical = host_input::Physical::default();
+        let mut mouse = mouse::MouseState::new();
+        let mut mods = panda_input::MaskCounter::default();
+        let mut keys = [No; 6];
+        assert!(!dest.select(Some(Ble), 1));
+        for id in [0, 1, 2, 31] { assert!(physical.accept(id, true)); }
+        mouse.process(MouseBtn1, true, &config);
+        mouse.process(MouseRight, true, &config);
+        mods.update(1, true);
+        keys[0] = A;
+        assert!(!dest.select(None, 1));
+        assert!(!dest.select(Some(Ble), 1));
+        assert!(mouse.next_deadline().is_some());
+        assert_eq!((mouse.report.buttons, mods.mask(), keys[0]), (1, 1, A));
+        assert!(dest.select(Some(Ble), 2));
+        destination::clear_hid(&mut physical, &mut mouse, &mut mods, &mut keys);
+        assert_eq!((mouse.report.buttons, mods.mask(), keys[0]), (0, 0, No));
+        assert!(mouse.next_deadline().is_none());
+        assert!(physical.accept(5, true));
+        mouse.process(MouseBtn1, true, &config);
+        mods.update(1, true);
+        if late {
+            assert!(physical.accept(5, false));
+            mouse.process(MouseBtn1, false, &config);
+            mods.update(1, false);
+        }
+        for id in [31, 2, 1, 0] { assert!(!physical.accept(id, false)); }
+        assert_eq!((mouse.report.buttons, mods.mask()), if late { (0, 0) } else { (1, 1) });
+    }
+}
 
 #[test]
 fn duplicate_mouse_buttons_keep_drag_until_last_release() {

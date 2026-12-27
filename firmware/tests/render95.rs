@@ -1,4 +1,4 @@
-//! Standalone tests/preview of the actual RC9.53 renderer, without USB/BLE devices.
+//! Standalone tests/preview of the actual RC9.57 renderer, without USB/BLE devices.
 #![allow(dead_code, unexpected_cfgs)]
 extern crate self as embassy_time;
 pub struct Instant;
@@ -820,7 +820,7 @@ fn export_actual_framebuffer_preview() {
         examples.push((label, s, 0, 0, page, 100));
     }
     let mut html = String::from(
-        "<!doctype html><meta charset='utf-8'><title>RC9.53 actual framebuffer preview</title><style>body{background:#121720;color:#e8f1fa;font:14px system-ui;margin:28px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}.card{background:#1d2633;border-radius:12px;padding:12px}.pair{display:flex;gap:22px;justify-content:center}svg{width:96px;height:384px;border:6px solid #060a10;image-rendering:pixelated}h2{font-size:14px}</style><h1>RC9.53 · actual Rust framebuffer</h1><p>Top left shows the key path between halves (TRRS, BLE, or --). Bottom shows the host. HOST? means RIGHT awaits fresh status. Q is wire quality. MS is round-trip time in milliseconds. TR and BT count presses delivered by each path, ER counts errors. Default graph shows 15 × 4-second bars. Logical 32×128 view; hardware rotation is tested separately. No hardware connected.</p><div class='grid'>",
+        "<!doctype html><meta charset='utf-8'><title>RC9.57 actual framebuffer preview</title><style>body{background:#121720;color:#e8f1fa;font:14px system-ui;margin:28px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}.card{background:#1d2633;border-radius:12px;padding:12px}.pair{display:flex;gap:22px;justify-content:center}svg{width:96px;height:384px;border:6px solid #060a10;image-rendering:pixelated}h2{font-size:14px}</style><h1>RC9.57 · actual Rust framebuffer</h1><p>Top left shows the key path between halves (TRRS, BLE, or --). Bottom shows the host. HOST? means RIGHT awaits fresh status. Q is wire quality. MS is round-trip time in milliseconds. TR and BT count presses delivered by each path, ER counts errors. Default graph shows 15 × 4-second bars. Logical 32×128 view; hardware rotation is tested separately. No hardware connected.</p><div class='grid'>",
     );
     for (label, screen, event, page) in [
         ("Panda · cable connected", 0, 7, 0),
@@ -1860,6 +1860,55 @@ fn new_session_waits_for_current_page_and_matching_telemetry() {
         pending.pixels,
         Frame::draw_with_system(false, &m, &s, 0).pixels
     );
+}
+
+#[test]
+fn idle_right_live_repaints_left_tap_without_waking_or_releasing_a_hold() {
+    let m = model(&[0; 30]);
+    let mut s = settings();
+    s.stats.page = 8;
+    let start = (1u64 << 32) - 25;
+    for held in [0u64, 1 << 58] {
+        s.live_held = Some(held.count_ones() as u8);
+        s.live_keys = held;
+        let baseline = Frame::draw_with_system(false, &m, &s, 0);
+        for duration in [50u8, 80, 120] {
+            let mut pulses = panda_history::Pulses::default();
+            for age in [0, duration - 1, duration, duration + 1] {
+                s.live_keys = held | pulses.show(start + u64::from(age), u64::from(age == 0), duration);
+                let pending = display_update::pulse_visible(s.live_keys, s.live_held);
+                assert_eq!(pending, age < duration);
+                let f = Frame::draw_with_system(false, &m, &s, 0);
+                assert_eq!(f.pixels != baseline.pixels, pending);
+            }
+        }
+    }
+}
+
+#[test]
+fn long_idle_power_stays_asleep_across_clock_wrap_until_input() {
+    use display_update::{PowerSettings, power_plan};
+    let cfg = PowerSettings { mode: 0, timeout: 0, contrast: 95, display: true, animation: 0 };
+    let plan = |t: u64| power_plan(cfg, t as u32, system::activity_at(t), false, 0, 100);
+    for start in [0, (1u64 << 32) - 1] {
+        system::record_activity(start);
+        for age in [0, 59999, 60000, 60001, 179999, 180000, 180001] {
+            let p = plan(start + age);
+            assert_eq!(p.awake, age < 180000);
+            assert_eq!(p.brightness, if age < 60000 { 50 } else { 0 });
+        }
+        for boundary in [1u64 << 31, 1 << 32, 1 << 33] {
+            for age in [boundary - 1, boundary, boundary + 1] {
+                let p = plan(start + age);
+                assert!(!p.awake);
+                assert_eq!(p.brightness, 0);
+            }
+        }
+        let next = start + (1 << 33);
+        system::record_activity(next);
+        assert!(plan(next).awake);
+        assert_eq!(plan(next).brightness, 50);
+    }
 }
 
 #[test]

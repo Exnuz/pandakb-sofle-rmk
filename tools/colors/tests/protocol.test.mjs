@@ -506,7 +506,7 @@ class ExtendedDevice extends Device {
   if(![0xac,0xad,0xae,0xaf,0xb0].includes(command))return super.sendReport(id,request);
   this.requests.push(Array.from(request));const r=request.slice(),view=new DataView(r.buffer);
   if(command===0xac)r.set([2,0xac,80,67,79,76,1,2,1,8,72,1,0x99,1]);
-  if(command===0xad){view.setUint16(2,0x0909,true);view.setUint16(4,0x0908,true);r[8]=2;r.set(this.prefs,9);r[17]=3;r[18]=1;view.setUint32(19,this.revision,true);}
+  if(command===0xad){view.setUint16(2,0x0909,true);view.setUint16(4,0x0908,true);r[8]=2;r.set(this.prefs,9);r[17]=this.active??3;r[18]=1;view.setUint32(19,this.revision,true);}
   if(command===0xae){if(this.rejectDigest)r[0]=255;else{view.setUint32(3,layerDigest(this.project.layers[request[2]]),true);view.setUint32(7,this.revision,true);if(this.changeRevision)this.revision++;}}
   if(command===0xaf){this.prefs=Array.from(request.slice(2,10));this.revision++;}
   if(command===0xb0){if(view.getUint32(2,true)!==this.revision||this.rejectCommit)r[0]=255;else this.persisted++;}
@@ -709,6 +709,10 @@ test('RC9.31 stale system, slot or Vial preferences block writes and preserve th
    await assert.rejects(c.previewPreferences(prefs),/changed on the keyboard/);
    assert.ok(device.requests.every(r=>![0xb2,0xb4,0xaf].includes(r[1])));
    assert.equal(c.verified,true);
+   if(field==='prefs'){
+     await assert.rejects(c.refreshStatus(),/Settings changed/);
+     device.slotData[device.active][1]=80;
+   }
    await c.refreshStatus();
    assert.deepEqual(c.systemSnapshot,device.system);
  }
@@ -787,7 +791,7 @@ test('stale tab cannot overwrite an adjacent LED even after status refresh or a 
    const one=open(),two=open(),p=await one.identify(),q=await two.identify();
    p.layers[7][71].rgb=[11,12,13];q.layers[7][70].rgb=[4,5,6];q.layers[0][0].blink=[8,9,10];
    await one[method](p);
-   if(two.capability.extended){d.revision++;await two.refreshStatus();}
+   if(two.capability.extended){d.revision++;await assert.rejects(two.refreshStatus(),/Palette changed/);}
    const writes=d.writes;d.requests=[];
    await assert.rejects(two[method](q),/Palette changed/);
    assert.equal(d.writes,writes);assert.deepEqual(d.project,p);
@@ -830,7 +834,8 @@ test('BA 253 marker gates diagnostics, including zero and unavailable readings',
  device.sendReport=async(id,r)=>{
   if(r[1]<184||r[1]>186)return send(id,r);
   const reply=r.slice();
-  if(r[1]===186){assert.equal(r[2],253);reply[3]=49;reply.set(extra,23);}
+  if(r[1]===186&&r[2]===252)reply.set([57,3,2,1,2,4,0,1,2,0,255,255],3);
+  else if(r[1]===186){assert.equal(r[2],253);reply[3]=49;reply.set(extra,23);}
   else reply[2]=1;
   device.emit(reply);
  };
@@ -841,5 +846,45 @@ test('BA 253 marker gates diagnostics, including zero and unavailable readings',
   [[],undefined]
  ]){
   extra=bytes;await c.metricsRequest();assert.deepEqual(c.getDiagnostics().link.display,expected);
+  assert.equal(c.getDiagnostics().link.paths,undefined);
+ }
+ extra=[53,0,0,0,0,0,0,0,57];await c.metricsRequest();
+ assert.deepEqual(c.getDiagnostics().link.paths,{ble:true,trrs:true,last:'TRRS',left:{rx:513,tx:4},right:{rx:2,tx:65535}});
+});
+
+test('connection backup and refresh reject mixed profiles, stale revisions and unready link atomically',async()=>{
+ class BackupDevice extends AdvancedDevice {
+   emit(r){
+     if(r[1]===0xac)r[15]=1;
+     if(r[1]===0xb1&&this.fault==='slot revision')r[28]++;
+     if(r[1]===0xb1&&this.fault==='slot values')r[3]++;
+     if(r[1]===0xb1&&this.fault==='profile')r[27]=1;
+     if(r[1]===0xae&&r[2]===7){
+       if(this.fault==='digest')r[3]++;
+       if(this.fault==='palette revision')r[7]++;
+       if(this.fault==='late switch')this.active=2;
+     }
+     super.emit(r);
+   }
+   async sendReport(id,r){
+     if(r[1]===0xb6)r.set([0,0,0,100,100,100,100,0,0,1,1,this.sysRevision+Number(this.fault==='system'),0,Number(this.fault!=='ready')],2);
+     else if([0xb8,0xb9].includes(r[1]))r[2]=1;
+     else return super.sendReport(id,r);
+     this.emit(r);
+   }
+ }
+ for(const fault of ['slot revision','slot values','profile','digest','palette revision','late switch','system','ready']){
+   const device=new BackupDevice(),c=new Colors(new Transport(device),'rmk');
+   device.fault=fault;
+   await assert.rejects(c.identify(),/changed/);
+   assert.equal(c.verified,false);assert.equal(c.snapshot,undefined);
+   device.fault=null;device.active=0;await c.identify();
+   const state=()=>structuredClone([c.snapshot,c.baseline,c.statusSnapshot,c.slotsSnapshot,c.systemSnapshot,c.linkSettings]);
+   const original=state();device.system[0]=1;device.sysRevision++;device.fault=fault;
+   await assert.rejects(c.refreshStatus(),/changed/);
+   assert.deepEqual(state(),original);assert.equal(c.verified,true);
+   device.fault=null;device.active=3;device.revision++;
+   await c.refreshStatus();assert.equal(c.slotsSnapshot.active,3);assert.equal(c.systemSnapshot[0],1);
+   assert.equal(device.writes,0);assert.equal(device.persisted,0);
  }
 });

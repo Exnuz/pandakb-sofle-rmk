@@ -246,6 +246,7 @@ pub(crate) enum SplitMessage {
     UiAck53(u32, u8, u16),
     Ripple53([u8; 24]),
     LinkTimed53 { frame: [u8; 6], history: [u8; 8] },
+    WireDrops57(u32, u32),
 }
 
 // -----------------------------------------------------------------------

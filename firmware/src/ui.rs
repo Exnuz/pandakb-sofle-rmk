@@ -321,7 +321,7 @@ async fn rgb_task(mut spi: spim::Spim<'static>) {
             0
         };
         let (settings, timer_usb) = power_settings(left);
-        let activity = system::LAST_ACTIVITY.load(Relaxed);
+        let activity = system::activity_at(started.as_millis());
         let requested = if testing {
             20
         } else {
@@ -553,10 +553,11 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
         } else {
             0
         };
+        let activity = system::activity_at(uptime);
         let plan = display_update::power_plan(
             settings,
             now,
-            rmk::panda_stats::panel_activity(now, system::LAST_ACTIVITY.load(Relaxed)),
+            rmk::panda_stats::panel_activity(now, activity),
             timer_usb,
             page,
             state::BRIGHT.load(Relaxed),
@@ -682,6 +683,7 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
             link_config::set_oled_visible(plan.awake && panel_ready);
         }
         let mut live_interval = None;
+        let mut pulse_visible = false;
         if panel_ready && !plan.awake {
             let ok = panel.sleep(&mut i2c).await;
             retry.finish(now, ok);
@@ -706,6 +708,7 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
                 && system.stats.award == 0
             {
                 live_interval = Some(u64::from(rmk::panda_history::live_frame_ms(plan.eco)));
+                pulse_visible = display_update::pulse_visible(system.live_keys, system.live_held);
             }
             system.stats.link_ms = link_ms;
             if event != 0 {
@@ -737,7 +740,7 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
                     render::Frame::draw_keyed(&model, &system, tick, cached).hardware()
                 } else {
                     let mut f = render::Frame::new();
-                    f.center("RC9.53", 36, 1);
+                    f.center(system::BOOT_LABEL, 36, 1);
                     f.center(if left { "LEFT" } else { "RIGHT" }, 52, 1);
                     f.hardware()
                 };
@@ -759,7 +762,8 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
         if !left && panel == display_update::Panel::Unknown {
             link_config::set_oled_visible(false);
         }
-        let active = now.wrapping_sub(system::LAST_ACTIVITY.load(Relaxed)) < 5000;
+        let idle = now.wrapping_sub(activity);
+        let active = idle < 5000;
         // Coalesce bursts (matrix scans, encoder events and palette parts).
         // A latched signal during I²C output still gets the very next frame.
         let earliest = started
@@ -769,12 +773,12 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
                 + Duration::from_millis(if !plan.awake {
                     250
                 } else if let Some(frame_ms) = live_interval
-                    && active
+                    && (active || pulse_visible)
                 {
                     frame_ms
                 } else if !active
                     && page == 0
-                    && now.wrapping_sub(system::LAST_ACTIVITY.load(Relaxed)) >= 60000
+                    && idle >= 60000
                     && event == 0
                     && link != 1
                 {

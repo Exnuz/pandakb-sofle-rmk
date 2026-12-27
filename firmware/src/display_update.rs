@@ -18,6 +18,11 @@ pub struct PowerPlan {
     pub eco: bool,
     pub shift: (i8, i8),
 }
+/// A LEFT-only tap can expire while independent RIGHT timers are idle.
+/// Redraw at Live cadence only while there are extra, unheld pixels.
+pub fn pulse_visible(keys: u64, held: Option<u8>) -> bool {
+    held.is_some_and(|count| keys.count_ones() > u32::from(count))
+}
 pub fn power_plan(
     settings: PowerSettings,
     now: u32,

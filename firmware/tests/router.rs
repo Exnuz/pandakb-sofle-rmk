@@ -335,6 +335,37 @@ fn repair_only_releases_previous_owners_after_new_host_and_mouse_motion() {
 mod direct_repair;
 
 #[test]
+fn failed_nonzero_cannot_replace_failed_ble_release() {
+    use test_support::test_block_on as run;
+    for media in [false, true] {
+        let endpoint = Endpoint::default();
+        let mut writer = &endpoint;
+        let mut pending = direct_repair::Pending::default();
+        state::ROUTE.set(42);
+        endpoint.mode.set(1);
+        for id in [0, 1, 2] {
+            let r = if media {
+                Report::MediaKeyboardReport(MediaKeyboardReport { usage_id: id })
+            } else {
+                Report::SystemControlReport(SystemControlReport { usage_id: id as u8 })
+            };
+            run(pending.failed(&mut writer, r, 42));
+            assert!(pending.pending());
+        }
+        endpoint.mode.set(0);
+        run(pending.repair(&mut writer));
+        assert!(!pending.pending());
+        let writes = endpoint.writes.borrow();
+        assert_eq!(writes.len(), 1);
+        assert!(match &writes[0] {
+            Report::MediaKeyboardReport(r) => media && r.usage_id == 0,
+            Report::SystemControlReport(r) => !media && r.usage_id == 0,
+            _ => false,
+        });
+    }
+}
+
+#[test]
 fn direct_ble_retries_levels_only_within_the_original_host() {
     struct Fault(Vec<Report>);
     impl HidWriterTrait for Fault {

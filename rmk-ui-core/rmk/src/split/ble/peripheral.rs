@@ -267,10 +267,7 @@ pub async fn initialize_nrf_ble_split_peripheral_and_run<
                         .await
                     {
                         retry_attempt = 0;
-                        crate::panda_system::LAST_ACTIVITY.store(
-                            embassy_time::Instant::now().as_millis() as u32,
-                            core::sync::atomic::Ordering::Relaxed,
-                        );
+                        crate::panda_system::record_activity(embassy_time::Instant::now().as_millis());
                     } else {
                         retry_attempt = retry_attempt.saturating_add(1);
                     }
@@ -391,8 +388,7 @@ pub async fn track_physical_keys() {
                 let (frame, history, spans) = crate::split::hybrid::record(id, e.pressed);
                 let at = Instant::now();
                 crate::panda_lighting::wake();
-                crate::panda_system::LAST_ACTIVITY
-                    .store(at.as_millis() as u32, core::sync::atomic::Ordering::Relaxed);
+                crate::panda_system::record_activity(at.as_millis());
                 if let KeyboardEventPos::Key(k) = e.pos {
                     RECONNECT.lock(|s| {
                         s.borrow_mut().key(

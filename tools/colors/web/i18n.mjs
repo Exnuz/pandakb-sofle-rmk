@@ -214,6 +214,11 @@ Incompatible project format, platform or LED map|Несовместимый фо
 Another palette operation is in progress. Wait for it to finish.|Другая операция с палитрой ещё выполняется. Дождитесь завершения.
 Another Colors tab is using USB. Wait for it to finish.|USB занят другой вкладкой Colors. Дождитесь завершения операции.
 Web Locks unavailable. Open Colors on localhost in Chrome or Edge.|Web Locks недоступны. Откройте Colors на localhost в Chrome или Edge.
+Settings changed or unavailable during read. Read again.|Настройки изменились или недоступны. Повторите чтение.
+Active RGB slot differs from RGB preferences.|Активный RGB-слот не совпадает с текущими параметрами подсветки.
+Empty system field|Заполните пустое поле системных настроек.
+Empty RGB slot field|Заполните пустое поле RGB-слота.
+Page order must be a permutation of 0–7.|В порядке страниц должны быть все номера от 0 до 7 без повторов.
 Palette changed on the keyboard. Export local edits and reconnect before applying.|Палитра на клавиатуре изменилась. Экспортируйте правки и подключитесь заново перед применением.
 USB identity does not match selected platform|USB-устройство не соответствует выбранной платформе
 Color HID interface missing|HID-интерфейс цветов отсутствует

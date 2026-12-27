@@ -31,6 +31,36 @@ impl WireOutcome {
     }
 }
 pub const HISTORY: usize = 8;
+// LEFT has one matrix publisher. A ticket is assigned before waiting for
+// channel space, so a blocked publication is also covered by the cutoff.
+pub struct LeftQueue {
+    published: u16,
+    fresh: u16,
+    ignored: u32,
+}
+impl LeftQueue {
+    pub const fn new() -> Self {
+        Self { published: 0, fresh: 0, ignored: 0 }
+    }
+    pub fn switch(&mut self) {
+        self.fresh = 0;
+    }
+    pub fn publish(&mut self) -> u16 {
+        self.published = self.published.wrapping_add(1) & 4095;
+        self.fresh = (self.fresh + 1).min(2048);
+        self.published
+    }
+    pub fn accept(&mut self, id: u8, down: bool, ticket: u16) -> bool {
+        let bit = 1u32 << id;
+        if down && self.published.wrapping_sub(ticket) & 4095 >= self.fresh {
+            self.ignored |= bit;
+            return false;
+        }
+        let keep = down || self.ignored & bit == 0;
+        self.ignored &= !bit;
+        keep
+    }
+}
 pub fn valid(mask: u32) -> bool {
     mask >> 30 != 3
 }
@@ -79,6 +109,8 @@ pub fn route_fresh(at: u64, now: u64) -> bool {
 
 pub struct Source {
     pressed_at: [u64; 32],
+    last_up: u64,
+    gap: u16,
     pub spans: [u16; 2],
     pub frame: Frame,
     pub history: [u8; HISTORY],
@@ -89,6 +121,8 @@ impl Source {
             frame: Frame { seq: 0, held: 0 },
             history: [255; HISTORY],
             pressed_at: [0; 32],
+            last_up: 0,
+            gap: 0,
             spans: [0; 2],
         }
     }
@@ -113,6 +147,24 @@ impl Source {
         }
         spans
     }
+    // RC9.57 only. Consecutive edges of one key have complementary
+    // levels. A fresh re-press carries [gap, previous hold], its release
+    // carries [hold, gap]. Thus losing either event still preserves the
+    // gap. Later heartbeats revert to [age, 0] to confirm real holds.
+    pub fn timing57(&self, now: u64) -> [u16; 2] {
+        let mut spans = self.timing(now);
+        let id = self.history[0];
+        if id < 30 && self.history[1] == id {
+            if self.frame.held & (1 << id) == 0 {
+                spans[1] = self.gap;
+            } else if spans[0] <= 40 {
+                spans[0] = self.gap;
+            } else {
+                spans[1] = 0;
+            }
+        }
+        spans
+    }
     pub fn update_at(&mut self, id: u8, pressed: bool, at: u64) -> Frame {
         if id < 32 {
             let bit = 1 << id;
@@ -120,9 +172,13 @@ impl Source {
                 self.spans[1] = self.spans[0];
                 let start = &mut self.pressed_at[id as usize];
                 self.spans[0] = if pressed {
+                    self.gap = if self.history[0] == id {
+                        at.wrapping_sub(self.last_up).min(4094) as u16 + 1
+                    } else { 0 };
                     *start = at;
                     0
                 } else {
+                    self.last_up = at;
                     at.wrapping_sub(*start).min(4094) as u16 + 1
                 };
                 self.frame.held ^= bit;
@@ -195,6 +251,10 @@ pub struct Router {
     // Same horizon as the transport journal. Older queued edges still
     // unwind in order, but cannot borrow a newer release's timestamp.
     durations: [u16; HISTORY],
+    // The subscriber consumes presses in ticket order. Include the
+    // blocked publisher and the currently dispatched message.
+    press_gaps: [u16; 20],
+    gaps: [u16; 2],
     ages: [(u8, u16); 2],
     spans: [u16; 2],
     delivered: u32,
@@ -230,6 +290,8 @@ impl Router {
             ignored: 0,
             current: 0,
             durations: [0; HISTORY],
+            press_gaps: [0; 20],
+            gaps: [0; 2],
             ages: [(255, 0); 2],
             spans: [0; 2],
             delivered: 0,
@@ -395,6 +457,29 @@ impl Router {
             self.ages = [(history[0], spans[0]), (history[1], spans[1])];
         }
         self.spans = [0; 2];
+    }
+    fn unpack57(&mut self, snap: Frame, packed: [u8; HISTORY]) -> [u8; HISTORY] {
+        let (history, mut spans) = decode_history(packed);
+        let id = history[0];
+        if id < 30 && history[1] == id {
+            if snap.held & (1 << id) == 0 {
+                self.gaps[1] = core::mem::take(&mut spans[1]);
+            } else if spans[1] != 0 {
+                self.gaps[0] = core::mem::take(&mut spans[0]);
+            }
+        }
+        timed_history(history, spans)
+    }
+    pub fn radio57(&mut self, now: u64, snap: Frame, packed: [u8; HISTORY]) {
+        let packed = self.unpack57(snap, packed);
+        self.timed_radio(now, snap, packed);
+        self.gaps = [0; 2];
+    }
+    pub fn wire57(&mut self, now: u64, cookie: u16, snap: Frame, packed: [u8; HISTORY]) -> WireOutcome {
+        let packed = self.unpack57(snap, packed);
+        let outcome = self.timed_wire(now, cookie, snap, packed);
+        self.gaps = [0; 2];
+        outcome
     }
     pub fn timed_wire(
         &mut self,
@@ -648,7 +733,9 @@ impl Router {
             }
             crate::panda_link::queue_depth((self.queue.len() + 1).min(64));
         }
-        let duration = if !down && id < 30 {
+        let duration = if down && id < 30 {
+            self.gaps.get(index).copied().unwrap_or(0)
+        } else if !down && id < 30 {
             self.spans.get(index).copied().unwrap_or(0)
         } else {
             0
@@ -687,10 +774,16 @@ impl Router {
         // A down has no duration. Reuse those 12 bits for its FIFO ticket.
         // Count only fresh tickets, so host switches alone can never wrap.
         self.published = self.published.wrapping_add(1) & 4095;
+        self.press_gaps.rotate_right(1);
+        self.press_gaps[0] = span;
         if !old {
             self.fresh = (self.fresh + 1).min(2048);
         }
         Some((edge, self.published))
+    }
+    pub fn press_gap(&self, ticket: u16) -> u16 {
+        self.press_gaps.get(usize::from(self.published.wrapping_sub(ticket) & 4095))
+            .copied().unwrap_or(0)
     }
     pub fn accept_press(&mut self, id: u8, ticket: u16) -> bool {
         let bit = 1u32 << id;

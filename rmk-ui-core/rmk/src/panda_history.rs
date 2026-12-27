@@ -125,7 +125,7 @@ fn pulse_backlog_expires_across_wrap() {
 
 // A pulse never changes HELD or produces a keyboard event. Ages saturate
 // even when rendering has stopped for an entire sleep interval.
-struct Pulses {
+pub(crate) struct Pulses {
     last: u64,
     left: [u8; 60],
 }
@@ -141,7 +141,7 @@ impl Pulses {
             left: [0; 60],
         }
     }
-    fn show(&mut self, now: u64, hits: u64, duration: u8) -> u64 {
+    pub(crate) fn show(&mut self, now: u64, hits: u64, duration: u8) -> u64 {
         let age = now.wrapping_sub(self.last).min(255) as u8;
         self.last = now;
         let mut bits = 0;

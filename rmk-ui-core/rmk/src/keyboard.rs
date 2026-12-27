@@ -40,6 +40,7 @@ pub(crate) mod morse;
 pub(crate) mod mouse;
 pub(crate) mod oneshot;
 mod ownership;
+mod destination;
 #[cfg(feature = "steno")]
 pub(crate) mod steno;
 
@@ -278,6 +279,7 @@ pub struct Keyboard<'a> {
     with_modifiers: ModifierCombination,
 
     macro_generation: u32,
+    physical: crate::state::host_input::Physical,
 
     /// The real state before fork activations is stored here
     fork_states: [Option<ActiveFork>; FORK_MAX_NUM], // chosen replacement key of the currently triggered forks and the related modifier suppression
@@ -343,6 +345,7 @@ impl<'a> Keyboard<'a> {
             caps_word: CapsWordState::default(),
             with_modifiers: ModifierCombination::default(),
             macro_generation: crate::state::route_generation(),
+            physical: Default::default(),
             fork_states: [None; FORK_MAX_NUM],
             fork_keep_mask: ModifierCombination::default(),
             unprocessed_events: Vec::new(),
@@ -536,6 +539,46 @@ impl<'a> Keyboard<'a> {
             .resolve(source | (kind << 24), event.pressed, proposed as u8)
             .map(HidKeyCode::from)
     }
+    fn reset_destination(&mut self) {
+        destination::clear_hid(
+            &mut self.physical,
+            &mut self.mouse,
+            &mut self.modifier_counts,
+            &mut self.held_keycodes,
+        );
+        self.held_buffer.keys.clear();
+        self.cancelled_chord.clear();
+        self.unprocessed_events.clear();
+        self.keymap.with_combos_mut(|cs| {
+            for c in cs.iter_mut().flatten() {
+                c.reset();
+            }
+        });
+        let mut clear = self.layers.release_holds();
+        while clear != 0 {
+            self.keymap.deactivate_layer(clear.trailing_zeros() as u8);
+            clear &= clear - 1;
+        }
+        self.osl_state = Default::default();
+        self.osm_state = Default::default();
+        self.tap_toggle = Default::default();
+        self.caps_word = Default::default();
+        self.with_modifiers = Default::default();
+        self.held_modifiers = Default::default();
+        crate::panda_ui::MODS.store(0, core::sync::atomic::Ordering::Relaxed);
+        publish_event(ModifierEvent { modifier: self.held_modifiers });
+        self.weak_modifiers = Default::default();
+        self.fork_states.fill(None);
+        self.fork_keep_mask = Default::default();
+        self.registered_keys.fill(None);
+        self.last_key_code = HidKeyCode::No;
+        self.count_slot = None;
+        self.dynamic_keys = Default::default();
+        self.gui_guard = Default::default();
+        #[cfg(all(feature = "panda_usb", feature = "_nrf_ble", feature = "storage"))]
+        { self.overrides = Default::default(); }
+    }
+
     async fn dispatch_input(&mut self, event: KeyboardEvent) {
         let activity_time = Instant::now().as_millis() as u32;
         if self.resync_active {
@@ -587,6 +630,16 @@ impl<'a> Keyboard<'a> {
                 self.send_keyboard_report_with_resolved_modifiers(true)
                     .await;
             }
+            return;
+        }
+        use crate::input_device::rotary_encoder::Direction;
+        let source = match event.pos {
+            KeyboardEventPos::Key(p) if p.row < 10 && p.col < 6 => Some(p.row * 6 + p.col),
+            KeyboardEventPos::RotaryEncoder(p) if p.id < 2 && p.direction != Direction::None =>
+                Some(60 + p.id * 2 + u8::from(p.direction == Direction::Clockwise)),
+            _ => None,
+        };
+        if source.is_some_and(|id| !self.physical.accept(id, event.pressed)) {
             return;
         }
         self.process_regular(event).await;
