@@ -444,12 +444,12 @@ fn main() {
     assert_eq!(menu::PAGE.load(Relaxed), 0);
     for index in 0..5 {
         block_on(menu::command(25));
-        menu::SELECTION.store(index, Relaxed);
+        menu::SELECTION.store(index + 4, Relaxed);
         block_on(menu::command(19));
         assert_eq!(menu::RGB.load(Relaxed), index);
     }
     block_on(menu::command(25));
-    menu::SELECTION.store(5, Relaxed);
+    menu::SELECTION.store(0, Relaxed);
     block_on(menu::command(19));
     assert_eq!(menu::PAGE.load(Relaxed), 3);
     menu::BRIGHT.store(100, Relaxed);
@@ -463,6 +463,37 @@ fn main() {
     assert_eq!(menu::PAGE.load(Relaxed), 17);
     block_on(menu::command(20));
     assert_eq!(menu::PAGE.load(Relaxed), 0);
+    block_on(menu::command(16));
+    for _ in 0..6 { menu::rotate(true); }
+    block_on(menu::select());
+    assert_eq!(menu::PAGE.load(Relaxed), 31);
+    menu::rotate(true);
+    block_on(menu::select());
+    assert!(system::RUSSIAN.load(Relaxed));
+    assert_eq!(menu::PAGE.load(Relaxed), 17);
+    assert_eq!(menu::SELECTION.load(Relaxed), 6);
+    block_on(menu::select());
+    assert_eq!(menu::SELECTION.load(Relaxed), 1);
+    menu::rotate(false);
+    block_on(menu::select());
+    block_on(menu::command(20));
+    assert!(!system::RUSSIAN.load(Relaxed));
+    let saved = system::CONTRAST.load(Relaxed);
+    menu::PAGE.store(12, Relaxed);
+    system::CONTRAST.store(1, Relaxed);
+    for _ in 0..21 { menu::rotate(true); }
+    assert_eq!(system::CONTRAST.load(Relaxed), 255);
+    for _ in 0..21 { menu::rotate(false); }
+    assert_eq!(system::CONTRAST.load(Relaxed), 1);
+    menu::PAGE.store(0, Relaxed);
+    system::CONTRAST.store(saved, Relaxed);
+    let mut lang = [0x05; panda_record::PAGE];
+    assert!(!panda_record::russian(&lang));
+    panda_record::pack_language(&mut lang, true);
+    assert!(panda_record::russian(&lang));
+    assert!(lang.iter().all(|v| v & 15 == 5));
+    panda_record::strip_extra(&mut lang);
+    assert!(!panda_record::russian(&lang));
     // A click started before opening the menu must still release normally.
     assert_eq!(block_on(menu::intercept(key(9, 5, true))), 0);
     block_on(menu::command(16));
@@ -636,5 +667,5 @@ fn main() {
     assert!(!l::receive_ripple(packet,2000));
     assert_eq!(pixels(2000),[[0u8;3];36]);
     check_wire_counters();
-    println!("PASS RC9.58 PEAK, diagnostics, ripple recovery and wrap");
+    println!("PASS RC9.61 PEAK, diagnostics, ripple recovery and wrap");
 }

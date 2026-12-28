@@ -1,4 +1,4 @@
-//! Standalone tests/preview of the actual RC9.58 renderer, without USB/BLE devices.
+//! Standalone tests/preview of the actual RC9.61 renderer, without USB/BLE devices.
 #![allow(dead_code, unexpected_cfgs)]
 extern crate self as embassy_time;
 pub struct Instant;
@@ -300,7 +300,7 @@ fn menus_have_no_panda_and_keep_the_six_row_window() {
     for count in 1..=12 {
         for selected in 0..count {
             let (a, b) = render::menu_window(count, selected as u8);
-            assert!(a <= selected && selected < b && b - a <= 6 && b <= count);
+            assert!(a <= selected && selected < b && b - a <= 8 && b <= count);
         }
     }
 }
@@ -441,14 +441,14 @@ fn no_whole_screen_shift_in_any_power_policy() {
 fn all_menu_pages_and_idle_gesture_boundaries_have_safe_cache_keys() {
     let h = [40; 30];
     let mut m = model(&h);
-    for page in 1..=30 {
+    for page in 1..=34 {
         m.page = page;
         let s = SystemModel {
             title: system::menu_title(page),
             lines: core::array::from_fn(|i| system::menu_line(page, i as u8)),
             ..settings()
         };
-        for selection in 0..12 {
+        for selection in 0..16 {
             m.selection = selection;
             let mut previous = None;
             for tick in [0, 100, 350, 600, 1000] {
@@ -820,7 +820,7 @@ fn export_actual_framebuffer_preview() {
         examples.push((label, s, 0, 0, page, 100));
     }
     let mut html = String::from(
-        "<!doctype html><meta charset='utf-8'><title>RC9.58 actual framebuffer preview</title><style>body{background:#121720;color:#e8f1fa;font:14px system-ui;margin:28px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}.card{background:#1d2633;border-radius:12px;padding:12px}.pair{display:flex;gap:22px;justify-content:center}svg{width:96px;height:384px;border:6px solid #060a10;image-rendering:pixelated}h2{font-size:14px}</style><h1>RC9.58 · actual Rust framebuffer</h1><p>Top left shows the key path between halves (TRRS, BLE, or --). Bottom shows the host. HOST? means RIGHT awaits fresh status. Q is wire quality. MS is round-trip time in milliseconds. TR and BT count presses delivered by each path, ER counts errors. Default graph shows 15 × 4-second bars. Logical 32×128 view; hardware rotation is tested separately. No hardware connected.</p><div class='grid'>",
+        "<!doctype html><meta charset='utf-8'><title>RC9.61 actual framebuffer preview</title><style>body{background:#121720;color:#e8f1fa;font:14px system-ui;margin:28px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}.card{background:#1d2633;border-radius:12px;padding:12px}.pair{display:flex;gap:22px;justify-content:center}svg{width:96px;height:384px;border:6px solid #060a10;image-rendering:pixelated}h2{font-size:14px}</style><h1>RC9.61 · actual Rust framebuffer</h1><p>Top left shows the key path between halves (TRRS, BLE, or --). Bottom shows the host. HOST? means RIGHT awaits fresh status. Q is wire quality. MS is round-trip time in milliseconds. TR and BT count presses delivered by each path, ER counts errors. Default graph shows 15 × 4-second bars. Logical 32×128 view; hardware rotation is tested separately. No hardware connected.</p><div class='grid'>",
     );
     for (label, screen, event, page) in [
         ("Panda · cable connected", 0, 7, 0),
@@ -1020,8 +1020,8 @@ fn pet_menu_preview_preserves_title_rule_and_is_static_for_cache() {
     s.title = system::menu_title(16);
     s.lines = core::array::from_fn(|i| system::menu_line(16, i as u8));
     let mut reference = Frame::new();
-    reference.center("PET", 15, 1);
-    reference.rect(2, 24, 28, 1, true);
+    reference.center("PET", 10, 1);
+    reference.rect(1, 17, 30, 1, true);
     for gear in 0..5 {
         m.selection = gear;
         let a = Frame::draw_with_system(true, &m, &s, 0);
@@ -1975,6 +1975,7 @@ fn only_complete_oled_writes_enable_panel_after_sleep_and_i2c_errors() {
             .collect::<Vec<_>>(),
         pixels
     );
+    assert!(bus.log[0].1.windows(4).any(|p| p == [0x81, 89, 0xd9, 0xe1]));
     let successful = bus.log;
     for failed in 1..=successful.len() {
         let mut bus = Bus {
@@ -1999,9 +2000,95 @@ fn only_complete_oled_writes_enable_panel_after_sleep_and_i2c_errors() {
     bus.fail = 1;
     assert!(!block_on(panel.present(&mut bus, 90, &pixels, &pixels)));
     assert_eq!(panel, Panel::Unknown);
-    assert_eq!(bus.log, [(0, vec![0x81, 90])]);
+    assert_eq!(bus.log, [(0, vec![0x81, 90, 0xd9, 0xe1])]);
     bus.log.clear();
     assert!(!block_on(panel.sleep(&mut bus)));
     assert_eq!(panel, Panel::Unknown);
     assert_eq!(bus.log, [(0, vec![0xae])]);
+}
+
+#[test]
+fn menu_and_light_rc960() {
+    use display_update::LightNotice;
+    assert_eq!(render::menu_window(8,7),(0,8));
+    for ru in [true, false] {
+        for page in 1..=34 {
+            let name=render::labels::label(system::menu_title(page),ru);
+            assert!(Frame::text_width(name,1)<=30, "title {name}");
+        }
+        for mode in 0..17 {
+            let name=render::labels::effect(mode,ru);
+            assert!(Frame::text_width(name,1)<=28, "toast {name}");
+        }
+    }
+    let mut notice=LightNotice::default();
+    let mut values=[8,100,0,255,128];
+    let start=u32::MAX-400;
+    assert_eq!(notice.update(start-1,values,true),None);
+    values[0]=16;
+    assert_eq!(notice.update(start,values,true),Some((0,16)));
+    values[1]=80;
+    assert_eq!(notice.update(0,values,true),Some((1,80)));
+    assert_eq!(notice.update(1999,values,true),Some((1,80)));
+    assert_eq!(notice.update(2000,values,true),None);
+    assert_eq!(notice.update(2001,values,true),None);
+    values[0]=7;
+    assert_eq!(notice.update(3000,values,false),None);
+    assert_eq!(notice.update(3001,values,true),None);
+    let history=core::array::from_fn(|i| (i*23%150+12) as u8);
+    let mut m=model(&history);
+    m.mode=4;
+    m.usb=true;
+    let mut s=settings();
+    s.diagnostics=sample_diagnostics(1);
+    s.right_version=s.version;
+    s.receiver_version=0;
+    s.dirty=false;
+    s.saved=false;
+    s.wired_active=false;
+    s.split_connected=true;
+    s.key_route=1;
+    let draw=|m:&Model,s:&SystemModel| Frame::draw_with_system(true,m,s,3000);
+    let ok=draw(&m,&s);
+    s.right_version-=1;
+    let diff=draw(&m,&s);
+    assert_ne!(region(&ok,6,50,20,11),region(&diff,6,50,20,11));
+    assert_eq!(region(&ok,0,108,32,9),region(&diff,0,108,32,9));
+    m.leds=2;
+    assert_ne!(region(&ok,0,108,32,9),region(&draw(&m,&s),0,108,32,9));
+    let mut frames=vec![diff.pixels];
+    for ru in [true,false] {
+        s.russian=ru;
+        for effect in 0..17 {
+            s.light_notice=Some((0,effect));
+            let f=draw(&m,&s);
+            assert_eq!(region(&f,6,50,20,11),region(&diff,6,50,20,11));
+            if ru && effect==16 {frames.push(f.pixels);}
+        }
+        s.light_notice=None;
+        m.page=17;
+        m.selection=1;
+        frames.push(draw(&m,&s).pixels);
+        m.page=0;
+    }
+    m.page=12;
+    s.russian=true;
+    s.contrast=31;
+    frames.push(draw(&m,&s).pixels);
+    if let Some(path)=std::env::var_os("OLED_PREVIEW") {
+        std::fs::write(path,frames.concat()).unwrap();
+    }
+}
+
+#[test]
+fn oled_low_light_range() {
+    use display_update::oled_drive;
+    assert_eq!(oled_drive(1),[0x81,0,0xd9,0x11]);
+    assert_eq!(oled_drive(94),[0x81,94,0xd9,0xe1]);
+    for i in [95,96,255] {assert_eq!(oled_drive(i),[0x81,i,0xd9,0xf1]);}
+    for i in 1..=255 {
+        let a=oled_drive(i-1);
+        let b=oled_drive(i);
+        assert!(a[1]<=b[1] && a[3]<=b[3] && b[3]&15==1 && b[3]>>4>0);
+    }
 }

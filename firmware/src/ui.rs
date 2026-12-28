@@ -179,6 +179,8 @@ fn system_model(
     };
     let (held, live_peak, recent) = live.unwrap_or_default();
     render::SystemModel {
+        russian: left && system::RUSSIAN.load(Relaxed),
+        light_notice: None,
         live_keys: held | recent,
         live_held: Some(held.count_ones() as u8),
         live_peak,
@@ -267,8 +269,8 @@ fn system_model(
         dirty: system::DIRTY.load(Relaxed),
         saved: system::SAVED.load(Relaxed),
         title: system::menu_title(page),
-        lines: if page == 0 {
-            [""; 16]
+        lines: if matches!(page, 0 | 2) {
+            [""; 13]
         } else {
             core::array::from_fn(|index| state::menu_line(page, index as u8))
         },
@@ -497,7 +499,7 @@ async fn rgb_task(mut spi: spim::Spim<'static>) {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UiKey {
-    Boot(bool),
+    Boot(u8),
     Live(render::FrameKey),
 }
 #[embassy_executor::task]
@@ -517,6 +519,9 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
     let mut was_asleep = false;
     let mut smooth = display_update::SmoothWpm::new();
     let mut previous_key = None;
+    let mut light_notice = display_update::LightNotice::default();
+    let mut layer_fill = display_update::LayerFill::default();
+    let mut boot_start = Some(Instant::now().as_millis());
     let mut connected = false;
     let mut lost_at = None;
     let mut power_at = None;
@@ -562,7 +567,11 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
             page,
             state::BRIGHT.load(Relaxed),
         );
-        let splash = uptime < 2500 && page == 0;
+        if page != 0 || !plan.awake {
+            boot_start = None;
+        }
+        let rows = boot_start.and_then(|start| display_update::boot_rows(uptime.saturating_sub(start)));
+        let splash = rows.is_some();
         let (mode, link) = render::connection_badge(state::connection(), control_available);
         let epoch = rmk::panda_stats::reset_epoch();
         let wpm = display_update::speed_source(control_available, &state::WPM);
@@ -576,7 +585,10 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
                 rmk::panda_history::publish(graph, mean, period);
                 last_history = Some(image);
             }
-            (wpm, graph, mean, true)
+            if speed_epoch.replace(epoch) != Some(epoch) {
+                smooth.snap(wpm, uptime);
+            }
+            (smooth.update(wpm, uptime), graph, mean, true)
         } else if control_available
             && !live_requested
             && let Some((mut graph, mean)) = rmk::panda_history::read(uptime, period)
@@ -603,10 +615,13 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
             link,
             page,
             selection: state::SELECTION.load(Relaxed),
-            brightness: if page == 0 {
-                APPLIED_RGB.load(Relaxed)
-            } else {
-                state::BRIGHT.load(Relaxed)
+            brightness: match page {
+                0 => APPLIED_RGB.load(Relaxed),
+                2 | 22 => state::RGB.load(Relaxed),
+                32 => rmk::panda_lighting::HUE.load(Relaxed),
+                33 => rmk::panda_lighting::SAT.load(Relaxed),
+                34 => rmk::panda_lighting::SPEED.load(Relaxed),
+                _ => state::BRIGHT.load(Relaxed),
             },
             history: &live_history,
         };
@@ -682,7 +697,20 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
         if !left {
             link_config::set_oled_visible(plan.awake && panel_ready);
         }
+        let toast = if left {
+            light_notice.update(now, [
+                state::RGB.load(Relaxed), state::BRIGHT.load(Relaxed),
+                rmk::panda_lighting::HUE.load(Relaxed), rmk::panda_lighting::SAT.load(Relaxed),
+                rmk::panda_lighting::SPEED.load(Relaxed),
+            ], plan.awake && panel_ready && page == 0 && !splash)
+        } else { None };
         let mut live_interval = None;
+        let fill = layer_fill.update(
+            (left && page == 0 && !splash && plan.awake && panel_ready).then_some(model.layer),
+            uptime,
+        );
+        let animating = panel_ready && (splash || fill < 7 ||
+            (page == 0 && graph_ready && shown != wpm && !live_requested));
         let mut pulse_visible = false;
         if panel_ready && !plan.awake {
             let ok = panel.sleep(&mut i2c).await;
@@ -710,6 +738,7 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
                 live_interval = Some(u64::from(rmk::panda_history::live_frame_ms(plan.eco)));
                 pulse_visible = display_update::pulse_visible(system.live_keys, system.live_held);
             }
+            system.light_notice = toast;
             system.stats.link_ms = link_ms;
             if event != 0 {
                 system.stats.event = event;
@@ -730,19 +759,17 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
             if system.stats.lost_ms > 3000 {
                 lost_at = None;
             }
-            let key = if splash {
-                UiKey::Boot(left)
+            let key = if let Some(rows) = rows {
+                UiKey::Boot(rows)
             } else {
-                UiKey::Live(render::frame_key(left, &model, &system, tick))
+                let mut frame = render::frame_key(left, &model, &system, tick);
+                frame.layer_fill = fill;
+                UiKey::Live(frame)
             };
             if previous_key != Some(key) || panel != display_update::Panel::On(plan.contrast) {
-                let frame = if let UiKey::Live(ref cached) = key {
-                    render::Frame::draw_keyed(&model, &system, tick, cached).hardware()
-                } else {
-                    let mut f = render::Frame::new();
-                    f.center(system::BOOT_LABEL, 36, 1);
-                    f.center(if left { "LEFT" } else { "RIGHT" }, 52, 1);
-                    f.hardware()
+                let frame = match &key {
+                    UiKey::Live(cached) => render::Frame::draw_keyed(&model, &system, tick, cached).hardware(),
+                    UiKey::Boot(rows) => render::Frame::startup(*rows).hardware(),
                 };
                 let wrote_pixels =
                     !matches!(panel, display_update::Panel::On(_)) || frame != previous;
@@ -772,6 +799,8 @@ async fn ui_task(mut i2c: twim::Twim<'static>, _power: Output<'static>) {
             started
                 + Duration::from_millis(if !plan.awake {
                     250
+                } else if animating {
+                    if plan.eco { 33 } else { 20 }
                 } else if let Some(frame_ms) = live_interval
                     && (active || pulse_visible)
                 {

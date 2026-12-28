@@ -634,7 +634,7 @@ fn verify_presentation() {
     for count in 1..=12 {
         for selected in 0..count {
             let (first, last) = render::menu_window(count, selected as u8);
-            assert!(first <= selected && selected < last && last - first <= 6 && last <= count);
+            assert!(first <= selected && selected < last && last - first <= 8 && last <= count);
         }
     }
     assert!(Frame::text_width("100%", 2) <= 32);
@@ -671,6 +671,41 @@ fn verify_presentation() {
         Frame::draw_with_system(false, &m, &s, 3000).pixels,
         Frame::draw_with_system(false, &m, &system, 3000).pixels
     );
+    assert_eq!(boot_rows(831), Some(192));
+    assert_eq!(boot_rows(832), None);
+    assert_eq!(boot_rows(833), None);
+    assert_eq!(boot_rows(u64::MAX), None);
+    let mut previous = Frame::startup(0).hardware();
+    assert_eq!(previous, [0; 512]);
+    for row in 1..=192 {
+        assert_eq!(boot_rows(row * 4), Some(row as u8));
+        let next = Frame::startup(row as u8).hardware();
+        assert!(next.iter().zip(previous).all(|(a,b)| a & b == b));
+        for page in next.chunks_exact(128) {
+            assert!(page[row.min(128) as usize..].iter().all(|&b| b == 0));
+            assert!(page[..row.saturating_sub(63).min(128) as usize].iter().all(|&b| b == 255));
+            if row == 96 {
+                assert!(page[56..64].iter().all(|&b| b != 0 && b != 255));
+            }
+        }
+        previous = next;
+    }
+    assert_eq!(previous, [255; 512]);
+    if let Some(path) = std::env::var_os("BOOT_PREVIEW") {
+        let frames: Vec<_> = (0..832).step_by(20)
+            .flat_map(|ms| Frame::startup(boot_rows(ms).unwrap()).pixels).collect();
+        std::fs::write(path, frames).unwrap();
+    }
+    let mut fill = LayerFill::default();
+    let at = u64::from(u32::MAX) - 5;
+    assert_eq!(fill.update(Some(0), at - 1), 7);
+    for (age, rows) in [(0,4),(19,4),(20,5),(21,5),(59,6),(60,7),(61,7)] {
+        assert_eq!(fill.update(Some(1), at + age), rows);
+    }
+    assert_eq!(fill.update(Some(2), at + 62), 4);
+    assert_eq!(fill.update(Some(0), at + 63), 4);
+    assert_eq!(fill.update(None, at + 64), 7);
+    assert_eq!(fill.update(Some(0), at + 65), 7);
     let mut layers = Vec::new();
     for layer in 0..8 {
         m.layer = layer;
@@ -679,14 +714,24 @@ fn verify_presentation() {
             !layers.contains(&f.pixels),
             "Every supported layer needs a distinct visible tile"
         );
+        let sys = SystemModel::default();
+        let mut key = render::frame_key(true, &m, &sys, 3000);
+        let mut last = None;
+        for rows in 4..=7 {
+            key.layer_fill = rows;
+            let frame = Frame::draw_keyed(&m, &sys, 3000, &key);
+            assert_ne!(last, Some(frame.pixels));
+            last = Some(frame.pixels);
+        }
+        assert_eq!(last, Some(f.pixels));
         layers.push(f.pixels);
     }
     // A cache hit must always imply identical pixels, including scrolling and
     // link blink. Exercise the actual renderer, not a separately mocked layout.
     for left in [true, false] {
-        for page in 0..=30 {
+        for page in 0..=34 {
             for animation in 0..3 {
-                for selection in 0..12 {
+                for selection in 0..16 {
                     m.page = page;
                     m.selection = selection;
                     m.wpm = 80;
@@ -722,7 +767,7 @@ fn verify_presentation() {
     assert_eq!(render::graph_scale(&[255; 30], 999), 180);
     assert_eq!(render::graph_scale(&zero, 0), 180);
     println!(
-        "PASS RC9.58 presentation: 8 distinct layers; 30 menu pages with scrolling and cache/pixel equivalence; peak WPM buckets/fixed scale; USB/battery/eco sleep, menu wake, phase stability, right disconnect fade and static RGB/OLED keys"
+        "PASS RC9.61 presentation: 8 distinct layers; 34 menu pages with scrolling and cache/pixel equivalence; peak WPM buckets/fixed scale; USB/battery/eco sleep, menu wake, phase stability, right disconnect fade and static RGB/OLED keys"
     );
 }
 

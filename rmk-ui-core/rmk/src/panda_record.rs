@@ -214,8 +214,19 @@ pub fn unpack_display(page: &[u8; PAGE]) -> u16 {
     }
     if bits >> 12 == 9 { bits & 4095 } else { 0 }
 }
+// Private LEFT menu preference. The low nibbles remain LED flags.
+pub fn pack_language(page: &mut [u8; PAGE], russian: bool) {
+    for (i, code) in [0xa0, 0x60, 0xc0, if russian { 0x10 } else { 0 }].iter().enumerate() {
+        let flag = &mut page[FLAGS_START + 68 + i];
+        *flag = (*flag & 15) | *code;
+    }
+}
+pub fn russian(page: &[u8; PAGE]) -> bool {
+    [0xa0, 0x60, 0xc0, 0x10].iter().enumerate()
+        .all(|(i, v)| page[FLAGS_START + 68 + i] & 240 == *v)
+}
 pub fn strip_extra(page: &mut [u8; PAGE]) {
-    for flag in &mut page[FLAGS_START..FLAGS_START + 68] {
+    for flag in &mut page[FLAGS_START..FLAGS_START + 72] {
         *flag &= 15;
     }
 }

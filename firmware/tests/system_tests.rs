@@ -70,11 +70,49 @@ pub fn verify() {
         }
     }
     LOG.lock().unwrap().clear();
+    assert_eq!(sys::lines(1), &["DONGLE","BT1","BT2","BT3","USB","PAIR","BACK"]);
+    root(); pick(0); pick(6);
+    assert_eq!(page(),17);
+    let cfg = panda_link::settings();
+    let mut wpm = cfg;
+    wpm[1] = 1;
+    panda_link::restore(wpm);
+    root(); pick(2);
+    assert_eq!(menu::menu_line(9,5),"BACK");
+    assert_eq!(menu::menu_line(9,6),"");
+    menu::rotate(false);
+    assert_eq!(menu::SELECTION.load(Relaxed),5);
+    menu::rotate(true);
+    assert_eq!(menu::SELECTION.load(Relaxed),0);
+    pick(5);
+    assert_eq!(page(),17);
+    panda_link::restore(cfg);
+    for mode in 0..=16 {
+        menu::RGB.store(mode, Relaxed);
+        assert_eq!(menu::menu_current_mask(2),1 << if mode < 9 {mode+4} else {14});
+    }
+    menu::RGB.store(8, Relaxed);
+    for (choice, target) in [(1,&panda_lighting::HUE),(2,&panda_lighting::SAT),(3,&panda_lighting::SPEED)] {
+        let saved=target.load(Relaxed);
+        target.store(128,Relaxed);
+        root(); pick(1); pick(choice);
+        assert_eq!(page(),31+choice);
+        assert_eq!(turn(0,true,true),1);
+        assert_eq!(turn(0,true,false),1);
+        assert!(target.load(Relaxed)>128);
+        assert_eq!(turn(1,false,true),1);
+        assert_eq!(turn(1,false,false),1);
+        assert!(target.load(Relaxed)<=128);
+        assert_eq!(menu::RGB.load(Relaxed),8);
+        cmd(19);
+        assert_eq!((page(),menu::SELECTION.load(Relaxed)),(2,choice));
+        target.store(saved,Relaxed);
+    }
     // Every Back returns to the exact origin, including nested LIGHT pages.
     root();
     pick(1);
     assert_eq!(page(), 2);
-    pick(11);
+    pick(14);
     assert_eq!(page(), 22);
     pick(1);
     assert_eq!(page(), 25);
@@ -82,16 +120,16 @@ pub fn verify() {
     assert_eq!(page(), 22);
     assert_eq!(menu::SELECTION.load(Relaxed), 1);
     cmd(20);
-    assert_eq!((page(), menu::SELECTION.load(Relaxed)), (2, 11));
+    assert_eq!((page(), menu::SELECTION.load(Relaxed)), (2, 14));
     cmd(20);
     assert_eq!((page(), menu::SELECTION.load(Relaxed)), (17, 1));
     pick(1);
-    pick(12);
+    pick(15);
     assert_eq!((page(), menu::SELECTION.load(Relaxed)), (17, 1));
     for id in 10..=16 {
         root();
         pick(1);
-        pick(11);
+        pick(14);
         pick(id - 5);
         assert_eq!(menu::RGB.load(Relaxed), id);
         assert_ne!(menu::menu_current_mask(22) & (1 << (id - 5)), 0);
@@ -100,11 +138,11 @@ pub fn verify() {
     // Current setting is independent of the highlighted candidate.
     pick(1);
     menu::RGB.store(3, Relaxed);
-    assert_eq!(menu::menu_current_mask(2), 1 << 3);
+    assert_eq!(menu::menu_current_mask(2), 1 << 7);
     menu::SELECTION.store(0, Relaxed);
-    assert_eq!(menu::menu_current_mask(2), 1 << 3);
+    assert_eq!(menu::menu_current_mask(2), 1 << 7);
     sys::mark_saved();
-    pick(6);
+    pick(9);
     assert!(sys::DIRTY.load(Relaxed));
     assert!(!sys::SAVED.load(Relaxed));
     root();
@@ -154,13 +192,13 @@ pub fn verify() {
     assert_eq!(LOG.lock().unwrap().pop().as_deref(), Some("ClearPeer"));
     root();
     pick(0);
-    pick(6);
+    pick(5);
     let slot = sys::PAIR_SLOT.load(Relaxed);
     sys::PAIR_SLOT.store((slot + 1) % 4, Relaxed);
     pick(1);
     assert!(LOG.lock().unwrap().is_empty());
     assert_eq!(page(), 1);
-    pick(6);
+    pick(5);
     menu::SELECTION.store(1, Relaxed);
     assert_eq!(block_on(menu::intercept(key(4, 5, true))), 1);
     menu::rotate(true);
@@ -185,7 +223,7 @@ pub fn verify() {
     DIAGNOSTIC_SPLIT.store(true, Relaxed);
     root();
     pick(0);
-    pick(6);
+    pick(5);
     pick(1);
     assert_eq!(LOG.lock().unwrap().len(), 1);
     LOG.lock().unwrap().clear();
@@ -195,11 +233,11 @@ pub fn verify() {
     assert!(menu::intercept_recovery(key(7, 3, false)));
     assert!(!menu::intercept_recovery(key(7, 3, false)));
     // Shortcuts retain Vial IDs and the same effect mapping.
-    for i in 6..10 {
+    for i in 9..13 {
         close();
         cmd(25);
         pick(i);
-        assert_eq!(menu::RGB.load(Relaxed), i - 1);
+        assert_eq!(menu::RGB.load(Relaxed), i - 4);
     }
     for (id, mode) in [(9, 8), (10, 3), (11, 1)] {
         cmd(id);
@@ -267,7 +305,7 @@ pub fn verify() {
     pick(3);
     root();
     pick(1);
-    pick(11);
+    pick(14);
     pick(4);
     pick(2);
     assert_eq!(sys::RGB_TIMEOUT.load(Relaxed), 2);
@@ -374,17 +412,17 @@ fn check_pages() {
     };
     let mut frames = Vec::new();
     sys::PAIR_SLOT.store(3, Relaxed);
-    for page in 0..=30 {
+    for page in 0..=34 {
         m.page = page;
         s.title = sys::menu_title(page);
         s.lines = core::array::from_fn(|i| sys::menu_line(page, i as u8));
         let count = sys::lines(page).len();
-        assert!(count <= s.lines.len());
+        assert!(count <= if page == 2 { 16 } else { s.lines.len() });
         assert!(render::Frame::text_width(s.title, 1) <= 32);
         for i in 0..count.max(1) {
             m.selection = i as u8;
             if count != 0 {
-                assert!(!s.lines[i].is_empty());
+                assert!(!sys::menu_line(page, i as u8).is_empty());
                 let (lo, hi) = render::menu_window(count, i as u8);
                 assert!((lo..hi).contains(&i));
             }
@@ -392,7 +430,7 @@ fn check_pages() {
             assert!(frame.pixels.iter().any(|b| *b != 0));
             if i == match page {
                 1 => 7,
-                2 => 9,
+                2 => 12,
                 5 => 6,
                 9 => 1,
                 11 => 2,

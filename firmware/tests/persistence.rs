@@ -415,6 +415,7 @@ fn atomic_settings() {
             if n != 0 {
                 pack_extra(page, &[n; 28]);
                 panda_record::pack_display(page, 0x800 | u16::from(n));
+                panda_record::pack_language(page, n == 0xab);
             }
         }))
     };
@@ -433,6 +434,7 @@ fn atomic_settings() {
             .unwrap();
         assert_eq!(page[16], if failure == 0 { 0xcd } else { 0xab });
         assert_eq!(unpack_extra(page), Some([page[16]; 28]));
+        assert_eq!(panda_record::russian(page), failure != 0);
         assert_eq!(panda_record::unpack_display(page), 0x800 | u16::from(page[16]));
         for (index, v) in page[FLAGS_START..FLAGS_START + 576].iter().enumerate() {
             assert_eq!(v & 15, index as u8 & 15);

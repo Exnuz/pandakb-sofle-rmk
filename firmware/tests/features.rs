@@ -6,7 +6,7 @@ pub fn verify(){
  for mode in 1..panda_lighting::MODE_COUNT {
   if mode==4 {continue;}
   panda_lighting::set_mode(mode);
-  block_on(menu::command(25));menu::SELECTION.store(4,Relaxed);block_on(menu::command(19));
+  block_on(menu::command(25));menu::SELECTION.store(8,Relaxed);block_on(menu::command(19));
   assert_eq!(menu::RGB.load(Relaxed),4);
   panda_lighting::action(LightAction::RgbTog);assert_eq!(menu::RGB.load(Relaxed),mode);
   packet(&[7,0x41,0,0]);panda_lighting::action(LightAction::BacklightOn);assert_eq!(menu::RGB.load(Relaxed),mode);

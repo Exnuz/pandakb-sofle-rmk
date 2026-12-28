@@ -12,6 +12,9 @@ use core::fmt::Write;
 mod companion;
 #[path = "render_stats.rs"]
 mod statistics;
+#[path = "render_menu.rs"]
+pub(crate) mod labels;
+use labels::label;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stats {
@@ -142,6 +145,8 @@ pub struct Model<'a> {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SystemModel {
+    pub russian: bool,
+    pub light_notice: Option<(u8, u8)>,
     pub diagnostics: Diagnostics,
     pub live_keys: u64,
     pub live_peak: u8,
@@ -176,7 +181,7 @@ pub struct SystemModel {
     /// Validated inter-half key transport, independent of the host connection.
     pub wired_active: bool,
     pub title: &'static str,
-    pub lines: [&'static str; 16],
+    pub lines: [&'static str; 13],
     pub current: u16,
     pub dirty: bool,
     pub saved: bool,
@@ -236,8 +241,10 @@ impl Default for SystemModel {
             test_encoder: 255,
             split_connected: true,
             wired_active: false,
+            russian: false,
+            light_notice: None,
             title: "",
-            lines: [""; 16],
+            lines: [""; 13],
             current: 0,
             dirty: false,
             saved: false,
@@ -263,6 +270,7 @@ pub fn versions_differ(s: &SystemModel) -> bool {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameKey {
+    pub layer_fill: u8,
     left: bool,
     values: [u16; 12],
     system: SystemModel,
@@ -273,8 +281,8 @@ pub struct FrameKey {
 }
 pub fn menu_window(count: usize, selection: u8) -> (usize, usize) {
     let selected = (selection as usize).min(count.saturating_sub(1));
-    let first = selected.saturating_sub(2).min(count.saturating_sub(6));
-    (first, (first + 6).min(count))
+    let first = selected.saturating_sub(3).min(count.saturating_sub(8));
+    (first, (first + 8).min(count))
 }
 fn animation_tick(tick: u64, s: &SystemModel) -> u64 {
     match s.animation {
@@ -295,7 +303,7 @@ fn scroll_offset(width: i16, available: i16, tick: u64) -> i16 {
         .min((excess * 2 + 4 - phase).max(0))
 }
 fn choices<'a>(page: u8, s: &'a SystemModel) -> &'a [&'static str] {
-    if s.lines[0] != "" {
+    if page != 2 && s.lines[0] != "" {
         let count = s
             .lines
             .iter()
@@ -426,6 +434,7 @@ pub fn frame_key(left: bool, m: &Model, s: &SystemModel, tick: u64) -> FrameKey 
         }
     }
     FrameKey {
+        layer_fill: 7,
         left,
         values: [
             if speed { m.wpm } else { 0 },
@@ -438,7 +447,7 @@ pub fn frame_key(left: bool, m: &Model, s: &SystemModel, tick: u64) -> FrameKey 
             m.link as u16,
             m.page as u16,
             if m.page != 0 { m.selection as u16 } else { 0 },
-            if m.page == 3 { m.brightness as u16 } else { 0 },
+            if matches!(m.page, 2 | 3 | 22 | 32..=34) { m.brightness as u16 } else { 0 },
             0,
         ],
         system: significant,
@@ -456,7 +465,7 @@ pub fn frame_key(left: bool, m: &Model, s: &SystemModel, tick: u64) -> FrameKey 
                 0
             },
             if m.page != 0 {
-                scroll_offset(Frame::text_width(selected, 1), 28, tick) as u16
+                scroll_offset(Frame::text_width(label(selected, s.russian), 1), 28, tick) as u16
             } else {
                 0
             },
@@ -481,6 +490,33 @@ pub struct Frame {
     pub pixels: [u8; 512],
 }
 impl Frame {
+    pub fn startup(rows: u8) -> Self {
+        let mut frame = Self::new();
+        // Spatial dithering: fixed thresholds, so a lit pixel never blinks
+        // while the 64-row ramp moves from the bottom to the top.
+        const BAYER: [u8; 64] = [
+             0,48,12,60, 3,51,15,63,
+            32,16,44,28,35,19,47,31,
+             8,56, 4,52,11,59, 7,55,
+            40,24,36,20,43,27,39,23,
+             2,50,14,62, 1,49,13,61,
+            34,18,46,30,33,17,45,29,
+            10,58, 6,54, 9,57, 5,53,
+            42,26,38,22,41,25,37,21,
+        ];
+        for depth in 0..rows.min(128) {
+            let y = 127 - depth;
+            let density = rows - depth;
+            let offset = usize::from(y & 7) * 8;
+            let base = usize::from(y / 8) * 32;
+            for x in 0..32 {
+                if density > BAYER[offset + (x & 7)] {
+                    frame.pixels[base + x] |= 1 << (y & 7);
+                }
+            }
+        }
+        frame
+    }
     pub fn new() -> Self {
         Self { pixels: [0; 512] }
     }
@@ -710,7 +746,7 @@ impl Frame {
             _ => m.layer % 3,
         };
         let labels: [&str; 3] = if m.layer < 3 {
-            ["L", "C", "R"]
+            ["1", "0", "2"]
         } else if m.layer < 6 {
             ["3", "4", "5"]
         } else {
@@ -728,7 +764,16 @@ impl Frame {
                         m.layer - 6
                     }
             };
-            self.tile(label, x, 78, [9, 10, 9][index], 9, on);
+            let width = [9, 10, 9][index];
+            self.tile(label, x, 78, width, 9, on);
+            if on {
+                // Invert the unfilled rows including the glyph. The outline stays fixed.
+                for y in 79..86 - i16::from(_key.layer_fill) {
+                    for col in x + 1..x + width - 1 {
+                        self.pixels[(y as usize / 8) * 32 + col as usize] ^= 1 << (y % 8);
+                    }
+                }
+            }
         }
         // 30 usable columns = 15 + 1 gap + 14. Compact glyphs leave
         // a clear pixel on either side of the lettering inside each frame.
@@ -748,10 +793,34 @@ impl Frame {
                 on,
             );
         }
-        if versions_differ(s) {
-            self.tile("VER!", 1, 108, 30, 9, true);
-        } else {
-            self.tile("CAPS", 1, 108, 30, 9, m.leds & 2 != 0);
+        self.tile("CAPS", 1, 108, 30, 9, m.leds & 2 != 0);
+        if version_status(s, m.mode) == "DIFF" {
+            self.rect(6, 50, 20, 11, false);
+            self.tile("VER!", 7, 51, 18, 9, false);
+        }
+        if let Some((kind, value)) = s.light_notice {
+            let mut text = heapless::String::<20>::new();
+            let name = match kind {
+                0 => labels::effect(value, s.russian),
+                2 => {
+                    let degrees = u16::from(value) * 180 / 128;
+                    write!(text, "H {}", degrees).ok();
+                    &text
+                }
+                _ => {
+                    let percent = if kind == 1 { u16::from(value.min(100)) }
+                        else { (u16::from(value) * 100 + 127) / 255 };
+                    let tag = match (kind, s.russian) {
+                        (1, true) => "ЯР", (1, false) => "BR",
+                        (3, true) => "НС", (3, false) => "SAT",
+                        (_, true) => "СК", _ => "SPD",
+                    };
+                    write!(text, "{}{}%", tag, percent).ok();
+                    &text
+                }
+            };
+            self.rect(0, 35, 32, 11, false);
+            self.tile(name, 1, 36, 30, 9, true);
         }
     }
     pub(crate) fn tile(&mut self, text: &str, x: i16, y: i16, width: i16, height: i16, on: bool) {
@@ -795,11 +864,7 @@ impl Frame {
         }
     }
     fn menu_badge(&mut self, t: &str, y: i16, on: bool, tick: u64) {
-        self.rect(0, y, 32, 9, true);
-        self.rect(1, y + 1, 30, 7, false);
-        if on {
-            self.rect(2, y + 2, 28, 5, true);
-        }
+        self.rect(2, y + 1, 28, 7, on);
         let width = Self::text_width(t, 1);
         if width <= 28 {
             self.text(t, (32 - width) / 2, y + 2, 1, !on);
@@ -832,8 +897,13 @@ impl Frame {
         } else {
             s.title
         };
-        self.center(title, 15, 1);
-        self.rect(2, 24, 28, 1, true);
+        let tr = |t: &'static str| label(t, s.russian);
+        if matches!(m.page, 2 | 22) {
+            self.center(labels::effect(m.brightness, s.russian), 10, 1);
+        } else {
+            self.center(tr(title), 10, 1);
+        }
+        self.rect(1, 17, 30, 1, true);
         match m.page {
             16 => {
                 let selected = m.selection.min(7);
@@ -841,50 +911,60 @@ impl Frame {
                 if selected < 7 {
                     companion::preview(self, selected, tick);
                 }
-                self.center(super::system::lines(16)[selected as usize], 78, 1);
+                self.center(tr(super::system::lines(16)[selected as usize]), 78, 1);
                 if selected < 7 && !gear_unlocked(selected, s.stats.total) {
                     let mut text = heapless::String::<12>::new();
                     let needed = [0, 20, 30, 50, 100, 125, 150][selected as usize];
                     write!(text, "LVL {}", needed).ok();
                     self.center(&text, 94, 1);
                 } else if s.current & (1 << selected) != 0 {
-                    self.center("WORN", 94, 1);
+                    self.center(tr("WORN"), 94, 1);
                 } else if selected < 7 {
-                    self.center("SELECT", 94, 1);
+                    self.center(tr("SELECT"), 94, 1);
                 }
-                self.center("TURN", 108, 1);
+                self.center(tr("TURN"), 108, 1);
                 return;
             }
             29 => {
                 for (i, label) in ["WRITES", "ERRORS"].iter().enumerate() {
                     let y = 38 + i as i16 * 36;
-                    self.center(label, y, 1);
+                    self.center(tr(label), y, 1);
                     let mut n = heapless::String::<12>::new();
                     write!(n, "{}", s.journal[i].min(9_999_999)).ok();
                     self.center(&n, y + 12, 1);
                 }
-                self.center("BACK", 111, 1);
+                self.center(tr("BACK"), 111, 1);
                 return;
             }
-            3 | 12 => {
+            3 | 12 | 32..=34 => {
                 let mut text = heapless::String::<5>::new();
-                if m.page == 3 {
-                    write!(text, "{}%", m.brightness).ok();
+                if m.page == 32 {
+                    write!(text, "{}", u16::from(m.brightness) * 180 / 128).ok();
+                } else if m.page != 12 {
+                    let v = u16::from(m.brightness);
+                    let pct = if m.page == 3 { v } else { (v * 100 + 127) / 255 };
+                    write!(text, "{}%", pct).ok();
                 } else {
                     write!(text, "{}", s.contrast).ok();
+                    // A fixed white reference area makes changes easier to compare.
+                    self.rect(2, 28, 28, 16, true);
+                    self.rect(1, 68, 30, 5, true);
+                    self.rect(2, 69, 28, 3, false);
+                    self.rect(2, 69, 1 + i16::from(s.contrast) * 27 / 255, 3, true);
                 }
                 self.center(&text, 53, 2);
-                self.center("TURN", 78, 1);
-                self.center("BACK", 96, 1);
+                self.center(tr("TURN"), 78, 1);
+                self.center(tr("BACK"), 96, 1);
                 return;
             }
             6 => {
+                self.center(super::system::BOOT_LABEL, 31, 1);
                 self.version_row("L", s.version, 44);
                 self.version_row("R", s.right_version, 58);
                 self.version_row("DG", s.receiver_version, 72);
                 let status = version_status(s, m.mode);
-                self.badge(status, 89, status == "DIFF");
-                self.center("BACK", 110, 1);
+                self.badge(tr(status), 89, status == "DIFF");
+                self.center(tr("BACK"), 110, 1);
                 return;
             }
             7 => {
@@ -903,7 +983,7 @@ impl Frame {
                 self.pair("R", "VDDH", 68);
                 text.clear();
                 if !s.split_connected && !s.wired_active {
-                    text.push_str("OFF").ok();
+                    text.push_str(tr("OFF")).ok();
                 } else if s.diagnostics.usb[1] {
                     text.push_str("USB").ok();
                 } else if let Some(value) = s.right_battery {
@@ -915,14 +995,14 @@ impl Frame {
                 self.voltage("R", s.diagnostics.mv[1], 92);
                 self.center(
                     if s.diagnostics.shared {
-                        "SHARED"
+                        tr("SHARED")
                     } else {
-                        "EST."
+                        tr("EST.")
                     },
                     102,
                     1,
                 );
-                self.center("BACK", 111, 1);
+                self.center(tr("BACK"), 111, 1);
                 return;
             }
             10 => {
@@ -948,7 +1028,7 @@ impl Frame {
                     94,
                     1,
                 );
-                self.center("ESC 2S", 112, 1);
+                self.center(if s.russian { "ESC 2С" } else { "ESC 2S" }, 112, 1);
                 return;
             }
             _ => {}
@@ -957,13 +1037,15 @@ impl Frame {
         let (first, last) = menu_window(items.len(), m.selection);
         for (index, t) in items[first..last].iter().enumerate() {
             self.menu_badge(
-                t,
-                30 + index as i16 * 12,
+                tr(t),
+                20 + index as i16 * 10,
                 m.selection as usize == first + index,
                 tick,
             );
             if s.current & (1 << (first + index)) != 0 {
-                self.rect(0, 33 + index as i16 * 12, 1, 3, true);
+                let y = 22 + index as i16 * 10;
+                self.rect(0, y, 1, 5, true);
+                self.rect(1, y + 1, 1, 3, true);
             }
         }
         let mut position = heapless::String::<8>::new();
@@ -974,6 +1056,7 @@ impl Frame {
             items.len()
         )
         .ok();
+        self.rect(1, 101, 30, 1, true);
         self.center(&position, 106, 1);
         if first > 0 {
             self.text("^", 1, 106, 1, true);
@@ -1017,7 +1100,7 @@ impl Frame {
             f.center("NO SYNC", 87, 1);
         }
         if m.page == 0
-            && versions_differ(s)
+            && version_status(s, m.mode) == "DIFF"
             && (left
                 || ((s.split_connected || s.control_ready)
                     && (s.waiting || !statistics::award_active(s))))
@@ -1035,9 +1118,9 @@ impl Frame {
             // Wired input can remain live without a current host-status feed.
             f.badge(if s.wired_active { "HOST?" } else { "NO LEFT" }, 117, false);
         } else if m.page != 0 && s.dirty {
-            f.badge("UNSAVED", 117, true);
+            f.badge(label("UNSAVED", s.russian), 117, true);
         } else if m.page != 0 && s.saved {
-            f.badge("SAVED", 117, true);
+            f.badge(label("SAVED", s.russian), 117, true);
         } else {
             f.connection(m, tick);
         }

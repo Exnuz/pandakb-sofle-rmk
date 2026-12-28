@@ -84,7 +84,13 @@ fn open(page: u8) {
     }
     show(page, None);
 }
+// Freeze the OLED list while navigating it, including AUTO USB changes
+// between an encoder press and release. Refresh on each new visit.
+static WPM_MENU: AtomicBool = AtomicBool::new(false);
 fn show(page: u8, restore: Option<u8>) {
+    if page == 9 && restore.is_none() {
+        WPM_MENU.store(crate::panda_link::dashboard() == 1, Relaxed);
+    }
     if page == 10 {
         for item in &TEST_SEEN {
             item.store(0, Relaxed);
@@ -120,6 +126,7 @@ fn show(page: u8, restore: Option<u8>) {
         27 => sys::DEBOUNCE.load(Relaxed),
         19 => crate::panda_stats::snapshot(now()).page.min(7),
         30 => sys::GESTURE_RATE.load(Relaxed),
+        31 => sys::RUSSIAN.load(Relaxed) as u8,
         _ => 0,
     };
     SELECTION.store(restore.unwrap_or(selected), Relaxed);
@@ -135,18 +142,20 @@ fn back() {
         return;
     }
     let (parent, selection) = match PAGE.load(Relaxed) {
+        31 => (17, 6),
         1 => (17, 0),
         2 => (17, 1),
         5 => (17, 5),
         18 => (17, 4),
-        4 => (1, 6),
+        4 => (1, 5),
         16 | 30 => (9, 5),
         19 | 21 | 29 => (5, 7),
         20 => (19, 8),
-        22 => (2, 11),
+        22 => (2, 14),
         23 | 24 | 27 => (18, 0),
         25 | 26 => (22, 1),
-        3 => (2, 5),
+        3 => (2, 0),
+        32..=34 => (2, PAGE.load(Relaxed) - 31),
         8 => (17, 3),
         9 => (17, 2),
         6 | 7 | 10 | 11 => (5, 0),
@@ -208,8 +217,8 @@ pub fn menu_current_mask(page: u8) -> u16 {
             }
         }
         2 => match RGB.load(Relaxed) {
-            0..=4 => RGB.load(Relaxed),
-            5..=8 => RGB.load(Relaxed) + 1,
+            mode @ 0..=8 => mode + 4,
+            9..=16 => 14,
             _ => 255,
         },
         8 => sys::POWER.load(Relaxed),
@@ -225,6 +234,7 @@ pub fn menu_current_mask(page: u8) -> u16 {
         26 => sys::RGB_TIMEOUT.load(Relaxed),
         27 => sys::DEBOUNCE.load(Relaxed),
         30 => sys::GESTURE_RATE.load(Relaxed),
+        31 => sys::RUSSIAN.load(Relaxed) as u8,
         _ => 255,
     };
     let mut mask = if choice < 16 { 1u16 << choice } else { 0 };
@@ -258,6 +268,7 @@ pub fn menu_current_mask(page: u8) -> u16 {
 }
 pub fn menu_line(page: u8, index: u8) -> &'static str {
     match (page, index) {
+        (9, 5..) if WPM_MENU.load(Relaxed) => if index == 5 { "BACK" } else { "" },
         (19, i @ 0..=7) if crate::panda_prefs::extra()[7] & (1 << i) == 0 => "HIDDEN",
         (19, 8) => match crate::panda_stats::SAVE_STATE.load(Relaxed) {
             1 => "WAIT",
@@ -300,14 +311,13 @@ pub fn menu_line(page: u8, index: u8) -> &'static str {
 }
 fn contrast(next: bool) {
     let old = sys::CONTRAST.load(Relaxed);
-    sys::CONTRAST.store(
-        if next {
-            old.saturating_add(16)
-        } else {
-            old.saturating_sub(16).max(1)
-        },
-        Relaxed,
-    );
+    const LEVELS: [u8; 21] = [1, 2, 4, 7, 11, 16, 23, 31, 40, 51, 64, 79, 95, 111, 127, 143, 159, 183, 207, 231, 255];
+    let level = if next {
+        LEVELS.into_iter().find(|&v| v > old).unwrap_or(255)
+    } else {
+        LEVELS.into_iter().rev().find(|&v| v < old).unwrap_or(1)
+    };
+    sys::CONTRAST.store(level, Relaxed);
 }
 pub async fn command(id: u8) {
     let before = settings_fingerprint();
@@ -361,7 +371,16 @@ pub fn rotate(next: bool) {
         }
         return;
     }
-    let count = sys::lines(page).len() as u8;
+    if (32..=34).contains(&page) {
+        use rmk_types::action::LightAction::*;
+        light::action(match (page, next) {
+            (32, true) => RgbHui, (32, false) => RgbHud,
+            (33, true) => RgbSai, (33, false) => RgbSad,
+            (_, true) => RgbSpi, (_, false) => RgbSpd,
+        });
+        return;
+    }
+    let count = if page == 9 && WPM_MENU.load(Relaxed) { 6 } else { sys::lines(page).len() as u8 };
     if count == 0 {
         return;
     }
@@ -410,19 +429,18 @@ pub async fn select() {
                 prefer(ConnectionType::Usb).await;
                 open(0);
             }
-            5 => open(2),
-            6 => open(4),
-            7 => open(5),
-            _ => open(0),
+            5 => open(4),
+            _ => back(),
         },
         2 => match choice {
-            0..=4 | 6..=9 => {
-                light::set_mode(if choice < 5 { choice } else { choice - 1 });
+            0 => open(3),
+            1..=3 => open(choice + 31),
+            4..=12 => {
+                light::set_mode(choice - 4);
                 open(0);
             }
-            5 => open(3),
-            10 => open(11),
-            11 => open(22),
+            13 => open(11),
+            14 => open(22),
             _ => back(),
         },
         4 => {
@@ -479,6 +497,7 @@ pub async fn select() {
                 sys::DISPLAY.fetch_xor(true, Relaxed);
             }
             1..=4 => open(choice + 11),
+            5.. if WPM_MENU.load(Relaxed) => back(),
             5 => open(16),
             6 => open(30),
             _ => back(),
@@ -518,7 +537,7 @@ pub async fn select() {
             }
         }
         17 => open(
-            [1, 2, 9, 8, 18, 5]
+            [1, 2, 9, 8, 18, 5, 31]
                 .get(choice as usize)
                 .copied()
                 .unwrap_or(0),
@@ -604,6 +623,12 @@ pub async fn select() {
         30 => {
             if choice < 4 {
                 crate::panda_stats::set_gesture_rate(choice);
+            }
+            back();
+        }
+        31 => {
+            if choice < 2 && sys::RUSSIAN.swap(choice == 1, Relaxed) != (choice == 1) {
+                sys::mark_dirty();
             }
             back();
         }

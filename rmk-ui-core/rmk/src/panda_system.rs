@@ -1,6 +1,6 @@
 //! Shared local display preferences and the public menu schema.
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering::Relaxed};
-pub const VERSION: u16 = 0x093a;
+pub const VERSION: u16 = 0x093d;
 // The boot label and protocol version must always refer to the same build.
 pub const BOOT_LABEL: &str = {
     let major = (VERSION >> 8) as u8;
@@ -71,6 +71,7 @@ pub fn mark_saved() {
     DIRTY.store(false, Relaxed);
     SAVED.store(true, Relaxed);
 }
+pub static RUSSIAN: AtomicBool = AtomicBool::new(false);
 pub static GEAR: AtomicU8 = AtomicU8::new(0);
 pub static RIGHT_VERSION: AtomicU16 = AtomicU16::new(0);
 pub static RECEIVER_VERSION: AtomicU16 = AtomicU16::new(0);
@@ -150,17 +151,21 @@ pub fn menu_title(page: u8) -> &'static str {
         28 => "CLR R?",
         29 => "XP LOG",
         30 => "GESTURES",
+        31 => "LANG",
+        32 => "HUE",
+        33 => "SAT",
+        34 => "SPEED",
         _ => "",
     }
 }
 pub fn lines(page: u8) -> &'static [&'static str] {
     match page {
         1 => &[
-            "DONGLE", "BT1", "BT2", "BT3", "USB", "RGB", "PAIR", "SYSTEM", "BACK",
+            "DONGLE", "BT1", "BT2", "BT3", "USB", "PAIR", "BACK",
         ],
         2 => &[
-            "GUIDE", "LAYER", "WAVE", "WHITE", "OFF", "BRIGHT", "SOLID", "BREATHE", "RAINBOW",
-            "PER KEY", "PROFILE", "MORE", "BACK",
+            "BRIGHT", "HUE", "SAT", "SPEED", "GUIDE", "LAYER", "WAVE", "WHITE",
+            "OFF", "SOLID", "BREATHE", "RAINBOW", "PER KEY", "PROFILE", "MORE", "BACK",
         ],
         4 => &["CANCEL", "RESET"],
         5 => &[
@@ -178,7 +183,7 @@ pub fn lines(page: u8) -> &'static [&'static str] {
         16 => &[
             "PLAIN", "GLASSES", "HEADSET", "CROWN", "TOP HAT", "MIC", "FLOWER", "BACK",
         ],
-        17 => &["LINK", "LIGHT", "OLED", "POWER", "INPUT", "SYSTEM", "BACK"],
+        17 => &["LINK", "LIGHT", "OLED", "POWER", "INPUT", "SYSTEM", "LANG", "BACK"],
         18 => &["MOUSE", "SCROLL", "ACCEL", "WINLOCK", "DEBOUNCE", "BACK"],
         19 => &[
             "SPEED", "SESSION", "TOTAL", "LEVEL", "HANDS", "COMBO", "AWARDS", "FINGERS", "CLR XP",
@@ -195,6 +200,7 @@ pub fn lines(page: u8) -> &'static [&'static str] {
         26 => &["AUTO", "20 SEC", "5 MIN", "NEVER", "BACK"],
         27 => &["8 MS", "5 MS", "12 MS", "16 MS", "BACK"],
         30 => &["NORMAL", "RARE", "OFTEN", "OFF", "BACK"],
+        31 => &["EN", "RU", "BACK"],
         _ => &[],
     }
 }

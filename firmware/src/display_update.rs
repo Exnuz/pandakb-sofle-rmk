@@ -119,6 +119,12 @@ pub enum Panel {
 pub trait PanelBus {
     async fn transfer(&mut self, prefix: u8, bytes: &[u8]) -> bool;
 }
+// SSD1306 D9: phase 1 stays at one clock. Shorten phase 2 at low
+// levels only. At the factory setting (95) and above keep the old drive.
+pub fn oled_drive(level: u8) -> [u8; 4] {
+    let phase = 1 + u16::from(level.min(95)) * 14 / 95;
+    [0x81, if level <= 1 { 0 } else { level }, 0xD9, (phase as u8) << 4 | 1]
+}
 impl Panel {
     pub async fn sleep(&mut self, bus: &mut impl PanelBus) -> bool {
         if *self == Self::Off {
@@ -138,6 +144,7 @@ impl Panel {
         frame: &[u8; 512],
         previous: &[u8; 512],
     ) -> bool {
+        let drive = oled_drive(contrast);
         let old = core::mem::take(self);
         let force = !matches!(old, Self::On(_));
         if force {
@@ -146,14 +153,14 @@ impl Panel {
                     0,
                     &[
                         0xAE, 0xD5, 0x80, 0xA8, 31, 0xD3, 0, 0x40, 0x8D, 0x14, 0x20, 0, 0xA1, 0xC8,
-                        0xDA, 2, 0x81, contrast, 0xD9, 0xF1, 0xDB, 0x40, 0xA4, 0xA6,
+                        0xDA, 2, drive[0], drive[1], drive[2], drive[3], 0xDB, 0x40, 0xA4, 0xA6,
                     ],
                 )
                 .await
             {
                 return false;
             }
-        } else if old != Self::On(contrast) && !bus.transfer(0, &[0x81, contrast]).await {
+        } else if old != Self::On(contrast) && !bus.transfer(0, &drive).await {
             return false;
         }
         if force || frame != previous {
@@ -351,11 +358,58 @@ impl RgbKey {
         }
     }
 }
+#[derive(Default)]
+pub struct LightNotice {
+    last: Option<[u8; 5]>,
+    notice: Option<(u32, u8, u8)>,
+}
+impl LightNotice {
+    // mode, brightness, hue, saturation, speed. Compare settings, never animated pixels.
+    pub fn update(&mut self, now: u32, values: [u8; 5], visible: bool) -> Option<(u8, u8)> {
+        let previous = self.last.replace(values);
+        if !visible {
+            self.notice = None;
+        } else if let Some(old) = previous {
+            if let Some(i) = (0..5).find(|&i| old[i] != values[i]) {
+                self.notice = Some((now, i as u8, values[i]));
+            }
+        }
+        let (start, kind, value) = self.notice?;
+        if now.wrapping_sub(start) >= 2000 {
+            self.notice = None;
+            return None;
+        }
+        Some((kind, value))
+    }
+}
 pub struct SmoothWpm {
     start: u16,
     target: u16,
     changed: u64,
 }
+// UI time only. Never delay the actual key, layer, RGB or statistics.
+pub fn boot_rows(age: u64) -> Option<u8> {
+    (age < 832).then(|| (age / 4).min(192) as u8)
+}
+
+#[derive(Default)]
+pub struct LayerFill {
+    last: Option<u8>,
+    changed: u64,
+}
+impl LayerFill {
+    pub fn update(&mut self, visible: Option<u8>, now: u64) -> u8 {
+        if self.last != visible {
+            self.changed = if self.last.is_some() && visible.is_some() { now } else { u64::MAX };
+            self.last = visible;
+        }
+        if self.changed == u64::MAX || visible.is_none() {
+            return 7;
+        }
+        4 + (now.saturating_sub(self.changed) / 20).min(3) as u8
+    }
+}
+
 impl SmoothWpm {
     pub const fn new() -> Self {
         Self {
