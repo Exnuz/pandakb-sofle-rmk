@@ -1,4 +1,4 @@
-PandaKB Sofle nRF52840 UI RC9.26 distribution terms
+PandaKB Sofle nRF52840 UI RC9.61 distribution terms
 
 The original application and retained RMK components are provided under their
 MIT/Apache licenses. The linked Nordic SoftDevice Controller and MPSL remain

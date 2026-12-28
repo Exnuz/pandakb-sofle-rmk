@@ -1,4 +1,4 @@
-# Third-party notices for UI RC8.3
+# Third-party notices for UI RC9.61
 
 - Original application code, renderer, display adapter, font and generated
   Panda Face/layer tiles are MIT licensed. See LICENSE and LICENSE-SCOPE.md.

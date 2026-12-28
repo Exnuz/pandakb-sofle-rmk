@@ -1,12 +1,12 @@
-# RC9.26 migration and compatibility
+# RC9.61 migration and compatibility
 
 Back up the full Vial `.vil`, color JSON and known-working UF2 for each role.
 Close Vial while using Keyboard Colors. Do not clear storage or bonds routinely.
 
 | Platform/setup | Current candidate | Files to update | Verification |
 | --- | --- | --- | --- |
-| nRF52840, 2 halves, USB/BLE host | UI RC9.26 | LEFT and RIGHT | Both matrices, encoders, display orientation, layout and colors after restart |
-| nRF52840, 2 halves and receiver | UI RC9.26 | LEFT, RIGHT and RECEIVER | Above checks plus receiver typing, color read/write and disconnect/reconnect |
+| nRF52840, 2 halves, USB/BLE host | UI RC9.61 | LEFT and RIGHT | Both matrices, encoders, display orientation, layout and colors after restart |
+| nRF52840, 2 halves and receiver | UI RC9.61 | LEFT, RIGHT and RECEIVER | Above checks plus receiver typing, color read/write and disconnect/reconnect |
 | RP2040/Vial-QMK | Separate `rp2040` package | Only its own RP2040 images | Board revision, wired split, OLED, Vial and color profile; never use nRF images |
 
 RC8.1 added capabilities v1; older nRF RC8 images are rejected by the independent
@@ -23,9 +23,9 @@ Matching halves can establish experimental split control without BLE. RC9.26 add
 
 ## RC9.5 through RC9.26 storage and rollback
 
-RC9.26 reads PKS1 v1–v4 and writes v5. Earlier builds may ignore v5 and load stale settings or progress. A rollback can lose progress.
+RC9.26 reads PKS1 v1РІР‚вЂњv4 and writes v5. Earlier builds may ignore v5 and load stale settings or progress. A rollback can lose progress.
 
-LEFT reserves four pages at 0xDC000–0xDFFFF for typing progress.
+LEFT reserves four pages at 0xDC000РІР‚вЂњ0xDFFFF for typing progress.
 The link and UF2 boundaries end at 0xDC000 (exclusive). The RMK store still
 starts at 0xE0000. Lighting and overrides still start at 0xE8000 and 0xEA000.
 Keep all three images from your previous release. Rolling back may overwrite
