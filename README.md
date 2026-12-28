@@ -59,7 +59,7 @@ It builds from a captured source snapshot with the selected physical compiler.
 On Windows, run from a configured QMK MSYS/MinGW environment or add its `bin`
 directory to PATH and set `LIBCLANG_PATH` to the directory containing
 `libclang.dll`. The host C compiler and its runtime DLLs must also be on PATH.
-The Clang library is needed by the Nordic dependency bindings.
+The Clang library is needed by the Nordic dependency bindings. On Ubuntu install libnewlib-arm-none-eabi and use the target-specific BINDGEN_EXTRA_CLANG_ARGS_thumbv7em_none_eabihf export in [.github/workflows/software-checks.yml](.github/workflows/software-checks.yml) before building.
 
 `--package-only` requires a successful build stamp with matching source,
 compiler and ELF hashes. It rejects binaries left over from older sources.

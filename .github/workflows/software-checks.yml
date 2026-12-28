@@ -23,5 +23,6 @@ jobs:
           sudo apt-get install -y --no-install-recommends libclang-dev binutils-arm-none-eabi gcc-arm-none-eabi libnewlib-arm-none-eabi
       - name: Check LEFT, RIGHT and RECEIVER images and memory budgets
         run: |
+          export BINDGEN_EXTRA_CLANG_ARGS_thumbv7em_none_eabihf='-ffreestanding -isystem /usr/include/newlib -include stdint.h'
           python3 tools/build_firmware.py
           python3 tools/regression.py
